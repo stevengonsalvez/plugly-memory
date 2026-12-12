@@ -6,13 +6,15 @@ Claude native plugin and launchd cutovers remain explicit operator actions.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,33 +41,96 @@ def _paths(home: Path, harness: str) -> list[Path]:
 
 
 def _safe_tree(path: Path, home: Path) -> None:
-    # Refuse symlink traversal instead of snapshotting outside the selected home.
+    # The selected path and every parent up to home must be real directories or
+    # files: a symlink there could redirect the snapshot or restore outside home.
     current = path
     while current != home:
         if current.is_symlink():
             raise click.ClickException(f"Refusing symlink path: {current}")
         current = current.parent
     if path.is_dir():
-        for child in path.rglob("*"):
-            if child.is_symlink():
-                raise click.ClickException(f"Refusing symlink path: {child}")
-            if not (child.is_dir() or child.is_file()):
-                raise click.ClickException(f"Unsupported file type: {child}")
+        # Links inside the tree (shared skill directories) are data to preserve,
+        # snapshotted as links and never followed.
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            for name in dirnames + filenames:
+                mode = os.lstat(os.path.join(dirpath, name)).st_mode
+                if not (stat.S_ISLNK(mode) or stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise click.ClickException(f"Unsupported file type: {os.path.join(dirpath, name)}")
+
+
+def _record(digest, *fields: bytes) -> None:
+    # Length-delimited so adjacent fields can never run together into another tree.
+    for field in fields:
+        digest.update(len(field).to_bytes(8, "big"))
+        digest.update(field)
 
 
 def _digest(path: Path) -> str | None:
-    if not path.exists():
+    """Digest of type, mode, link target and content for a path and its tree."""
+    if not os.path.lexists(path):
         return None
     digest = hashlib.sha256()
-    if path.is_file():
-        digest.update(path.read_bytes())
-    else:
-        for entry in sorted(path.rglob("*")):
-            digest.update(str(entry.relative_to(path)).encode())
-            digest.update(b"d" if entry.is_dir() else b"f")
-            if entry.is_file():
-                digest.update(entry.read_bytes())
+
+    def add(entry: str, relative: str) -> None:
+        info = os.lstat(entry)
+        mode = f"{stat.S_IMODE(info.st_mode):o}".encode()
+        if stat.S_ISLNK(info.st_mode):
+            kind, payload = b"l", os.readlink(entry).encode()
+        elif stat.S_ISDIR(info.st_mode):
+            kind, payload = b"d", b""
+        else:
+            kind = b"f"
+            with open(entry, "rb") as stream:
+                payload = hashlib.file_digest(stream, "sha256").hexdigest().encode()
+        _record(digest, kind, relative.encode(), mode, payload)
+
+    add(str(path), "")
+    if path.is_dir() and not path.is_symlink():
+        found = []
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            for name in dirnames + filenames:
+                full = os.path.join(dirpath, name)
+                found.append((os.path.relpath(full, path), full))
+        for relative, full in sorted(found):
+            add(full, relative)
     return digest.hexdigest()
+
+
+def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_tree(path: Path, stop: Path) -> None:
+    """Flush a path's file data and its directory entries, then every parent up to stop."""
+    if path.is_dir() and not path.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                if not os.path.islink(full):
+                    descriptor = os.open(full, os.O_RDONLY)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+            _fsync_dir(Path(dirpath))
+    elif path.is_file() and not path.is_symlink():
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    parent = path.parent
+    while True:
+        _fsync_dir(parent)
+        if parent == stop or parent == parent.parent:
+            break
+        parent = parent.parent
 
 
 def _write_journal(path: Path, data: dict) -> None:
@@ -76,6 +141,22 @@ def _write_journal(path: Path, data: dict) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(path)
+    _fsync_dir(path.parent)
+
+
+def _try_lock(handle) -> None:
+    # Imported here so the CLI (including --help) loads where fcntl does not exist.
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise BlockingIOError from None
+        return
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @contextmanager
@@ -86,10 +167,59 @@ def _locked(home: Path):
     os.chmod(root, 0o700)
     with (root / "migration.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _try_lock(lock)
         except BlockingIOError:
             raise click.ClickException("Another identity migration is active") from None
         yield root
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except ProcessLookupError:
+        pass
+
+
+def _run_adapter(command: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """Run the adapter in its own process group; on any exit path the group is dead.
+
+    The migration lock is held by the caller until this returns, so a timeout,
+    interrupt or termination can never leave an adapter writing while rollback
+    restores files.
+    """
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=(os.name == "posix"),
+    )
+    try:
+        output, errors = process.communicate(timeout=timeout)
+    except BaseException:
+        _kill_group(process)
+        process.communicate()
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command, output, errors)
+    return subprocess.CompletedProcess(command, 0, output, errors)
+
+
+@contextmanager
+def _terminate_as_interrupt():
+    """Treat SIGTERM like Ctrl-C so the unwind path (kill adapter, keep journal) runs."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _restore(home: Path, backup: Path, journal: dict) -> None:
@@ -128,9 +258,9 @@ def _restore(home: Path, backup: Path, journal: dict) -> None:
         if item["existed"]:
             source = backup / "files" / item["path"]
             if source.is_dir():
-                shutil.copytree(source, stage)
+                shutil.copytree(source, stage, symlinks=True)
             else:
-                shutil.copy2(source, stage)
+                shutil.copy2(source, stage, follow_symlinks=False)
             if _digest(stage) != expected:
                 raise click.ClickException("Staged restore failed integrity check")
         if target.is_dir():
@@ -140,6 +270,7 @@ def _restore(home: Path, backup: Path, journal: dict) -> None:
         if item["existed"]:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(stage), str(target))
+            _fsync_tree(target, home)
         item["restore_state"] = "restored"
         _write_journal(backup / "journal.json", journal)
 
@@ -192,7 +323,7 @@ def apply(home: Path, harness: str):
         transaction = uuid.uuid4().hex
         backup = root / transaction
         backup.mkdir(mode=0o700)
-        journal = {"version": 1, "home": str(home), "harness": harness,
+        journal = {"version": 2, "home": str(home), "harness": harness,
                    "state": "prepared", "paths": []}
         for path in paths:
             relative = str(path.relative_to(home))
@@ -202,21 +333,23 @@ def apply(home: Path, harness: str):
                 destination = backup / "files" / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if path.is_dir():
-                    shutil.copytree(path, destination)
+                    shutil.copytree(path, destination, symlinks=True)
                 else:
-                    shutil.copy2(path, destination)
+                    shutil.copy2(path, destination, follow_symlinks=False)
                 expected = journal["paths"][-1]["before"]
                 if _digest(destination) != expected or _digest(path) != expected:
                     raise click.ClickException("Files changed during snapshot; migration not started")
+                _fsync_tree(destination, backup.parent)
         journal_path = backup / "journal.json"
+        # Snapshot data, its directory entries and the journal are durable before
+        # the adapter mutates anything.
+        _fsync_dir(backup)
         _write_journal(journal_path, journal)
         journal["state"] = "applying"
         _write_journal(journal_path, journal)
         try:
-            subprocess.run(
-                [sys.executable, str(script), "install", "--home", str(home)],
-                check=True, capture_output=True, text=True, timeout=120,
-            )
+            with _terminate_as_interrupt():
+                _run_adapter([sys.executable, str(script), "install", "--home", str(home)], timeout=120)
         except (subprocess.SubprocessError, OSError) as exc:
             _restore(home, backup, journal)
             journal["state"] = "rolled_back"
@@ -248,7 +381,7 @@ def rollback(transaction: str, home: Path):
         if not journal_path.is_file():
             raise click.ClickException("Unknown migration transaction")
         journal = json.loads(journal_path.read_text())
-        if journal.get("home") != str(home) or journal.get("version") != 1:
+        if journal.get("home") != str(home) or journal.get("version") != 2:
             raise click.ClickException("Migration journal does not match this home")
         expected_paths = {str(p.relative_to(home)) for p in _paths(home, journal["harness"])}
         if {item["path"] for item in journal["paths"]} != expected_paths:

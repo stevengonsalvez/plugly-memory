@@ -1,8 +1,11 @@
 """Behavioral coverage for public aliases and recoverable adapter cutover."""
 import importlib
 import json
+import os
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -75,7 +78,7 @@ def test_failed_apply_restores_snapshot_without_leaking_output(tmp_path, monkeyp
         original.write_text("partial mutation")
         raise subprocess.CalledProcessError(2, "adapter", output="synthetic-private-value")
 
-    monkeypatch.setattr(migration.subprocess, "run", fail)
+    monkeypatch.setattr(migration, "_run_adapter", fail)
     result = invoke("apply", "--home", tmp_path, "--harness", "codex")
     assert result.exit_code != 0
     assert original.read_text() == "keep"
@@ -112,7 +115,7 @@ def test_incomplete_transaction_requires_explicit_rollback(tmp_path):
     backup = root / tx
     backup.mkdir(parents=True)
     (backup / "journal.json").write_text(json.dumps({
-        "version": 1, "home": str(tmp_path), "harness": "codex", "state": "applying",
+        "version": 2, "home": str(tmp_path), "harness": "codex", "state": "applying",
         "paths": [{"path": ".codex/skills", "existed": False},
                   {"path": ".codex/hooks.json", "existed": False}],
     }))
@@ -208,3 +211,128 @@ def test_canonical_scheduler_templates_keep_shared_state_and_point_to_shipped_fi
             env = doc["EnvironmentVariables"]
             assert env["PLUGLY_MEMORY_WATCH_DRAIN_LABEL"] == "com.plugly-memory.drain"
     assert (plugin / "launchd" / "com.reflect.drain.plist").exists()
+
+
+# --- round 1 hardening ----------------------------------------------------------
+
+def test_cli_imports_and_runs_without_fcntl():
+    """Windows has no fcntl: --help must not need the migration lock."""
+    code = (
+        "import sys; sys.modules['fcntl'] = None\n"
+        "from click.testing import CliRunner\n"
+        "from reflect_kb.cli.main import main\n"
+        "r = CliRunner().invoke(main, ['--help'])\n"
+        "assert r.exit_code == 0, r.output\n"
+        "assert 'migrate' in r.output\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_digest_covers_modes_types_and_link_targets(tmp_path):
+    def tree(name, mode=0o644, link=None, as_dir=False):
+        root = tmp_path / name
+        root.mkdir()
+        entry = root / "item"
+        if link:
+            entry.symlink_to(link)
+        elif as_dir:
+            entry.mkdir()
+        else:
+            entry.write_text("same")
+            entry.chmod(mode)
+        return migration._digest(root)
+
+    plain = tree("a")
+    assert tree("b", mode=0o600) != plain           # mode is part of the state
+    assert tree("c", as_dir=True) != plain          # type is part of the state
+    assert tree("d", link="same") != plain          # a link is not the file it names
+    assert tree("e", link="one") != tree("f", link="two")
+    root_file = tmp_path / "rootfile"; root_file.write_text("x")
+    root_dir = tmp_path / "rootdir"; root_dir.mkdir()
+    assert migration._digest(root_file) != migration._digest(root_dir)
+
+
+def test_digest_records_are_length_delimited(tmp_path):
+    # Without length framing both trees feed the hash the same byte stream.
+    one = tmp_path / "one"; one.mkdir()
+    (one / "a").write_bytes(b"fb"); (one / "c").write_bytes(b"")
+    two = tmp_path / "two"; two.mkdir()
+    (two / "a").write_bytes(b""); (two / "fbc").write_bytes(b"")
+    assert migration._digest(one) != migration._digest(two)
+
+
+def test_symlinked_skill_directory_is_snapshotted_as_a_link_and_restored(tmp_path):
+    skills = tmp_path / ".codex" / "skills"
+    skills.mkdir(parents=True)
+    shared = tmp_path / "shared-skill"
+    shared.mkdir()
+    (shared / "SKILL.md").write_text("shared content")
+    (skills / "linked").symlink_to(shared, target_is_directory=True)
+    result = invoke("apply", "--home", tmp_path, "--harness", "codex")
+    assert result.exit_code == 0, result.output
+    tx = result.output.strip().split()[-1]
+    backup = tmp_path / ".reflect" / "rename-migrations" / tx / "files" / ".codex" / "skills" / "linked"
+    assert backup.is_symlink()                       # saved as a link, not followed or refused
+    (skills / "linked").unlink()                     # the link is gone; rollback must recreate it
+    (skills / "linked").mkdir()
+    (skills / "linked" / "x").write_text("a later edit")
+    # a later edit means rollback refuses; remove it so the post-migration state is intact again
+    (skills / "linked" / "x").unlink(); (skills / "linked").rmdir()
+    (skills / "linked").symlink_to(shared, target_is_directory=True)
+    assert invoke("rollback", tx, "--home", tmp_path).exit_code == 0
+    assert (skills / "linked").is_symlink()
+    assert (skills / "linked").resolve() == shared.resolve()
+    assert (shared / "SKILL.md").read_text() == "shared content"
+    assert not (skills / "plugly-memory").exists()
+
+
+def test_adapter_runner_kills_the_whole_process_group_before_returning(tmp_path):
+    marker = tmp_path / "grandchild-wrote"
+    script = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(1.5); open({str(marker)!r}, 'w').write('x')\"])\n"
+        "time.sleep(30)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        migration._run_adapter([sys.executable, "-c", script], timeout=0.5)
+    time.sleep(2.5)
+    assert not marker.exists(), "a grandchild kept writing after the runner returned"
+
+
+def test_interrupt_leaves_an_applying_journal_and_releases_the_lock(tmp_path, monkeypatch):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(migration, "_run_adapter", interrupted)
+    first = invoke("apply", "--home", tmp_path, "--harness", "codex")
+    assert first.exit_code != 0
+    journals = list((tmp_path / ".reflect" / "rename-migrations").glob("*/journal.json"))
+    assert len(journals) == 1 and json.loads(journals[0].read_text())["state"] == "applying"
+    monkeypatch.undo()
+    blocked = invoke("apply", "--home", tmp_path, "--harness", "codex")
+    assert "Incomplete migration" in blocked.output          # the lock was released, the journal blocks
+    assert invoke("rollback", journals[0].parent.name, "--home", tmp_path).exit_code == 0
+
+
+def test_snapshot_and_journal_are_fsynced_before_the_adapter_starts(tmp_path, monkeypatch):
+    skills = tmp_path / ".codex" / "skills" / "mine"
+    skills.mkdir(parents=True)
+    (skills / "SKILL.md").write_text("user skill")
+    synced = {"files": 0, "dirs": 0}
+    real_fsync = os.fsync
+
+    def counting_fsync(fd):
+        synced["dirs" if stat.S_ISDIR(os.fstat(fd).st_mode) else "files"] += 1
+        return real_fsync(fd)
+
+    seen = {}
+
+    def adapter(*args, **kwargs):
+        seen.update(synced)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(migration.os, "fsync", counting_fsync)
+    monkeypatch.setattr(migration, "_run_adapter", adapter)
+    assert invoke("apply", "--home", tmp_path, "--harness", "codex").exit_code == 0
+    assert seen["files"] >= 2 and seen["dirs"] >= 2, seen   # snapshot files and their directories
