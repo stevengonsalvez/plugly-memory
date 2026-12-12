@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypeVar
@@ -55,8 +57,6 @@ def find_cli() -> str | None:
     # the same files, say how to repair it instead of failing silently.
     hint = launcher_failure_hint()
     if hint:
-        import sys
-
         print(f"plugly-memory: {hint}", file=sys.stderr)
     return None
 
@@ -94,8 +94,8 @@ def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLik
     """
     source = os.environ if environ is None else environ
     config = Path(source.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    here = Path(cwd if cwd is not None else os.getcwd()).resolve()
-    workspace = Path(source.get("CLAUDE_PROJECT_DIR") or here).resolve()
+    # One workspace root decides both which settings apply and which project-scoped installs count.
+    workspace = Path(source.get("CLAUDE_PROJECT_DIR") or (cwd if cwd is not None else os.getcwd())).resolve()
     registry = config / "plugins" / "installed_plugins.json"
     if not registry.exists():
         cache = config / "plugins" / "cache"
@@ -112,7 +112,7 @@ def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLik
                 projects = [workspace]
                 if entry.get("scope") in ("project", "local"):
                     project = Path(entry.get("projectPath") or "/nonexistent").resolve()
-                    if project != here and project not in here.parents:
+                    if project != workspace and project not in workspace.parents:
                         continue                      # installed for another project
                     if project != workspace:
                         projects.insert(0, project)
@@ -155,9 +155,55 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
     return None
 
 
-def launcher_failure_hint() -> str | None:
-    """Repair hint to print when the selected launcher exits non-zero, else None."""
+_PYTHON_NAME = re.compile(r"python[0-9.]*(?:\.exe)?", re.IGNORECASE)
+_EXEC_LINE = re.compile(r"""^'''exec' "([^"]+)" "\$0" "\$@"$""")
+
+
+def _launcher_python(cli: str) -> str | None:
+    """The python a console-script launcher runs under, or None to inspect this environment.
+
+    Understands three shapes only: `#!<python>`, `#!/usr/bin/env python3` (nothing else on
+    the line), and the canonical `'''exec' "<python>" "$0" "$@"` on line 2 of a `#!/bin/sh`
+    launcher. The launcher's own interpreter arguments are never used.
+    """
     try:
+        with open(cli, "rb") as handle:
+            lines = [handle.readline(512).decode("utf-8", "replace").strip() for _ in range(2)]
+    except OSError:
+        return None
+    parts = lines[0][2:].split() if lines[0].startswith("#!") else []
+    if not parts:
+        return None
+    name = Path(parts[0]).name
+    if lines[0] == "#!/bin/sh":
+        found = _EXEC_LINE.match(lines[1])
+        python = found.group(1) if found and not re.search(r"[$`\\]", found.group(1)) else None
+    elif name == "env":
+        python = shutil.which(parts[1]) if len(parts) == 2 and _PYTHON_NAME.fullmatch(parts[1]) else None
+    elif _PYTHON_NAME.fullmatch(name):
+        python = parts[0]
+    else:
+        python = None
+    ok = python and os.path.isabs(python) and _PYTHON_NAME.fullmatch(Path(python).name) and Path(python).is_file()
+    return python if ok else None
+
+
+def launcher_failure_hint(cli: str | None = None) -> str | None:
+    """Repair hint to print when the selected launcher exits non-zero, else None.
+
+    The package lives in the launcher's own environment (a uv tool venv, say), not
+    in the interpreter running this code, so inspect that environment when the
+    launcher's interpreter can be found; otherwise inspect this one. The interpreter
+    runs by its launcher path, unresolved, so two venvs sharing a base binary stay distinct.
+    """
+    try:
+        python = _launcher_python(cli) if cli else None
+        if python and os.path.abspath(python) != os.path.abspath(sys.executable):
+            import subprocess
+
+            done = subprocess.run([python, "-I", str(Path(__file__).resolve()), "--distribution-conflict"],
+                                  capture_output=True, text=True, timeout=20, check=False)
+            return done.stdout.strip() or None
         return distribution_conflict()
     except Exception:  # noqa: BLE001  never let a diagnostic break a hook
         return None
@@ -178,7 +224,6 @@ def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
 
 if __name__ == "__main__":
     import argparse
-    import re
     import shlex
 
     parser = argparse.ArgumentParser(description="Export compatible product environment names")
@@ -186,12 +231,13 @@ if __name__ == "__main__":
     group.add_argument("--shell", action="store_true")
     group.add_argument("--plugin-roots", action="store_true", help="print active plugin install directories")
     group.add_argument("--distribution-conflict", action="store_true", help="print the repair hint, if any")
+    parser.add_argument("--launcher", help="with --distribution-conflict: inspect this launcher's environment")
     args = parser.parse_args()
     if args.plugin_roots:
         print("\n".join(plugin_roots()))
         raise SystemExit(0)
     if args.distribution_conflict:
-        print(launcher_failure_hint() or "")
+        print((launcher_failure_hint(args.launcher) if args.launcher else distribution_conflict()) or "")
         raise SystemExit(0)
     for key, value in sorted(subprocess_env().items()):
         if key.startswith((LEGACY_PREFIX, CANONICAL_PREFIX)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):

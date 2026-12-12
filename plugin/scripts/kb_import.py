@@ -176,7 +176,7 @@ def _reindex(learnings_home: Path) -> bool:
         return True
     except (subprocess.SubprocessError, OSError) as exc:
         print(f"reindex skipped: {exc}", file=sys.stderr)
-        hint = launcher_failure_hint()
+        hint = launcher_failure_hint(cli)
         if hint:
             print(f"plugly-memory: {hint}", file=sys.stderr)
         return False

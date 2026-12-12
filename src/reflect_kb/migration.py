@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import signal
@@ -24,6 +25,7 @@ import click
 from reflect_kb import _filelock
 
 _WINDOWS = os.name == "nt"
+_log = logging.getLogger(__name__)
 HARNESSES = ("codex", "copilot", "hermes")
 
 
@@ -199,23 +201,47 @@ def _locked(home: Path):
         yield root
 
 
+_CREATE_NEW_PROCESS_GROUP, _CREATE_SUSPENDED = 0x200, 0x4
+
+
 def _popen_kwargs() -> dict:
     if _WINDOWS:
-        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+        # Suspended, so the adapter joins its Job Object before it can run or spawn anything.
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _CREATE_NEW_PROCESS_GROUP)
+                | _CREATE_SUSPENDED}
     return {"start_new_session": True}
 
 
 def _kernel32():
     import ctypes
+    from ctypes import wintypes
 
-    return ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes, kernel32.CreateJobObjectW.restype = [wintypes.LPVOID, wintypes.LPCWSTR], wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes, kernel32.AssignProcessToJobObject.restype = [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes, kernel32.TerminateJobObject.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL
+    kernel32.CloseHandle.argtypes, kernel32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+    return kernel32
+
+
+def _resume_process(process: subprocess.Popen) -> None:
+    """Resume the suspended adapter; Popen exposes no thread handle, so use NtResumeProcess on the process handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes, ntdll.NtResumeProcess.restype = [wintypes.HANDLE], ctypes.c_long
+    if ntdll.NtResumeProcess(int(process._handle)) != 0:
+        raise OSError("could not resume the adapter process")
 
 
 def _job_for(process: subprocess.Popen):
-    """Windows: put the adapter in a Job Object that kills every member when closed.
+    """Windows: put the (suspended) adapter in a Job Object that kills every member when closed.
 
-    Returns the job handle, or None when the job cannot be set up (taskkill is then
-    the fallback). A grandchild spawned before the assignment is not covered.
+    Raises OSError when the job cannot be built or joined: running the adapter outside
+    a job would leave the rollback unable to stop its descendants.
     """
     import ctypes
     from ctypes import wintypes
@@ -232,34 +258,42 @@ def _job_for(process: subprocess.Popen):
                     ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
                     ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
+    kernel32 = _kernel32()
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError("could not create a Job Object for the adapter")
     try:
-        kernel32 = _kernel32()
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            return None
         info = _Extended()
         info.BasicLimitInformation.LimitFlags = 0x2000          # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
-        if not ok or not kernel32.AssignProcessToJobObject(job, int(process._handle)):
-            kernel32.CloseHandle(job)
-            return None
-        return job
-    except (OSError, AttributeError, ValueError, TypeError):
-        return None
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError("could not configure the adapter's Job Object")
+        if not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+            raise OSError("could not assign the adapter to its Job Object")
+    except BaseException:
+        kernel32.CloseHandle(job)
+        raise
+    return job
 
 
 def _kill_tree(process: subprocess.Popen, job=None) -> None:
     """Kill the adapter and every descendant. POSIX: its process group; Windows: closing its Job Object."""
     if _WINDOWS:
+        closed = False
         if job:
             try:
-                _kernel32().CloseHandle(job)                    # KILL_ON_JOB_CLOSE ends every member
+                kernel32 = _kernel32()
+                terminated = kernel32.TerminateJobObject(job, 1)  # ends every member now, even after the adapter exited
+                closed = bool(kernel32.CloseHandle(job))         # always closed: KILL_ON_JOB_CLOSE is the backstop
+                if not terminated:
+                    _log.warning("could not terminate the Job Object of adapter %s", process.pid)
             except (OSError, AttributeError):
-                pass
-        else:
+                closed = False
+        if not closed:                                           # no job, or it would not close: walk the tree
             try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                               capture_output=True, timeout=30, check=False)
+                done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                                      capture_output=True, timeout=30, check=False)
+                if done.returncode:
+                    _log.warning("taskkill for adapter %s exited %s", process.pid, done.returncode)
             except (OSError, subprocess.SubprocessError):
                 pass
         try:
@@ -296,8 +330,11 @@ def _run_adapter(command: list[str], timeout: float) -> subprocess.CompletedProc
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **_popen_kwargs()
     )
-    job = _job_for(process) if _WINDOWS else None
+    job = None
     try:
+        if _WINDOWS:
+            job = _job_for(process)
+            _resume_process(process)
         output, errors = process.communicate(timeout=timeout)
     except BaseException:
         with _signals_blocked():
