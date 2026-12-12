@@ -16,12 +16,20 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]  # repo root
-# The curated skills moved to the standalone, flattened ainb-toolkit repo.
-# Point AINB_TOOLKIT_SKILLS_DIR at a cloned ainb-toolkit's `skills/` to run
+# The curated skills moved to the standalone, flattened plugly-toolkit repo.
+# Point PLUGLY_TOOLKIT_SKILLS_DIR at a cloned plugly-toolkit's `skills/` to run
 # this against the canonical source; otherwise look for a sibling checkout.
+# The legacy AINB_TOOLKIT_SKILLS_DIR variable and `ainb-toolkit` checkout name
+# still work.
+_SIBLING = next(
+    (ROOT.parent / name / "skills" for name in ("plugly-toolkit", "ainb-toolkit")
+     if (ROOT.parent / name / "skills").is_dir()),
+    ROOT.parent / "plugly-toolkit" / "skills",
+)
 SKILLS = Path(
-    os.environ.get("AINB_TOOLKIT_SKILLS_DIR")
-    or (ROOT.parent / "ainb-toolkit" / "skills")
+    os.environ.get("PLUGLY_TOOLKIT_SKILLS_DIR")
+    or os.environ.get("AINB_TOOLKIT_SKILLS_DIR")
+    or _SIBLING
 )
 
 # (skill_name, tier, query_hint) — query_hint is skill-specific guidance
@@ -40,7 +48,7 @@ TARGETS = [
     ("gh-issue", 2, "issue title + top labels + repo name (e.g. `\"flaky signup test frontend auth\"`)"),
     ("find-missing-tests", 2, "target module/package name + `\"testing\"` (e.g. `\"payment webhook handler testing\"`)"),
     ("validate", 2, "the feature/change being validated + relevant verification keywords (e.g. `\"OAuth callback validation edge cases\"`)"),
-    # `review` skill is provided by an external plugin (not in ainb-toolkit skills/) — skipped.
+    # `review` skill is provided by an external plugin (not in plugly-toolkit skills/) — skipped.
 ]
 
 
