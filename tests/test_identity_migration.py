@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from click.testing import CliRunner
@@ -415,7 +416,7 @@ class _FakeChild:
     """A suspended adapter process: records resume and kill in the shared event log."""
 
     pid, returncode, _handle = 4243, 0, 123
-    events: list = []
+    events: ClassVar[list] = []
 
     def __init__(self, *a, **k):
         self.flags = k.get("creationflags")
@@ -452,7 +453,7 @@ def test_windows_adapter_starts_suspended_joins_a_kill_on_close_job_then_runs(mo
 
 @pytest.mark.parametrize("failing", ["create", "set", "assign"])
 def test_windows_aborts_and_releases_the_job_when_it_cannot_be_set_up(monkeypatch, failing):
-    fake, events = _windows(monkeypatch, fail={failing})
+    _, events = _windows(monkeypatch, fail={failing})
     with pytest.raises(OSError):
         migration._run_adapter(["adapter"], timeout=5)
     assert "resume" not in events and "communicate" not in events[:-1]      # the adapter never ran
