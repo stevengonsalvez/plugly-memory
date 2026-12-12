@@ -3,9 +3,20 @@
 Single bounded JSON file at $REFLECT_STATE_DIR/errors.json. Designed to be
 called from both Python and bash (via `python -m reflect_kb.errors append ...`).
 """
-import argparse, fcntl, hashlib, json, os, sys, tempfile
+import argparse, hashlib, json, os, sys, tempfile
+
 from datetime import datetime, timezone
 from pathlib import Path
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory lock available; best effort, never an import failure
+    fcntl = None
+
+
+def _flock(lock, operation: str) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock, getattr(fcntl, operation))
+
 
 from reflect_kb.identity import getenv
 
@@ -48,7 +59,7 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
 
     _state_dir().mkdir(parents=True, exist_ok=True)
     with open(_lock_path(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _flock(lock, "LOCK_EX")
         try:
             doc = _load()
             now = datetime.now(timezone.utc).timestamp()
@@ -77,11 +88,11 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
             _save(doc)
             return id_
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            _flock(lock, "LOCK_UN")
 
 def ack(ids: list[str] | None = None) -> int:
     with open(_lock_path(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _flock(lock, "LOCK_EX")
         doc = _load()
         n = 0
         for rec in doc["errors"]:
@@ -91,7 +102,7 @@ def ack(ids: list[str] | None = None) -> int:
                     n += 1
         doc["updated_at"] = _now_iso()
         _save(doc)
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        _flock(lock, "LOCK_UN")
         return n
 
 def count_unacked() -> int:

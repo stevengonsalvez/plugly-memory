@@ -23,12 +23,21 @@ learning out of quarantine — this module never promotes anything itself.
 
 from __future__ import annotations
 
-import fcntl
+from datetime import datetime, timezone
+from pathlib import Path
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory lock available; best effort, never an import failure
+    fcntl = None
+
+
+def _flock(lock, operation: str) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock, getattr(fcntl, operation))
+
 import json
 import os
 import tempfile
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 from reflect_kb.metrics import write_metric
@@ -100,7 +109,7 @@ def record_occurrence(content_hash: str, doc_id: str, path: Optional[Path] = Non
     """
     state_dir().mkdir(parents=True, exist_ok=True)
     with open(_lock_path(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _flock(lock, "LOCK_EX")
         try:
             ledger = load_ledger(path)
             now = _now_iso()
@@ -132,7 +141,7 @@ def record_occurrence(content_hash: str, doc_id: str, path: Optional[Path] = Non
                 )
             return dict(entry)
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            _flock(lock, "LOCK_UN")
 
 
 def stats(path: Optional[Path] = None) -> dict:
