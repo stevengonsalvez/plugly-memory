@@ -411,6 +411,8 @@ class _FakeKernel32:
         self.calls.append(f"terminate:{job}")
         if "terminate-raises" in self.fail:
             raise OSError("terminate blew up")
+        if "terminate-unexpected" in self.fail:
+            raise RuntimeError("an error type the cleanup does not expect")
         return 0 if "terminate" in self.fail else 1
 
     def CloseHandle(self, handle):
@@ -504,6 +506,14 @@ def test_a_failing_log_handler_cannot_trigger_the_taskkill_fallback(monkeypatch)
     migration._run_adapter(["adapter"], timeout=5)                          # no error out of the cleanup either
     assert "close:77" in events
     assert "taskkill /F /T /PID 4243" not in events and "kill" in events    # the job closed; the process was still killed
+
+
+def test_the_taskkill_fallback_runs_even_when_an_unexpected_error_propagates(monkeypatch):
+    _, events = _windows(monkeypatch, fail={"terminate-unexpected", "close"})
+    with pytest.raises(RuntimeError, match="does not expect"):
+        migration._run_adapter(["adapter"], timeout=5)
+    assert events.index("close:77") < events.index("taskkill /F /T /PID 4243")   # CloseHandle failed, so the tree is walked
+    assert "kill" in events                                                 # and the process itself is killed
 
 
 def test_windows_logs_a_taskkill_that_fails(monkeypatch, caplog):
