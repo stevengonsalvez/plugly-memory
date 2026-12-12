@@ -10,24 +10,24 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="release migration needs jq")
-@pytest.mark.parametrize("identity", ["reflect", "plugly-reflect-memory"])
+@pytest.mark.parametrize("identity", ["reflect", "plugly-memory"])
 def test_release_migrates_old_and_current_marketplace_entries(identity):
     result = _migrate([identity, "unrelated"])
     assert result.returncode == 0, result.stderr
     doc = json.loads(result.stdout)
     assert doc["plugins"][0] == {
-        "name": "plugly-reflect-memory",
+        "name": "plugly-memory",
         "source": {
-            "source": "github", "repo": "stevengonsalvez/plugly-reflect-memory",
+            "source": "github", "repo": "stevengonsalvez/plugly-memory",
             "path": "plugin", "ref": "v5.2.6",
         },
     }
     assert doc["plugins"][1]["name"] == "unrelated"
-    assert doc["renames"] == {"reflect": "plugly-reflect-memory"}
+    assert doc["renames"] == {"reflect": "plugly-memory"}
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="release migration needs jq")
-@pytest.mark.parametrize("identities", [[], ["reflect", "plugly-reflect-memory"]])
+@pytest.mark.parametrize("identities", [[], ["reflect", "plugly-memory"]])
 def test_release_rejects_missing_or_duplicate_managed_identity(identities):
     assert _migrate(identities).returncode != 0
 
@@ -44,8 +44,8 @@ def _migrate(identities):
         }} for name in identities
     ]}
     return subprocess.run(
-        ["jq", "--arg", "name", "plugly-reflect-memory", "--arg", "old", "reflect",
-         "--arg", "repo", "stevengonsalvez/plugly-reflect-memory",
+        ["jq", "--arg", "name", "plugly-memory", "--arg", "old", "reflect",
+         "--arg", "repo", "stevengonsalvez/plugly-memory",
          "--arg", "ref", "v5.2.6", program],
         input=json.dumps(doc), text=True, capture_output=True, check=False,
     )

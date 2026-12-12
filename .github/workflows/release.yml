@@ -35,9 +35,9 @@ env:
   # The repo whose marketplace.json pins this plugin, and the plugin entry name.
   MARKETPLACE_REPO: stevengonsalvez/ai-coder-rules
   MARKETPLACE_FILE: .claude-plugin/marketplace.json
-  PLUGIN_NAME: plugly-reflect-memory
+  PLUGIN_NAME: plugly-memory
   LEGACY_PLUGIN_NAME: reflect
-  PLUGIN_SOURCE_REPO: stevengonsalvez/plugly-reflect-memory
+  PLUGIN_SOURCE_REPO: stevengonsalvez/plugly-memory
 
 jobs:
   release:
