@@ -356,12 +356,31 @@ UV_RELOCATABLE = "'''exec' \"$(dirname -- \"$(realpath -- \"$0\")\")\"/'python3'
     ("#!/bin/bash", "EXEC"),                                   # the exec line only counts under /bin/sh
     ("#!/bin/sh", "# comment", "EXEC"),                        # and only on line 2
     ("#!/bin/sh", UV_RELOCATABLE),                             # uv's relocatable form
+    ("#!python3", "x"),                                        # a relative interpreter depends on the cwd
+    ("#!/bin/sh -e", "EXEC"),                                  # the first line must be exactly #!/bin/sh
 ])
 def test_a_launcher_without_a_plain_python_interpreter_falls_back_to_this_environment(
         resolver, own_view, tmp_path, lines):
     python = _fake_python(tmp_path / "venv" / "bin" / "python3", "venv")
     lines = tuple(_exec_line(line[5:] or python) if line.startswith("EXEC") else line for line in lines)
     assert resolver.launcher_failure_hint(_launcher(tmp_path / "launcher", *lines)) == "this interpreter's view"
+
+
+@posix_only
+@pytest.mark.parametrize("name", ["dollar$x", "back`tick", "back\\slash"])
+def test_a_shell_exec_path_with_expansion_characters_is_not_trusted(resolver, own_view, tmp_path, name):
+    python = _fake_python(tmp_path / name / "python3", "venv")                 # a real file, so only the characters decide
+    launcher = _launcher(tmp_path / "plugly-memory", "#!/bin/sh", _exec_line(python))
+    assert resolver.launcher_failure_hint(launcher) == "this interpreter's view"
+
+
+@posix_only
+def test_an_env_python_found_through_a_relative_path_entry_is_not_used(resolver, own_view, monkeypatch, tmp_path):
+    _fake_python(tmp_path / "relbin" / "python3", "rel")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "relbin")                                       # which() answers 'relbin/python3'
+    launcher = _launcher(tmp_path / "plugly-memory", "#!/usr/bin/env python3")
+    assert resolver.launcher_failure_hint(launcher) == "this interpreter's view"
 
 
 @posix_only

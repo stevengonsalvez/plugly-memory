@@ -175,16 +175,17 @@ def _launcher_python(cli: str) -> str | None:
     if not parts:
         return None
     name = Path(parts[0]).name
-    if name == "env":
+    if lines[0] == "#!/bin/sh":
+        found = _EXEC_LINE.match(lines[1])
+        python = found.group(1) if found and not re.search(r"[$`\\]", found.group(1)) else None
+    elif name == "env":
         python = shutil.which(parts[1]) if len(parts) == 2 and _PYTHON_NAME.fullmatch(parts[1]) else None
     elif _PYTHON_NAME.fullmatch(name):
         python = parts[0]
-    elif parts == [parts[0]] and name == "sh":
-        found = _EXEC_LINE.match(lines[1])
-        python = found.group(1) if found else None
     else:
         python = None
-    return python if python and _PYTHON_NAME.fullmatch(Path(python).name) and Path(python).is_file() else None
+    ok = python and os.path.isabs(python) and _PYTHON_NAME.fullmatch(Path(python).name) and Path(python).is_file()
+    return python if ok else None
 
 
 def launcher_failure_hint(cli: str | None = None) -> str | None:
