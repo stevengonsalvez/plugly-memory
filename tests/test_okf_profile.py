@@ -772,15 +772,24 @@ def test_serve_restore_rerun_finishes_after_a_failure_at_any_step(
     assert not list(adir.iterdir())
 
 
-def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
-    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
-    real_read_text = Path.read_text
+def _emulate_windows_text_io(monkeypatch):
+    """Default text I/O as on Windows: cp1252 locale codec, LF written as CRLF."""
+    real_read_text, real_write_text = Path.read_text, Path.write_text
 
-    # The serve loader reads with the locale codec, so a cp1252 note loads on Windows.
-    def cp1252_locale(self, encoding=None, errors=None):  # no `newline` before Python 3.13
+    def read_text(self, encoding=None, errors=None):  # no `newline` before Python 3.13
         return real_read_text(self, encoding or "cp1252", errors)
 
-    monkeypatch.setattr(Path, "read_text", cp1252_locale)
+    def write_text(self, data, encoding=None, errors=None, newline=None):
+        return real_write_text(self, data, encoding or "cp1252", errors,
+                               "\r\n" if newline is None else newline)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "write_text", write_text)
+
+
+def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    _emulate_windows_text_io(monkeypatch)
     kb_root = tmp_path / "kb"
     (kb_root / "documents").mkdir(parents=True)
     live = kb_root / "documents" / "lrn-cafe.md"
@@ -793,6 +802,25 @@ def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
     kb.restore("lrn-cafe")
     assert live.read_bytes() == original
     assert not list((kb_root / "archived").iterdir())
+
+
+def test_serve_archive_and_restore_keep_utf8_and_lf_under_a_windows_locale(tmp_path, monkeypatch):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    note = okf.normalize_note(LEGACY_NOTE.replace("cost --- benefit", "café --- benefit"), actor="a/1")
+    original = note.encode("utf-8")
+    live.write_bytes(original)
+    _emulate_windows_text_io(monkeypatch)
+    kb = KnowledgeBase(kb_root)
+
+    kb.archive("lrn-legacy-abc123")
+    archived = (kb_root / "archived" / live.name).read_bytes()
+    assert okf.parse_note(archived.decode("utf-8"))[0]["status"] == "deprecated"
+    assert b"\r" not in archived
+    kb.restore("lrn-legacy-abc123")
+    assert live.read_bytes() == original
 
 
 def _kb_with_stale_marker(tmp_path, monkeypatch):

@@ -408,7 +408,7 @@ class KnowledgeBase:
     def _atomic_write(path: Path, text: str) -> None:
         """Write via a temp file + os.replace so a reader never sees a half file."""
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(text)
+        tmp.write_text(text, encoding="utf-8", newline="")  # no locale codec or CRLF translation
         tmp.replace(path)
 
     @staticmethod
@@ -592,7 +592,7 @@ class KnowledgeBase:
             if not paths:
                 raise MutationError(f"unknown memory: {doc_id}")
             md = paths[0]
-            split = _split_frontmatter(md.read_text())
+            split = _split_frontmatter(md.read_text(encoding="utf-8"))  # _atomic_write writes UTF-8
             if split is None:
                 raise MutationError("note has no frontmatter to edit")
             fm_text, body = split
