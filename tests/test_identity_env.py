@@ -358,10 +358,16 @@ UV_RELOCATABLE = "'''exec' \"$(dirname -- \"$(realpath -- \"$0\")\")\"/'python3'
     ("#!/bin/sh", UV_RELOCATABLE),                             # uv's relocatable form
     ("#!python3", "x"),                                        # a relative interpreter depends on the cwd
     ("#!/bin/sh -e", "EXEC"),                                  # the first line must be exactly #!/bin/sh
+    ("#!sh", "EXEC"),                                          # a relative sh is not /bin/sh
+    ("#!/usr/bin/sh", "EXEC"),
+    ("#!env python3", "x"),                                    # env must be a recognised absolute path
+    ("#!/opt/tools/env python3", "x"),
 ])
 def test_a_launcher_without_a_plain_python_interpreter_falls_back_to_this_environment(
-        resolver, own_view, tmp_path, lines):
+        resolver, own_view, monkeypatch, tmp_path, lines):
     python = _fake_python(tmp_path / "venv" / "bin" / "python3", "venv")
+    monkeypatch.chdir(python.parent)                           # a real ./python3 here, so only an absolute path may count
+    monkeypatch.setenv("PATH", f"{python.parent}{os.pathsep}{os.environ['PATH']}")
     lines = tuple(_exec_line(line[5:] or python) if line.startswith("EXEC") else line for line in lines)
     assert resolver.launcher_failure_hint(_launcher(tmp_path / "launcher", *lines)) == "this interpreter's view"
 

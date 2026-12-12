@@ -156,6 +156,7 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
 
 
 _PYTHON_NAME = re.compile(r"python[0-9.]*(?:\.exe)?", re.IGNORECASE)
+_ENV_PATHS = ("/usr/bin/env", "/bin/env")
 _EXEC_LINE = re.compile(r"""^'''exec' "([^"]+)" "\$0" "\$@"$""")
 
 
@@ -178,7 +179,7 @@ def _launcher_python(cli: str) -> str | None:
     if lines[0] == "#!/bin/sh":
         found = _EXEC_LINE.match(lines[1])
         python = found.group(1) if found and not re.search(r"[$`\\]", found.group(1)) else None
-    elif name == "env":
+    elif parts[0] in _ENV_PATHS:
         python = shutil.which(parts[1]) if len(parts) == 2 and _PYTHON_NAME.fullmatch(parts[1]) else None
     elif _PYTHON_NAME.fullmatch(name):
         python = parts[0]
