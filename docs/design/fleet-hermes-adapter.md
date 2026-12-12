@@ -1,7 +1,7 @@
 # Fleet/Hermes Adapter Implementation Plan
 
 ## Overview
-Port fleet-lambda's memory surface into ainb-reflect-memory: a hermes adapter with hook-driven shadow recall + capture, a `reflect fleet ingest` importer with quarantine, domain-aware recall ranking, and the regression guards that protect the claude/codex adapters. Spec: `docs/design/fleet-hermes-adapter-spec.md`.
+Port fleet-lambda's memory surface into plugly-memory: a hermes adapter with hook-driven shadow recall + capture, a `reflect fleet ingest` importer with quarantine, domain-aware recall ranking, and the regression guards that protect the claude/codex adapters. Spec: `docs/design/fleet-hermes-adapter-spec.md`.
 
 ## Current State Analysis
 - Adapter contract: `AdapterBase` (`plugin/adapters/base.py:281`); codex adapter (`plugin/adapters/codex/codex_adapter.py`) is the physical-deploy model to mirror (no plugin runtime, `_sync_dir` deploy at :506, hook merge at :525). No hermes adapter exists.

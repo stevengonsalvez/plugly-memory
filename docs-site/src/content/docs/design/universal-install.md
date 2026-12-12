@@ -26,10 +26,10 @@ personal KB at ~/.learnings/  (never in a repo)
 
 | Spec item | Shipped? | Notes |
 |---|---|---|
-| Standalone repo for the tool | **Yes** | `stevengonsalvez/ainb-reflect-memory`, 5.0.0 (2026-06-20); tagged releases cut by `release.yml` |
+| Standalone repo for the tool | **Yes** | `stevengonsalvez/ainb-reflect-memory` (now `plugly-memory`), 5.0.0 (2026-06-20); tagged releases cut by `release.yml` |
 | Python package with the CLI, `recall.py`, skills, hooks, schema | **Yes** | `src/reflect_kb/`, `plugin/`, `schemas/frontmatter.schema.json` |
 | Nix flake as the primary install | **Partly** | `flake.nix` exists, but it still contains `lib.fakeHash` placeholders for a packaged dependency, so it has not been proven to build. Not documented as an install path |
-| `pipx` as the fallback | **Changed** | the documented install is `uv tool install --upgrade --torch-backend cpu 'git+https://github.com/stevengonsalvez/ainb-reflect-memory.git[graph]'` |
+| `pipx` as the fallback | **Changed** | the documented install is `uv tool install --upgrade --torch-backend cpu 'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'` |
 | `reflect adapter install <harness>` | **No** | the command does not exist. Adapters are scripts: `python3 plugin/adapters/codex/codex_adapter.py install`, and the same for `copilot`; Claude Code installs as a plugin from the marketplace; a Hermes adapter was added later |
 | Claude Code full support; Codex and Copilot "slash-command only, no hooks" | **Reversed** | the spec's own banner records it: Codex and Copilot gained real hook systems in 2026, and both adapters now wire reflect hooks (SessionStart recall, drain, queue producers). Only Copilot's per-prompt recall stays manual |
 | Two-tier KB with a configurable team KB path | **Partly** | `write_flow.py` implements the routing (below); there is no `reflect team clone/init/sync` command and no `reflect share` command in the CLI |
@@ -52,7 +52,7 @@ personal KB at ~/.learnings/  (never in a repo)
 ## Open questions the spec left, and where they stand
 
 - Auth for private team-KB repos (PAT or SSH): not addressed in the code.
-- Naming (`reflect-kb` vs alternatives): the PyPI-style package name is `reflect-kb`, the repo is `ainb-reflect-memory`, the plugin is `reflect`.
+- Naming (`reflect-kb` vs alternatives): the PyPI-style package name is `reflect-kb`, the repo is `plugly-memory`, the plugin is `plugly-memory` (legacy `reflect`).
 - Embedding model bump strategy: the embedder is swappable with `REFLECT_EMBED_MODEL`, but vectors are dimension-specific and a swap requires `reflect reindex --force`. There is no automatic migration.
 
 ## What to read for the current install
