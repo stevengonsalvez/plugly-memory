@@ -892,23 +892,19 @@ def timeline(explain_row):
         )
         return
 
-    helper = None
+    # Only an enabled, in-scope install of plugly-memory or the legacy reflect plugin, in any
+    # marketplace. CLAUDE_PLUGIN_ROOT is honoured only when it IS one of those installs; the
+    # post-split layout nests scripts under <root>/plugin/scripts/.
+    from reflect_kb.identity import plugin_roots
+
+    roots = plugin_roots()
     plugin_root = os.environ.get('CLAUDE_PLUGIN_ROOT')
-    if plugin_root:
-        candidate = Path(plugin_root) / 'scripts' / 'reflect_timeline.sh'
-        if candidate.is_file():
-            helper = str(candidate)
-
-    if not helper:
-        # Only an active install of plugly-memory or the legacy reflect plugin, in any
-        # marketplace; the post-split layout nests scripts under <root>/plugin/scripts/.
-        from reflect_kb.identity import plugin_roots
-
-        matches = [str(Path(root) / sub / 'reflect_timeline.sh') for root in plugin_roots()
-                   for sub in ('plugin/scripts', 'scripts')]
-        matches = [m for m in matches if os.path.isfile(m)]
-        if matches:
-            helper = max(matches, key=os.path.getmtime)
+    if plugin_root and os.path.realpath(plugin_root) in {os.path.realpath(r) for r in roots}:
+        roots = [plugin_root]
+    matches = [str(Path(root) / sub / 'reflect_timeline.sh') for root in roots
+               for sub in ('plugin/scripts', 'scripts')]
+    matches = [m for m in matches if os.path.isfile(m)]
+    helper = max(matches, key=os.path.getmtime) if matches else None
 
     if not helper:
         click.echo(click.style("error: reflect plugin not found.", fg='red'), err=True)

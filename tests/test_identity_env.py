@@ -186,39 +186,121 @@ def test_find_cli_prefers_path_then_canonical_name(resolver, monkeypatch, tmp_pa
     assert resolver.find_cli() == str(on_path / "plugly-memory")
 
 
+import json as _json
+
+
 def _registry(home, entries):
     path = home / ".claude/plugins/installed_plugins.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(__import__("json").dumps({"version": 2, "plugins": entries}))
+    path.write_text(_json.dumps({"version": 2, "plugins": entries}))
 
 
-def test_plugin_roots_use_the_active_installs_of_either_identity(resolver, monkeypatch, tmp_path):
+def _settings(path, enabled):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_json.dumps({"enabledPlugins": enabled}))
+
+
+@pytest.fixture
+def home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    new, old, other = tmp_path / "n", tmp_path / "o", tmp_path / "x"
+    return tmp_path
+
+
+def test_plugin_roots_use_enabled_installs_of_either_identity(resolver, home):
+    new, old, other = home / "n", home / "o", home / "x"
     for path in (new, old, other):
         path.mkdir()
-    _registry(tmp_path, {
+    _registry(home, {
         "plugly-memory@plugly-memory": [{"scope": "user", "installPath": str(new)}],
-        "reflect@ainb-reflect-memory": [{"scope": "project", "installPath": str(old)}],
+        "reflect@ainb-reflect-memory": [{"scope": "user", "installPath": str(old)}],
         "unrelated@somewhere": [{"scope": "user", "installPath": str(other)}],
     })
-    assert sorted(resolver.plugin_roots()) == sorted([str(new), str(old)])
+    _settings(home / ".claude/settings.json", {
+        "plugly-memory@plugly-memory": True, "reflect@ainb-reflect-memory": True, "unrelated@somewhere": True})
+    assert sorted(resolver.plugin_roots(cwd=home)) == sorted([str(new), str(old)])
 
 
-def test_plugin_roots_fall_back_to_identity_named_cache_dirs(resolver, monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    cache = tmp_path / ".claude/plugins/cache"
+def test_a_disabled_or_unlisted_install_is_not_active(resolver, home):
+    one, two = home / "one", home / "two"
+    one.mkdir(); two.mkdir()
+    _registry(home, {
+        "plugly-memory@plugly-memory": [{"scope": "user", "installPath": str(one)}],
+        "reflect@ainb-reflect-memory": [{"scope": "user", "installPath": str(two)}],
+    })
+    _settings(home / ".claude/settings.json", {"plugly-memory@plugly-memory": False})   # explicit off; the other is unlisted
+    assert resolver.plugin_roots(cwd=home) == []
+
+
+def test_project_scope_applies_only_inside_its_project_and_follows_project_settings(resolver, home):
+    project, elsewhere, root = home / "proj", home / "else", home / "install"
+    for path in (project, elsewhere, root):
+        path.mkdir()
+    _registry(home, {"plugly-memory@plugly-memory": [
+        {"scope": "project", "projectPath": str(project), "installPath": str(root)}]})
+    _settings(project / ".claude/settings.json", {"plugly-memory@plugly-memory": True})
+    (project / "src").mkdir()
+    assert resolver.plugin_roots(cwd=project / "src") == [str(root)]
+    assert resolver.plugin_roots(cwd=elsewhere) == []                           # another project: not in scope
+    _settings(project / ".claude/settings.local.json", {"plugly-memory@plugly-memory": False})
+    assert resolver.plugin_roots(cwd=project) == []                             # local settings override project
+
+
+def test_the_cache_fallback_runs_only_when_no_registry_exists(resolver, home):
+    cache = home / ".claude/plugins/cache"
     wanted = [cache / "m1/plugly-memory/6.0.0", cache / "m2/reflect/5.9.0"]
     for path in wanted + [cache / "m1/unrelated/1.0.0"]:
         path.mkdir(parents=True)
-    assert sorted(resolver.plugin_roots()) == sorted(str(p) for p in wanted)
+    assert sorted(resolver.plugin_roots(cwd=home)) == sorted(str(p) for p in wanted)   # no registry at all
+    _registry(home, {"unrelated@somewhere": [{"scope": "user", "installPath": str(home)}]})
+    assert resolver.plugin_roots(cwd=home) == []                                       # a registry exists: no fallback
 
 
-def test_plugin_roots_ignore_a_broken_registry(resolver, monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    registry = tmp_path / ".claude/plugins/installed_plugins.json"
+def test_plugin_roots_ignore_a_broken_registry(resolver, home):
+    registry = home / ".claude/plugins/installed_plugins.json"
     registry.parent.mkdir(parents=True)
     registry.write_text("{not json")
-    assert resolver.plugin_roots() == []
+    (home / ".claude/plugins/cache/m/reflect/1.0.0").mkdir(parents=True)
+    assert resolver.plugin_roots(cwd=home) == []                                       # corrupt is not "absent"
+
+
+def _dist(site, name, version, files):
+    info = site / f"{name.replace('-', '_')}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    (info / "RECORD").write_text("".join(f"{f},,\n" for f in files))
+    for name_ in files:                      # importlib.metadata skips RECORD entries that are not on disk
+        target = site / name_
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("")
+
+
+def test_both_distributions_owning_the_package_are_reported_with_a_repair_command(resolver, tmp_path):
+    site = tmp_path / "site"
+    _dist(site, "reflect-kb", "0.3.0", ["reflect_kb/__init__.py", "bin/reflect"])
+    _dist(site, "plugly-memory", "0.4.0", ["reflect_kb/__init__.py", "plugly_memory/__init__.py"])
+    message = resolver.distribution_conflict(path=[str(site)])
+    assert message and "pip uninstall reflect-kb" in message and "pip install --force-reinstall plugly-memory" in message
+
+
+def test_the_bridge_and_a_lone_engine_are_not_a_conflict(resolver, tmp_path):
+    site = tmp_path / "site"
+    _dist(site, "reflect-kb", "0.4.0", [])                       # the bridge ships no files
+    _dist(site, "plugly-memory", "0.4.0", ["reflect_kb/__init__.py"])
+    assert resolver.distribution_conflict(path=[str(site)]) is None
+    assert resolver.distribution_conflict(path=[str(tmp_path / "empty")]) is None
+
+
+def test_a_missing_package_with_the_engine_installed_is_reported(resolver, tmp_path):
+    site = tmp_path / "site"
+    _dist(site, "plugly-memory", "0.4.0", ["reflect_kb/__init__.py"])
+    message = resolver.distribution_conflict(path=[str(site)], package_importable=False)
+    assert message and "pip install --force-reinstall plugly-memory" in message
+
+
+def test_find_cli_prints_the_repair_command_when_it_finds_nothing(resolver, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(resolver, "distribution_conflict", lambda *a, **k: "both claim reflect_kb: pip uninstall reflect-kb ...")
+    assert resolver.find_cli() is None
+    assert "pip uninstall reflect-kb" in capsys.readouterr().err

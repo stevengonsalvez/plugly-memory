@@ -50,31 +50,101 @@ def find_cli() -> str | None:
         candidate = Path.home() / ".local" / "bin" / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
+    # Not found: if an in-place upgrade left reflect-kb and plugly-memory fighting over
+    # the same files, say how to repair it instead of failing silently.
+    try:
+        hint = distribution_conflict()
+    except Exception:  # never let a diagnostic break a hook
+        hint = None
+    if hint:
+        import sys
+
+        print(f"plugly-memory: {hint}", file=sys.stderr)
     return None
 
 
-def plugin_roots(environ: Mapping[str, str] | None = None) -> list[str]:
-    """Install directories of the active plugly-memory or legacy reflect plugin.
+def _enabled(plugin_id: str, config: Path, project: Path | None) -> bool:
+    """Explicitly enabled for the current scope: user, then project, then local settings win in order."""
+    files = [config / "settings.json"]
+    if project is not None:
+        files += [project / ".claude" / "settings.json", project / ".claude" / "settings.local.json"]
+    state = None
+    for settings in files:
+        try:
+            value = json.loads(settings.read_text(encoding="utf-8")).get("enabledPlugins", {}).get(plugin_id)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(value, bool):
+            state = value
+    return state is True
 
-    Read from Claude's plugin registry, so any marketplace and either identity
-    counts but a different plugin that happens to ship the same file never does.
-    Without a usable registry entry, fall back to cache directories named after
-    one of the two identities (``cache/<marketplace>/<plugin>/<version>``).
+
+def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLike | None = None) -> list[str]:
+    """Install directories of an enabled, in-scope plugly-memory or legacy reflect plugin.
+
+    Resolved from Claude's plugin registry, so any marketplace and either identity
+    counts, but a disabled install, an install scoped to another project, or a
+    different plugin that ships the same file never does. Only when NO registry
+    file exists at all (nothing can be verified) do cache directories named after
+    one of the two identities (``cache/<marketplace>/<plugin>/<version>``) count.
+    A registry that exists but cannot be read yields nothing.
     """
     source = os.environ if environ is None else environ
     config = Path(source.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    here = Path(cwd if cwd is not None else os.getcwd()).resolve()
+    registry = config / "plugins" / "installed_plugins.json"
+    if not registry.exists():
+        cache = config / "plugins" / "cache"
+        return [str(path) for name in PLUGIN_NAMES for path in sorted(cache.glob(f"*/{name}/*")) if path.is_dir()]
     roots: list[str] = []
     try:
-        plugins = json.loads((config / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"]
+        plugins = json.loads(registry.read_text(encoding="utf-8"))["plugins"]
         for plugin_id, entries in plugins.items():
-            if plugin_id.split("@")[0] in PLUGIN_NAMES:
-                roots.extend(str(e["installPath"]) for e in entries if isinstance(e, dict) and e.get("installPath"))
+            if plugin_id.split("@")[0] not in PLUGIN_NAMES:
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) or not entry.get("installPath"):
+                    continue
+                project = None
+                if entry.get("scope") in ("project", "local"):
+                    project = Path(entry.get("projectPath") or "/nonexistent").resolve()
+                    if project != here and project not in here.parents:
+                        continue                      # installed for another project
+                if _enabled(plugin_id, config, project):
+                    roots.append(str(entry["installPath"]))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        roots = []
-    if roots:
-        return roots
-    cache = config / "plugins" / "cache"
-    return [str(path) for name in PLUGIN_NAMES for path in sorted(cache.glob(f"*/{name}/*")) if path.is_dir()]
+        return []
+    return roots
+
+
+def distribution_conflict(path: list[str] | None = None, package_importable: bool | None = None) -> str | None:
+    """A repair command when the old reflect-kb wheel and plugly-memory both claim reflect_kb.
+
+    pip can install plugly-memory and then remove the old reflect-kb 0.3 by its own
+    file list, deleting files the engine just wrote. The bridge (which ships no
+    files) is not a conflict. Returns None when the install is healthy.
+    """
+    from importlib import metadata
+    import importlib.util
+
+    repair = ("pip uninstall reflect-kb, then pip install --force-reinstall plugly-memory "
+              "(uv tool users: uv tool uninstall reflect-kb, then reinstall plugly-memory)")
+    engine = reflect = None
+    for dist in metadata.distributions(path=path):
+        name = (dist.metadata["Name"] or "").lower().replace("_", "-")
+        if name == "plugly-memory":
+            engine = dist
+        elif name == "reflect-kb":
+            reflect = dist
+    if engine is None:
+        return None
+    if package_importable is None:
+        package_importable = path is not None or importlib.util.find_spec("reflect_kb") is not None
+    if not package_importable:
+        return f"plugly-memory is installed but 'import reflect_kb' fails: {repair}"
+    if reflect is not None and any(str(f).replace("\\", "/").startswith("reflect_kb/") for f in (reflect.files or [])):
+        return f"reflect-kb and plugly-memory both claim reflect_kb: {repair}"
+    return None
 
 
 def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:

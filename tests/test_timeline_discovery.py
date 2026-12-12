@@ -26,6 +26,11 @@ def _cache(home, relative):
 
 
 def _register(home, plugin_id, install_path):
+    settings = home / ".claude/settings.json"
+    enabled = json.loads(settings.read_text()).get("enabledPlugins", {}) if settings.exists() else {}
+    enabled[plugin_id] = True
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"enabledPlugins": enabled}))
     registry = home / ".claude/plugins/installed_plugins.json"
     registry.parent.mkdir(parents=True, exist_ok=True)
     data = json.loads(registry.read_text()) if registry.exists() else {"version": 2, "plugins": {}}
@@ -82,3 +87,29 @@ def test_without_a_registry_only_identity_named_cache_dirs_are_searched(env):
     legacy = _helper(_cache(home, "agents-in-a-box/reflect/5.0.0"), marker)   # another marketplace, legacy plugin name
     assert _explain().exit_code == 0
     assert marker.read_text().strip().startswith(str(legacy))
+
+
+def test_a_disabled_registered_install_is_not_executed(env):
+    home, marker = env
+    root = _cache(home, CANONICAL)
+    _helper(root, marker)
+    _register(home, "plugly-memory@plugly-memory", root)
+    (home / ".claude/settings.json").write_text(json.dumps({"enabledPlugins": {"plugly-memory@plugly-memory": False}}))
+    assert _explain().exit_code != 0
+    assert not marker.exists()
+
+
+def test_claude_plugin_root_is_trusted_only_when_it_is_a_registered_install(env, monkeypatch):
+    home, marker = env
+    registered = _cache(home, CANONICAL)
+    _helper(registered, marker)
+    _register(home, "plugly-memory@plugly-memory", registered)
+    rogue = home / "rogue"
+    _helper(rogue, marker)
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(rogue))
+    assert _explain().exit_code == 0
+    assert marker.read_text().strip().startswith(str(registered / "scripts"))      # not the rogue root
+    marker.unlink()
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(registered))
+    assert _explain().exit_code == 0
+    assert marker.read_text().strip().startswith(str(registered / "scripts"))
