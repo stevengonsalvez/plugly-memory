@@ -261,6 +261,19 @@ def test_a_workspace_false_beats_a_user_true_for_a_user_scope_install(resolver, 
     assert resolver.plugin_roots(environ={"CLAUDE_PROJECT_DIR": str(home / "elsewhere")}, cwd=work) == [str(root)]
 
 
+def test_one_workspace_root_decides_both_settings_and_project_scope(resolver, home):
+    proj, other, root = home / "proj", home / "other", home / "install"
+    for path in (proj, other, root):
+        path.mkdir()
+    _registry(home, {"plugly-memory@plugly-memory": [
+        {"scope": "project", "projectPath": str(proj), "installPath": str(root)}]})
+    _settings(proj / ".claude/settings.json", {"plugly-memory@plugly-memory": True})
+    env = {"CLAUDE_PROJECT_DIR": str(proj)}
+    assert resolver.plugin_roots(environ=env, cwd=other) == [str(root)]        # the project dir wins over a stray cwd
+    env = {"CLAUDE_PROJECT_DIR": str(other)}
+    assert resolver.plugin_roots(environ=env, cwd=proj) == []                  # and the other way round
+
+
 def test_the_cache_fallback_runs_only_when_no_registry_exists(resolver, home):
     cache = home / ".claude/plugins/cache"
     wanted = [cache / "m1/plugly-memory/6.0.0", cache / "m2/reflect/5.9.0"]

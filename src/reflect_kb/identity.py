@@ -94,8 +94,8 @@ def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLik
     """
     source = os.environ if environ is None else environ
     config = Path(source.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    here = Path(cwd if cwd is not None else os.getcwd()).resolve()
-    workspace = Path(source.get("CLAUDE_PROJECT_DIR") or here).resolve()
+    # One workspace root decides both which settings apply and which project-scoped installs count.
+    workspace = Path(source.get("CLAUDE_PROJECT_DIR") or (cwd if cwd is not None else os.getcwd())).resolve()
     registry = config / "plugins" / "installed_plugins.json"
     if not registry.exists():
         cache = config / "plugins" / "cache"
@@ -112,7 +112,7 @@ def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLik
                 projects = [workspace]
                 if entry.get("scope") in ("project", "local"):
                     project = Path(entry.get("projectPath") or "/nonexistent").resolve()
-                    if project != here and project not in here.parents:
+                    if project != workspace and project not in workspace.parents:
                         continue                      # installed for another project
                     if project != workspace:
                         projects.insert(0, project)
