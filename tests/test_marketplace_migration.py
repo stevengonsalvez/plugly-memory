@@ -1,51 +1,89 @@
-"""Exercise release-time identity migration without touching a remote marketplace."""
+"""Release-time marketplace pinning, exercised without touching a remote marketplace."""
 from pathlib import Path
 import json
 import shutil
 import subprocess
 
 import pytest
+import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+needs_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="release pinning needs jq")
 
 
-@pytest.mark.skipif(shutil.which("jq") is None, reason="release migration needs jq")
-@pytest.mark.parametrize("identity", ["reflect", "plugly-memory"])
-def test_release_migrates_old_and_current_marketplace_entries(identity):
-    result = _migrate([identity, "unrelated"])
-    assert result.returncode == 0, result.stderr
-    doc = json.loads(result.stdout)
-    assert doc["plugins"][0] == {
-        "name": "plugly-memory",
-        "source": {
-            "source": "github", "repo": "stevengonsalvez/plugly-memory",
-            "path": "plugin", "ref": "v5.2.6",
-        },
-    }
-    assert doc["plugins"][1]["name"] == "unrelated"
-    assert doc["renames"] == {"reflect": "plugly-memory"}
+def _entry(name, repo="stevengonsalvez/ainb-reflect-memory", ref="v5.2.5", **extra):
+    return {"name": name, "source": {"source": "github", "repo": repo, "path": "plugin", "ref": ref}, **extra}
 
 
-@pytest.mark.skipif(shutil.which("jq") is None, reason="release migration needs jq")
-@pytest.mark.parametrize("identities", [[], ["reflect", "plugly-memory"]])
-def test_release_rejects_missing_or_duplicate_managed_identity(identities):
-    assert _migrate(identities).returncode != 0
-
-
-def _migrate(identities):
+def _pin(entries):
     workflow = WORKFLOW.read_text()
-    start = workflow.index("            ([.plugins[]")
+    start = workflow.index("            ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |")
     end = workflow.index("\n          ' \"$FILE\"", start)
     program = workflow[start:end]
-    doc = {"plugins": [
-        {"name": name, "source": {
-            "source": "github", "repo": "stevengonsalvez/ainb-reflect-memory",
-            "path": "plugin", "ref": "v5.2.5",
-        }} for name in identities
-    ]}
     return subprocess.run(
         ["jq", "--arg", "name", "plugly-memory", "--arg", "old", "reflect",
-         "--arg", "repo", "stevengonsalvez/plugly-memory",
-         "--arg", "ref", "v5.2.6", program],
-        input=json.dumps(doc), text=True, capture_output=True, check=False,
+         "--arg", "repo", "stevengonsalvez/plugly-memory", "--arg", "ref", "v5.2.6", program],
+        input=json.dumps({"plugins": entries}), text=True, capture_output=True, check=False,
     )
+
+
+def _by_name(result):
+    assert result.returncode == 0, result.stderr
+    return {entry["name"]: entry for entry in json.loads(result.stdout)["plugins"]}
+
+
+PINNED = {"source": "github", "repo": "stevengonsalvez/plugly-memory", "path": "plugin", "ref": "v5.2.6"}
+
+
+@needs_jq
+@pytest.mark.parametrize("present", [["reflect"], ["plugly-memory"], ["reflect", "plugly-memory"]])
+def test_both_identities_end_up_pinned_to_the_same_tag(present):
+    plugins = _by_name(_pin([_entry(name) for name in present] + [_entry("unrelated")]))
+    assert plugins["plugly-memory"]["source"] == PINNED
+    assert plugins["reflect"]["source"] == PINNED          # existing reflect@ installs keep updating
+    assert plugins["unrelated"]["source"]["ref"] == "v5.2.5"
+
+
+@needs_jq
+def test_the_added_identity_copies_the_existing_entry_but_keeps_its_own_name():
+    plugins = _by_name(_pin([_entry("reflect", description="legacy text", strict=False)]))
+    assert plugins["plugly-memory"]["description"] == "legacy text"
+    assert plugins["plugly-memory"]["name"] == "plugly-memory"
+
+
+@needs_jq
+def test_no_renames_key_is_written():
+    result = _pin([_entry("reflect")])
+    assert "renames" not in json.loads(result.stdout)
+
+
+@needs_jq
+@pytest.mark.parametrize("entries", [[], [_entry("reflect"), _entry("reflect")], [{"name": "reflect", "source": "./plugin"}]])
+def test_pinning_rejects_missing_duplicate_or_unpinnable_entries(entries):
+    assert _pin(entries).returncode != 0
+
+
+def _workflow():
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
+def test_propagation_is_a_separate_job_that_runs_even_when_the_tag_already_exists():
+    jobs = _workflow()["jobs"]
+    propagate = jobs["propagate"]
+    assert propagate["needs"] == "release"
+    # not gated on a new tag having been cut: a rerun after a failure must still propagate
+    assert "release == 'true'" not in propagate["if"]
+    assert "needs.release.result == 'success'" in propagate["if"]
+    assert jobs["release"]["outputs"]["tag"]
+    release_steps = " ".join(step.get("name", "") for step in jobs["release"]["steps"])
+    assert "marketplace" not in release_steps.lower()
+
+
+def test_propagation_waits_for_the_renamed_repository_before_any_write():
+    steps = [step.get("name", "") for step in _workflow()["jobs"]["propagate"]["steps"]]
+    verify = next(i for i, name in enumerate(steps) if "renamed repository answers" in name)
+    checkout = next(i for i, name in enumerate(steps) if name.startswith("Checkout marketplace"))
+    push = next(i for i, name in enumerate(steps) if "push" in name.lower())
+    assert verify < checkout < push
+    run = _workflow()["jobs"]["propagate"]["steps"][verify]["run"]
+    assert "git/ref/tags/" in run and "exit 1" in run

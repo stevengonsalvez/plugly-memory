@@ -8,9 +8,11 @@ name: release
 #   2. no-ops if tag vX.Y.Z already exists (idempotent , safe on every push),
 #   3. else: guards manifest-version drift, builds a changelog, tags vX.Y.Z,
 #      cuts a GitHub Release, and
-#   4. propagates the new tag into the agents-in-a-box marketplace by setting
-#      plugins[reflect].source.ref = vX.Y.Z (direct push, mirrors the proven
-#      homebrew-tap job in ai-coder-rules/release.yml).
+#   4. in a SEPARATE job, propagates the tag into the agents-in-a-box marketplace
+#      by pinning BOTH the plugly-memory and the legacy reflect entries to the same
+#      tag (so existing reflect@ installs keep updating). That job runs whether or
+#      not this run cut the tag, only proceeds once the renamed repository answers
+#      and carries the tag, and can be re-run on its own after a failure.
 #
 # workflow_dispatch is kept as a manual re-run / backfill path.
 
@@ -41,8 +43,10 @@ env:
 
 jobs:
   release:
-    name: tag + release + propagate
+    name: tag + release
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,47 +132,69 @@ jobs:
           body: ${{ steps.changelog.outputs.body }}
           draft: false
 
-      # ---- Propagate the new tag into the agents-in-a-box marketplace pin ----
-      # GITHUB_TOKEN cannot push to another repo; MARKETPLACE_REPO_TOKEN is a
-      # PAT (or GitHub App token) with contents:write on MARKETPLACE_REPO.
+  # ---- Propagate the tag into the agents-in-a-box marketplace pin ----
+  # GITHUB_TOKEN cannot push to another repo; MARKETPLACE_REPO_TOKEN is a
+  # PAT (or GitHub App token) with contents:write on MARKETPLACE_REPO.
+  # Independent of `release`: if this job fails (repository not renamed yet, token,
+  # push race), "Re-run failed jobs" retries it without touching the tag.
+  propagate:
+    name: propagate marketplace pin
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+    steps:
+      - name: Verify the renamed repository answers and carries the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh api "repos/${PLUGIN_SOURCE_REPO}/git/ref/tags/${TAG}" --jq .ref; then
+            echo "::error::${PLUGIN_SOURCE_REPO} does not answer yet or has no tag ${TAG}. Rename the GitHub repository, then re-run this job; the release job does not need to run again."
+            exit 1
+          fi
+
       - name: Checkout marketplace repo
-        if: steps.guard.outputs.release == 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ env.MARKETPLACE_REPO }}
           token: ${{ secrets.MARKETPLACE_REPO_TOKEN }}
           path: marketplace
 
-      - name: Migrate marketplace identity and source pin + push
-        if: steps.guard.outputs.release == 'true'
+      - name: Pin both plugin identities to the tag + push
         working-directory: marketplace
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          FILE="${{ env.MARKETPLACE_FILE }}"
-          NAME="${{ env.PLUGIN_NAME }}"
+          FILE="${MARKETPLACE_FILE}"
+          NAME="${PLUGIN_NAME}"
 
-          # Migrate exactly one old or canonical entry. Fail on duplicates rather
-          # than enabling both identities and registering hooks twice.
+          # Keep the legacy entry next to the canonical one, both on the same source and tag:
+          # existing `reflect@` installs keep updating while new installs use plugly-memory.
+          # At least one managed entry must exist to copy from; duplicates of one name fail.
           jq --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" \
              --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" '
-            ([.plugins[] | select(.name == $name or .name == $old)] | length) as $count |
-            if $count != 1 then error("expected exactly one managed plugin entry")
+            ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |
+            if ($managed | length) < 1 then error("expected at least one managed plugin entry")
+            elif ([$managed[].name] | length) != ([$managed[].name] | unique | length)
+              then error("duplicate managed plugin entry")
+            elif any($managed[]; (.source | type) != "object") then error("managed entry has no object source")
             else
-              .plugins |= map(
-                if (.name == $name or .name == $old) and (.source | type) == "object"
-                then .name = $name | .source.repo = $repo | .source.ref = $ref
-                else . end) |
-              .renames = ((.renames // {}) + {($old): $name})
+              ($managed[0]) as $template |
+              .plugins |= (
+                map(if (.name == $name or .name == $old)
+                    then .source.repo = $repo | .source.ref = $ref else . end)
+                + ([$name, $old] | map(select(. as $n | [$managed[].name] | index($n) | not))
+                                 | map(. as $n | $template | .name = $n | .source.repo = $repo | .source.ref = $ref))
+              )
             end
           ' "$FILE" > "$FILE.tmp" && mv "$FILE.tmp" "$FILE"
 
-          jq -e --arg name "$NAME" --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" '
-            [.plugins[] | select(.name == $name and .source.repo == $repo and .source.ref == $ref)] |
-            length == 1
+          jq -e --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" '
+            ([.plugins[] | select(.name == $name and .source.repo == $repo and .source.ref == $ref)] | length) == 1 and
+            ([.plugins[] | select(.name == $old and .source.repo == $repo and .source.ref == $ref)] | length) == 1
           ' "$FILE" >/dev/null
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "$FILE"
-          git commit -m "chore: pin ${NAME} plugin to ${TAG}" || { echo "no change"; exit 0; }
+          git commit -m "chore: pin ${NAME} and ${LEGACY_PLUGIN_NAME} plugins to ${TAG}" || { echo "no change"; exit 0; }
           git push
