@@ -7,17 +7,8 @@ import argparse, hashlib, json, os, sys, tempfile
 
 from datetime import datetime, timezone
 from pathlib import Path
-try:
-    import fcntl
-except ImportError:  # Windows: no advisory lock available; best effort, never an import failure
-    fcntl = None
 
-
-def _flock(lock, operation: str) -> None:
-    if fcntl is not None:
-        fcntl.flock(lock, getattr(fcntl, operation))
-
-
+from reflect_kb import _filelock
 from reflect_kb.identity import getenv
 
 MAX_RECORDS = 200
@@ -59,7 +50,7 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
 
     _state_dir().mkdir(parents=True, exist_ok=True)
     with open(_lock_path(), "w") as lock:
-        _flock(lock, "LOCK_EX")
+        _filelock.lock(lock)
         try:
             doc = _load()
             now = datetime.now(timezone.utc).timestamp()
@@ -88,11 +79,11 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
             _save(doc)
             return id_
         finally:
-            _flock(lock, "LOCK_UN")
+            _filelock.unlock(lock)
 
 def ack(ids: list[str] | None = None) -> int:
     with open(_lock_path(), "w") as lock:
-        _flock(lock, "LOCK_EX")
+        _filelock.lock(lock)
         doc = _load()
         n = 0
         for rec in doc["errors"]:
@@ -102,7 +93,7 @@ def ack(ids: list[str] | None = None) -> int:
                     n += 1
         doc["updated_at"] = _now_iso()
         _save(doc)
-        _flock(lock, "LOCK_UN")
+        _filelock.unlock(lock)
         return n
 
 def count_unacked() -> int:

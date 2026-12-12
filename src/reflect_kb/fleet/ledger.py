@@ -25,21 +25,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-try:
-    import fcntl
-except ImportError:  # Windows: no advisory lock available; best effort, never an import failure
-    fcntl = None
-
-
-def _flock(lock, operation: str) -> None:
-    if fcntl is not None:
-        fcntl.flock(lock, getattr(fcntl, operation))
-
 import json
 import os
 import tempfile
 from typing import Optional
 
+from reflect_kb import _filelock
 from reflect_kb.metrics import write_metric
 
 from reflect_kb.identity import getenv
@@ -109,7 +100,7 @@ def record_occurrence(content_hash: str, doc_id: str, path: Optional[Path] = Non
     """
     state_dir().mkdir(parents=True, exist_ok=True)
     with open(_lock_path(), "w") as lock:
-        _flock(lock, "LOCK_EX")
+        _filelock.lock(lock)
         try:
             ledger = load_ledger(path)
             now = _now_iso()
@@ -141,7 +132,7 @@ def record_occurrence(content_hash: str, doc_id: str, path: Optional[Path] = Non
                 )
             return dict(entry)
         finally:
-            _flock(lock, "LOCK_UN")
+            _filelock.unlock(lock)
 
 
 def stats(path: Optional[Path] = None) -> dict:
