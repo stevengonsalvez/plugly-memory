@@ -311,7 +311,7 @@ body::after {
     <h1>Open Knowledge Format vs reflect: adopt, borrow, or ignore?</h1>
     <div class="meta-row">
       <span><span class="k">Date</span><span class="v">2026-09-24</span></span>
-      <span><span class="k">Repo</span><span class="v">ainb-reflect-memory @ 48968dd</span></span>
+      <span><span class="k">Repo</span><span class="v">ainb-reflect-memory</span></span>
       <span><span class="k">Source</span><span class="v">GoogleCloudPlatform/open-knowledge-format SPEC v0.2</span></span>
       <span class="status-badge">Draft · for decision</span>
     </div>
@@ -325,7 +325,7 @@ body::after {
       <ul>
         <li>OKF is a <b>file format</b>, not a retrieval system. The spec says serving and search are out of scope. <span class="tag f">fact · SPEC §1</span></li>
         <li>reflect notes are already markdown files with frontmatter. OKF conformance is mostly a backfill of the <code>type</code> field. <span class="tag f">fact · SPEC §11</span></li>
-        <li>56% of sampled live notes have no <code>type</code> field (1,669 of 3,000). <span class="tag f">fact · measured today</span></li>
+        <li>Most notes in a sampled KB have no <code>type</code> field. <span class="tag f">fact · KB sample</span></li>
         <li>OKF's most-requested open issues are typed relationships and supersession. reflect already has both. <span class="tag f">fact · issues #16 #22 #11</span></li>
         <li>No benchmarks exist for OKF's approach of browsing <code>index.md</code> files. Any efficiency claim needs our own benchmark first. <span class="tag i">inference</span></li>
       </ul>
@@ -344,7 +344,7 @@ body::after {
           <line x1="130" y1="65" x2="168" y2="65"/><line x1="330" y1="65" x2="368" y2="65"/><line x1="560" y1="65" x2="598" y2="65"/>
         </g>
         <rect x="10" y="40" width="120" height="50" rx="8" fill="#FFFFFF" stroke="#D1CFC5" stroke-width="1.5"/><text x="70" y="70" text-anchor="middle" fill="#141413">Agent</text>
-        <rect x="170" y="40" width="160" height="50" rx="8" fill="#F5DDD4" stroke="#B85C3E" stroke-width="1.5"/><text x="250" y="62" text-anchor="middle" fill="#141413">root index.md</text><text x="250" y="80" text-anchor="middle" font-size="11" fill="#B0432D">7,785 notes ≈ 195k tok if flat</text>
+        <rect x="170" y="40" width="160" height="50" rx="8" fill="#F5DDD4" stroke="#B85C3E" stroke-width="1.5"/><text x="250" y="62" text-anchor="middle" fill="#141413">root index.md</text><text x="250" y="80" text-anchor="middle" font-size="11" fill="#B0432D">grows with every note if flat</text>
         <rect x="370" y="40" width="190" height="50" rx="8" fill="#FFFFFF" stroke="#D1CFC5" stroke-width="1.5"/><text x="465" y="62" text-anchor="middle" fill="#141413">sub-index.md ×2</text><text x="465" y="80" text-anchor="middle" font-size="11" fill="#87867F">LLM picks from one-line summaries</text>
         <rect x="600" y="40" width="170" height="50" rx="8" fill="#FFFFFF" stroke="#D1CFC5" stroke-width="1.5"/><text x="685" y="62" text-anchor="middle" fill="#141413">concept.md ×2-3</text><text x="685" y="80" text-anchor="middle" font-size="11" fill="#87867F">cat into context</text>
         <text x="790" y="58" fill="#141413" font-size="12">4-6 tool turns</text><text x="790" y="76" fill="#141413" font-size="12">~5-6k tok / query</text><text x="790" y="94" fill="#6E5B33" font-size="11" font-family="ui-monospace,monospace">estimate, untested</text>
@@ -368,7 +368,7 @@ body::after {
       <li>reflect pipeline: <code>plugin/skills/recall/scripts/recall.py:3080-3186</code>, RRF k=60 <code>:1474-1493</code>, rerank boosts <code>:1834-1905</code>.</li>
       <li>1,500-char cap: <code>plugin/skills/recall/hooks/user_prompt_submit_recall.py:102,595-596</code>.</li>
       <li>p50 12.8s: <code>tests/eval/results/baseline.json</code>.</li>
-      <li>195k estimate: 7,785 notes × ~25 tokens per index line. The 5-6k figure assumes 3 index files of ~50 lines plus 2-3 note files. Both are inference.</li>
+      <li>Flat-index estimate: ~25 tokens per index line, so thousands of notes cost tens of thousands of tokens or more. The 5-6k figure assumes 3 index files of ~50 lines plus 2-3 note files. Both are inference.</li>
     </ul></details>
   </section>
 
@@ -381,7 +381,7 @@ body::after {
       <thead><tr><th>Concern</th><th>OKF v0.2</th><th>reflect</th></tr></thead>
       <tbody>
         <tr><td>Unit</td><td class="same">Concept: <code>.md</code> + YAML frontmatter</td><td class="same">Learning: <code>.md</code> + YAML frontmatter</td></tr>
-        <tr><td>Required fields</td><td><code>type</code> only</td><td>Many in template. Only 44% of live notes have <code>type</code></td></tr>
+        <tr><td>Required fields</td><td><code>type</code> only</td><td>Many in template. Most sampled notes lack <code>type</code></td></tr>
         <tr><td>Identity</td><td>File path (renaming a file changes its ID)</td><td class="win"><code>id</code> field (but 3 writers use 3 ID schemes)</td></tr>
         <tr><td>Relations</td><td>Untyped markdown links</td><td class="win">14 typed relationship kinds, with valid-from/valid-to dates on edges</td></tr>
         <tr><td>Supersession</td><td><code>status: deprecated</code> + prose</td><td class="win"><code>superseded_by</code>, DB <code>is_latest</code> (the ranker ignores <code>superseded_by</code> ⚠)</td></tr>
@@ -403,7 +403,7 @@ body::after {
       <li>Ranker ignores note <code>superseded_by</code>: it is referenced only in the edge-date filter, <code>recall.py:1396-1442</code>.</li>
       <li>Drain writer writes no <code>provenance</code> block and no <code>discovery_tokens</code>: <code>plugin/scripts/drain_extract.py:229-251</code>.</li>
       <li>3 ID schemes: <code>learnings_cli.py:106-122</code>, <code>drain_extract.py:147-156</code>, <code>user_prompt_submit_recall.py:387</code>.</li>
-      <li><code>type</code> sample: 3,000 of 5,759 files in <code>~/.learnings/documents</code>. 1,669 have no <code>type</code>; <code>LEARNING</code> ×941, <code>learning</code> ×389.</li>
+      <li><code>type</code> sample: files in <code>~/.learnings/documents</code>. Most have no <code>type</code>; the rest split between <code>LEARNING</code> and <code>learning</code>.</li>
       <li>OKF trust tiers: SPEC §5.3, <code>trust_tier()</code> in <code>src/reference_agent/bundle/document.py</code>.</li>
     </ul></details>
   </section>
@@ -417,10 +417,10 @@ body::after {
         <h3>reflect (hook search and injection)</h3>
         <div class="big">≤ ~375 <small>tok delivered per prompt · 0 agent turns</small></div>
         <ul>
-          <li>+ Keyword, vector and graph search handle 7.8k notes. Golden-query benchmark: R@5 1.0, MRR 0.94. <span class="tag f">fact</span></li>
+          <li>+ Keyword, vector and graph search handle thousands of notes. Golden-query benchmark: R@5 1.0, MRR 0.94. <span class="tag f">fact</span></li>
           <li>+ Works without the agent choosing to look. <span class="tag f">fact</span></li>
           <li>− p50 retrieval takes 12.8s and loads local models. <span class="tag f">fact</span></li>
-          <li>− Injects on every prompt, including system events: 26% of recalls in 30 days fired on <code>&lt;task-notification&gt;</code> text. <span class="tag f">fact</span></li>
+          <li>− Injects on every prompt, including system events: a significant share of recalls fired on <code>&lt;task-notification&gt;</code> text. <span class="tag f">fact</span></li>
           <li>− A 20-query golden set and a 50-question LOCOMO pilot are small samples. <span class="tag i">inference</span></li>
         </ul>
       </div>
@@ -471,9 +471,9 @@ body::after {
     <div class="box warn" style="margin-top:16px">
       <h3>Fix these first, or the numbers are wrong</h3>
       <ul>
-        <li><code>recall_log.jsonl</code> logs <code>injected_tokens</code> <b>before</b> the hook truncates to 1,500 chars. Logged p50 2,879 tok ≠ what the model receives. <span class="tag f">fact · recall.py:2622-2657</span></li>
+        <li><code>recall_log.jsonl</code> logs <code>injected_tokens</code> <b>before</b> the hook truncates to 1,500 chars. The logged figure overstates what the model receives. <span class="tag f">fact · recall.py:2622-2657</span></li>
         <li>"D → R, tok saved" uses a default D (e.g. 2,000 for corrections) because the drain writer never sets <code>discovery_tokens</code>. <span class="tag f">fact · recall.py:400-407</span></li>
-        <li>Recall runs on <code>&lt;task-notification&gt;</code> payloads: 176 of 677 calls, ~599k logged tokens in 30 days. <span class="tag f">fact · recall_log.jsonl</span></li>
+        <li>Recall runs on <code>&lt;task-notification&gt;</code> payloads, spending recall output on text that is not user intent. <span class="tag f">fact · recall_log.jsonl</span></li>
       </ul>
     </div>
   </section>
@@ -511,7 +511,7 @@ body::after {
         <span class="opt-label">Option B</span>
         <h3>Store notes as OKF directly</h3>
         <p class="desc">Make <code>documents/</code> itself an OKF bundle: rewrite frontmatter, generate an <code>index.md</code> per directory, use paths as IDs.</p>
-        <div class="pc"><div>− Migrating 7.8k notes. Path-as-ID clashes with shards and <code>id</code> field. Spec changes break us directly.</div></div>
+        <div class="pc"><div>− Migrating thousands of notes. Path-as-ID clashes with shards and <code>id</code> field. Spec changes break us directly.</div></div>
         <div class="scores">
           <div class="score-row"><span class="label">Accuracy</span><span class="bar"><span class="fill" style="width:100%"></span></span><span class="val">5</span></div>
           <div class="score-row"><span class="label">Tokens</span><span class="bar"><span class="fill" style="width:100%"></span></span><span class="val">5</span></div>
@@ -539,7 +539,7 @@ body::after {
         <span class="opt-label">Option D</span>
         <h3>Switch to OKF-style browsing</h3>
         <p class="desc">Replace hook injection with agents reading <code>index.md</code> files and following links.</p>
-        <div class="pc"><div>− Throws away hybrid search. Probably more tokens and lower recall at 7.8k notes (untested).</div></div>
+        <div class="pc"><div>− Throws away hybrid search. Probably more tokens and lower recall at thousands of notes (untested).</div></div>
         <div class="scores">
           <div class="score-row"><span class="label">Accuracy</span><span class="bar"><span class="fill" style="width:40%"></span></span><span class="val">2?</span></div>
           <div class="score-row"><span class="label">Tokens</span><span class="bar"><span class="fill" style="width:20%"></span></span><span class="val">1?</span></div>
@@ -557,7 +557,7 @@ body::after {
     <div class="sec-head"><span class="num">07</span><h2>Lift and shift</h2></div>
     <p class="sec-intro">These are independent of the option chosen, except #5 which only matters for A or B.</p>
     <ol class="steps">
-      <li><b>Backfill and normalise <code>type</code>.</b> 56% of notes have none; the rest use two casings. This alone makes notes OKF-conformant. <span class="eff">S · no dependencies</span></li>
+      <li><b>Backfill and normalise <code>type</code>.</b> Most sampled notes have none; the rest use two casings. This alone makes notes OKF-conformant. <span class="eff">S · no dependencies</span></li>
       <li><b>Trust tiers.</b> Record <code>verified: human:&lt;id&gt;</code> when a user confirms a correction. Derive the tier from who verified the note and map it to <code>authority</code>/<code>quarantine</code>. <span class="eff">M · conflicts with Rule S9 (frontmatter never changes): keep it in the DB, write it only on export</span></li>
       <li><b>Per-claim source footnotes</b> in single-shot writer output, and fill the <code>provenance</code> block the writer skips today. <span class="eff">S</span></li>
       <li><b><code>stale_after</code></b> as an alias of <code>forget_after</code>, as an absolute date. <span class="eff">XS</span></li>
