@@ -21,6 +21,9 @@ from pathlib import Path
 
 import click
 
+from reflect_kb import _filelock
+
+_WINDOWS = os.name == "nt"
 HARNESSES = ("codex", "copilot", "hermes")
 
 
@@ -96,6 +99,44 @@ def _digest(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def _digest_v1(path: Path) -> str | None:
+    """Digest used by journal version 1 (kept only to verify and recover those transactions)."""
+    if not path.exists():
+        return None
+    digest = hashlib.sha256()
+    if path.is_file():
+        digest.update(path.read_bytes())
+    else:
+        for entry in sorted(path.rglob("*")):
+            digest.update(str(entry.relative_to(path)).encode())
+            digest.update(b"d" if entry.is_dir() else b"f")
+            if entry.is_file():
+                digest.update(entry.read_bytes())
+    return digest.hexdigest()
+
+
+def _digest_for(journal: dict):
+    return _digest_v1 if journal.get("version") == 1 else _digest
+
+
+def _remove_path(path: Path) -> None:
+    """Delete a file, a link (never its target) or a tree."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _fsync_chain(path: Path, stop: Path) -> None:
+    """Sync a directory and every parent up to and including stop (new ancestors included)."""
+    current = path
+    while True:
+        _fsync_dir(current)
+        if current == stop or current == current.parent:
+            return
+        current = current.parent
+
+
 def _fsync_dir(path: Path) -> None:
     if os.name != "posix":
         return
@@ -144,21 +185,6 @@ def _write_journal(path: Path, data: dict) -> None:
     _fsync_dir(path.parent)
 
 
-def _try_lock(handle) -> None:
-    # Imported here so the CLI (including --help) loads where fcntl does not exist.
-    try:
-        import fcntl
-    except ImportError:
-        import msvcrt
-
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            raise BlockingIOError from None
-        return
-    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
 @contextmanager
 def _locked(home: Path):
     root = home / ".reflect" / "rename-migrations"
@@ -167,39 +193,69 @@ def _locked(home: Path):
     os.chmod(root, 0o700)
     with (root / "migration.lock").open("a") as lock:
         try:
-            _try_lock(lock)
+            _filelock.lock(lock, blocking=False)
         except BlockingIOError:
             raise click.ClickException("Another identity migration is active") from None
         yield root
 
 
-def _kill_group(process: subprocess.Popen) -> None:
-    try:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
+def _popen_kwargs() -> dict:
+    if _WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    return {"start_new_session": True}
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill the adapter and every descendant. POSIX: its process group; Windows: taskkill /T."""
+    if _WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
             process.kill()
-    except ProcessLookupError:
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:                      # the group is already gone
         pass
 
 
+@contextmanager
+def _signals_blocked():
+    """Hold interrupts back so cleanup cannot be cut short by a second Ctrl-C or SIGTERM."""
+    if _WINDOWS or not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def _run_adapter(command: list[str], timeout: float) -> subprocess.CompletedProcess:
-    """Run the adapter in its own process group; on any exit path the group is dead.
+    """Run the adapter in its own process group; on EVERY exit path its tree is dead.
 
     The migration lock is held by the caller until this returns, so a timeout,
-    interrupt or termination can never leave an adapter writing while rollback
-    restores files.
+    interrupt, termination or even a successful exit that left descendants behind
+    can never let an adapter keep writing while rollback restores files.
     """
     process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=(os.name == "posix"),
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **_popen_kwargs()
     )
     try:
         output, errors = process.communicate(timeout=timeout)
     except BaseException:
-        _kill_group(process)
-        process.communicate()
+        with _signals_blocked():
+            _kill_tree(process)
+            process.communicate()
         raise
+    with _signals_blocked():
+        _kill_tree(process)              # descendants that outlived the adapter (redirected pipes)
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command, output, errors)
     return subprocess.CompletedProcess(command, 0, output, errors)
@@ -229,7 +285,7 @@ def _restore(home: Path, backup: Path, journal: dict) -> None:
         source = backup / "files" / item["path"]
         _safe_tree(source, home)
         if item["existed"] and (
-            "before" not in item or _digest(source) != item["before"]
+            "before" not in item or _digest_for(journal)(source) != item["before"]
         ):
             raise click.ClickException("Backup integrity check failed; live files left untouched")
     journal["state"] = "restoring"
@@ -239,7 +295,7 @@ def _restore(home: Path, backup: Path, journal: dict) -> None:
         _safe_tree(target, home)
         progress = item.get("restore_state", "pending")
         expected = item.get("before")
-        actual = _digest(target)
+        actual = _digest_for(journal)(target)
         if progress == "restored":
             if actual != expected:
                 raise click.ClickException(f"Changed after restoration; refusing overwrite: {target}")
@@ -261,12 +317,11 @@ def _restore(home: Path, backup: Path, journal: dict) -> None:
                 shutil.copytree(source, stage, symlinks=True)
             else:
                 shutil.copy2(source, stage, follow_symlinks=False)
-            if _digest(stage) != expected:
+            if _digest_for(journal)(stage) != expected:
                 raise click.ClickException("Staged restore failed integrity check")
-        if target.is_dir():
-            shutil.rmtree(target)
-        elif target.exists():
-            target.unlink()
+        _remove_path(target)
+        if target.parent.exists():
+            _fsync_dir(target.parent)        # the deletion itself must be durable before the journal advances
         if item["existed"]:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(stage), str(target))
@@ -341,9 +396,9 @@ def apply(home: Path, harness: str):
                     raise click.ClickException("Files changed during snapshot; migration not started")
                 _fsync_tree(destination, backup.parent)
         journal_path = backup / "journal.json"
-        # Snapshot data, its directory entries and the journal are durable before
-        # the adapter mutates anything.
-        _fsync_dir(backup)
+        # Snapshot data, the transaction directory and every directory created on the way
+        # to it are durable before the adapter mutates anything.
+        _fsync_chain(backup, stop=home)
         _write_journal(journal_path, journal)
         journal["state"] = "applying"
         _write_journal(journal_path, journal)
@@ -381,7 +436,7 @@ def rollback(transaction: str, home: Path):
         if not journal_path.is_file():
             raise click.ClickException("Unknown migration transaction")
         journal = json.loads(journal_path.read_text())
-        if journal.get("home") != str(home) or journal.get("version") != 2:
+        if journal.get("home") != str(home) or journal.get("version") not in (1, 2):
             raise click.ClickException("Migration journal does not match this home")
         expected_paths = {str(p.relative_to(home)) for p in _paths(home, journal["harness"])}
         if {item["path"] for item in journal["paths"]} != expected_paths:
@@ -392,7 +447,7 @@ def rollback(transaction: str, home: Path):
         for item in journal["paths"]:
             target = home / item["path"]
             _safe_tree(target, home)
-            if journal["state"] == "complete" and _digest(target) != item["after"]:
+            if journal["state"] == "complete" and _digest_for(journal)(target) != item["after"]:
                 raise click.ClickException(f"Changed since migration; refusing overwrite: {target}")
         _restore(home, backup, journal)
         journal["state"] = "rolled_back"

@@ -336,3 +336,185 @@ def test_snapshot_and_journal_are_fsynced_before_the_adapter_starts(tmp_path, mo
     monkeypatch.setattr(migration, "_run_adapter", adapter)
     assert invoke("apply", "--home", tmp_path, "--harness", "codex").exit_code == 0
     assert seen["files"] >= 2 and seen["dirs"] >= 2, seen   # snapshot files and their directories
+
+
+# --- round 2 hardening ------------------------------------------------------------
+
+def test_a_descendant_with_redirected_pipes_cannot_outlive_a_successful_adapter(tmp_path):
+    marker = tmp_path / "descendant-wrote"
+    script = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        f"\"import time; time.sleep(1.5); open({str(marker)!r}, 'w').write('x')\"],"
+        " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)\n"
+    )
+    result = migration._run_adapter([sys.executable, "-c", script], timeout=10)
+    assert result.returncode == 0
+    time.sleep(2.5)
+    assert not marker.exists(), "the adapter's descendant kept writing after a successful exit"
+
+
+def test_cleanup_blocks_interrupt_signals_while_the_tree_is_killed(monkeypatch):
+    import signal
+
+    calls = []
+    real = signal.pthread_sigmask
+    monkeypatch.setattr(migration.signal, "pthread_sigmask", lambda how, mask: calls.append((how, set(mask))) or real(how, mask))
+    migration._run_adapter([sys.executable, "-c", "pass"], timeout=10)
+    blocked = [mask for how, mask in calls if how == signal.SIG_BLOCK]
+    assert blocked and {signal.SIGINT, signal.SIGTERM} <= blocked[0]
+    assert any(how == signal.SIG_SETMASK for how, _ in calls)          # and the previous mask is restored
+
+
+def test_windows_shutdown_kills_the_whole_tree_with_taskkill(monkeypatch):
+    seen = []
+
+    class FakeProcess:
+        pid = 4242
+
+        def kill(self):
+            seen.append("kill")
+
+    monkeypatch.setattr(migration, "_WINDOWS", True)
+    monkeypatch.setattr(migration.subprocess, "run", lambda cmd, **kw: seen.append(cmd))
+    migration._kill_tree(FakeProcess())
+    assert ["taskkill", "/F", "/T", "/PID", "4242"] in seen
+    assert "creationflags" in migration._popen_kwargs()                    # its own process group on Windows
+
+
+def _record_dir_syncs(monkeypatch):
+    events = []
+    real = migration._fsync_dir
+    monkeypatch.setattr(migration, "_fsync_dir", lambda path: (events.append(("fsync", Path(path))), real(path))[1])
+    return events
+
+
+def test_every_new_ancestor_and_the_transaction_dir_are_synced_before_the_adapter(tmp_path, monkeypatch):
+    events = _record_dir_syncs(monkeypatch)
+
+    def adapter(*args, **kwargs):
+        events.append(("adapter", None))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(migration, "_run_adapter", adapter)
+    assert invoke("apply", "--home", tmp_path, "--harness", "codex").exit_code == 0     # nothing to snapshot
+    before = {path for kind, path in events[: events.index(("adapter", None))] if kind == "fsync"}
+    tx = next(p for p in (tmp_path / ".reflect" / "rename-migrations").iterdir() if p.is_dir())
+    for expected in (tx, tx.parent, tx.parent.parent, tmp_path):
+        assert expected in before, f"{expected} was not synced before the adapter started"
+
+
+def test_rollback_syncs_the_parent_of_a_deleted_path_before_marking_it_restored(tmp_path, monkeypatch):
+    first = invoke("apply", "--home", tmp_path, "--harness", "codex")      # .codex/skills did not exist before
+    assert first.exit_code == 0, first.output
+    tx = first.output.strip().split()[-1]
+    events = _record_dir_syncs(monkeypatch)
+    real_write = migration._write_journal
+
+    def spy(path, data):
+        events.append(("journal", [item.get("restore_state") for item in data["paths"]]))
+        return real_write(path, data)
+
+    monkeypatch.setattr(migration, "_write_journal", spy)
+    assert invoke("rollback", tx, "--home", tmp_path).exit_code == 0
+    restored = next(i for i, (kind, value) in enumerate(events) if kind == "journal" and value and value[0] == "restored")
+    restoring = max(i for i, (kind, value) in enumerate(events[:restored]) if kind == "journal" and value and value[0] == "restoring")
+    synced_between = [path for kind, path in events[restoring:restored] if kind == "fsync"]
+    assert tmp_path / ".codex" in synced_between, "the parent of the deleted path was not synced before advancing the journal"
+
+
+def _v1_digest_tree(path):
+    """The pre-hardening digest, as recorded in journals written by the earlier migration code."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    if path.is_file():
+        digest.update(path.read_bytes())
+    else:
+        for entry in sorted(path.rglob("*")):
+            digest.update(str(entry.relative_to(path)).encode())
+            digest.update(b"d" if entry.is_dir() else b"f")
+            if entry.is_file():
+                digest.update(entry.read_bytes())
+    return digest.hexdigest()
+
+
+def _seed_v1_transaction(home, state, after_edit=False):
+    skills = home / ".codex" / "skills"
+    (skills / "mine").mkdir(parents=True)
+    (skills / "mine" / "SKILL.md").write_text("original")
+    tx = "b" * 32
+    backup = home / ".reflect" / "rename-migrations" / tx
+    snapshot = backup / "files" / ".codex" / "skills"
+    snapshot.parent.mkdir(parents=True)
+    import shutil
+
+    shutil.copytree(skills, snapshot)
+    item = {"path": ".codex/skills", "existed": True, "before": _v1_digest_tree(snapshot)}
+    hooks = {"path": ".codex/hooks.json", "existed": False, "before": None}
+    (skills / "mine" / "SKILL.md").write_text("migrated")                  # what the adapter did
+    if state == "complete":
+        item["after"] = _v1_digest_tree(skills)
+        hooks["after"] = None
+    if after_edit:
+        (skills / "mine" / "SKILL.md").write_text("a later user edit")
+    (backup / "journal.json").write_text(json.dumps(
+        {"version": 1, "home": str(home), "harness": "codex", "state": state, "paths": [item, hooks]}))
+    return tx
+
+
+def test_rollback_recovers_an_interrupted_v1_transaction(tmp_path):
+    tx = _seed_v1_transaction(tmp_path, "applying")
+    result = invoke("rollback", tx, "--home", tmp_path)
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / ".codex" / "skills" / "mine" / "SKILL.md").read_text() == "original"
+
+
+def test_rollback_verifies_a_completed_v1_transaction_and_refuses_later_edits(tmp_path):
+    tx = _seed_v1_transaction(tmp_path, "complete", after_edit=True)
+    refused = invoke("rollback", tx, "--home", tmp_path)
+    assert refused.exit_code != 0
+    assert (tmp_path / ".codex" / "skills" / "mine" / "SKILL.md").read_text() == "a later user edit"
+    other = tmp_path / "second"
+    other.mkdir()
+    tx2 = _seed_v1_transaction(other, "complete")
+    assert invoke("rollback", tx2, "--home", other).exit_code == 0
+    assert (other / ".codex" / "skills" / "mine" / "SKILL.md").read_text() == "original"
+
+
+def test_removing_a_symlinked_path_unlinks_it_and_leaves_the_target(tmp_path):
+    target = tmp_path / "real"
+    target.mkdir()
+    (target / "keep").write_text("x")
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    migration._remove_path(link)
+    assert not link.exists() and not link.is_symlink()
+    assert (target / "keep").read_text() == "x"
+
+
+def test_windows_locks_wrap_the_whole_error_ledger_update(tmp_path, monkeypatch):
+    from reflect_kb import _filelock, errors
+    from reflect_kb.fleet import ledger
+
+    events = []
+
+    class FakeMsvcrt:
+        LK_LOCK, LK_NBLCK, LK_UNLCK = 1, 2, 0
+
+        @staticmethod
+        def locking(fd, mode, size):
+            events.append("unlock" if mode == 0 else "lock")
+
+    monkeypatch.setattr(_filelock, "fcntl", None)
+    monkeypatch.setattr(_filelock, "msvcrt", FakeMsvcrt)
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path))
+    real_save = errors._save
+    monkeypatch.setattr(errors, "_save", lambda doc: (events.append("save"), real_save(doc))[1])
+    errors.append("error", "src", "kind", "message")
+    assert events == ["lock", "save", "unlock"]
+    events.clear()
+    real_ledger_save = ledger.save_ledger
+    monkeypatch.setattr(ledger, "save_ledger", lambda *a, **k: (events.append("save"), real_ledger_save(*a, **k))[1])
+    ledger.record_occurrence("hash", "doc")
+    assert events[0] == "lock" and events[-1] == "unlock" and "save" in events
