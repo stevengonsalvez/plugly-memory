@@ -281,7 +281,7 @@ def is_okf_conformant(fm: Any) -> bool:
 
 # Strings safe to emit unquoted: identifier-like, so YAML cannot read them as a
 # number, timestamp, bool, null or structure. Anything else is double-quoted.
-_PLAIN = re.compile(r"^[A-Za-z_][A-Za-z0-9_./-]*$")
+_PLAIN = re.compile(r"^[A-Za-z_][A-Za-z0-9_./-]*\Z")
 _YAML_WORDS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false", "null"})
 # Characters JSON leaves raw that YAML would fold as line breaks or reject as
 # non-printable inside a double-quoted scalar; escape them explicitly.

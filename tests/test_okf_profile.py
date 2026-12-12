@@ -92,7 +92,7 @@ def test_vendored_plugin_copy_is_byte_identical():
     "plain", "yes", "No", "null", "~", "true", "1.0", "0x1F", "2026-01-01",
     "2026-01-01T00:00:00Z", "a: b", "# not a comment", "a, b", "[x]", "{y}",
     "- dash", "human:alice", "/abs/path.md", 'say "hi" \\ there', "tab\there",
-    "multi\nline", "unicode é中", "emoji \U0001F600", "sep  \x85",
+    "multi\nline", "trailing\n", "unicode é中", "emoji \U0001F600", "sep  \x85",
     "ctl\x7f\x9f﻿", "", " padded ", "---", "line ---", "@at", "`tick`",
     None, True, False, 0, -7, 0.5, 1e-9, -2.5e+300, float("nan"), float("inf"),
     ["a", "yes", 1], {"by": "reflect-cli/1.0", "at": "2026-10-05T00:00:00Z"},
