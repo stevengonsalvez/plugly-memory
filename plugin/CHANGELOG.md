@@ -39,9 +39,9 @@ stdlib-only `okf_profile.py`, vendored byte-identically into `plugin/scripts/`
 without `plugin/scripts/` (so `okf_profile.py` cannot be imported), fall back
 to a minimal renderer: `type: learning` plus the captured fields, but no
 `generated` or the other keys `okf_profile.to_okf` derives. `reflect add` and
-team share store a note verbatim, without OKF keys, when its frontmatter cannot
-be parsed or safely edited (invalid YAML, non-UTF-8 bytes); `reflect add`
-prints a warning, team share copies it silently.
+team share preserve a note's original bytes, without adding OKF keys, when its
+frontmatter cannot be parsed or safely edited (invalid YAML, non-UTF-8 bytes);
+`reflect add` prints a warning, team share copies it silently.
 
 **Rule S9 reworded.** Frontmatter stays immutable after write, with one narrow
 carve-out: only `status`, `verified` and `stale_after` may be rewritten in
