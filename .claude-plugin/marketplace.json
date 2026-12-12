@@ -23,6 +23,21 @@
         "retrieval",
         "long-term-memory"
       ]
+    },
+    {
+      "name": "reflect",
+      "source": "./plugin",
+      "description": "Legacy name of plugly-memory, kept so existing reflect@ installs keep updating. Same plugin and source; install plugly-memory for new setups and never enable both on one harness.",
+      "strict": false,
+      "keywords": [
+        "memory",
+        "recall",
+        "learnings",
+        "graphrag",
+        "self-improvement",
+        "retrieval",
+        "long-term-memory"
+      ]
     }
   ]
 }
