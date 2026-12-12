@@ -558,7 +558,7 @@ body::after {
     <p class="sec-intro">These are independent of the option chosen, except #5 which only matters for A or B.</p>
     <ol class="steps">
       <li><b>Backfill and normalise <code>type</code>.</b> <code>reflect add</code> did not require it and readers keep its case as written. This alone makes notes OKF-conformant. <span class="eff">S · no dependencies</span></li>
-      <li><b>Trust tiers.</b> Record <code>verified: human:&lt;id&gt;</code> when a user confirms a correction. Derive the tier from who verified the note and map it to <code>authority</code>/<code>quarantine</code>. <span class="eff">M · conflicts with Rule S9 (frontmatter never changes): keep it in the DB, write it only on export</span></li>
+      <li><b>Trust tiers.</b> Record <code>verified: human:&lt;id&gt;</code> when a user confirms a correction. Derive the tier from who verified the note and map it to <code>authority</code>/<code>quarantine</code>. <span class="eff">M · Rule S9 lets <code>verified</code> be rewritten in place (the lifecycle carve-out in <code>okf.set_lifecycle_fields</code>)</span></li>
       <li><b>Per-claim source footnotes</b> in single-shot writer output, and fill the <code>provenance</code> block the writer skips today. <span class="eff">S</span></li>
       <li><b><code>stale_after</code></b> as an alias of <code>forget_after</code>, as an absolute date. <span class="eff">XS</span></li>
       <li><b>Generated <code>index.md</code> per shard</b> so Codex/Copilot without hooks can browse by category. <span class="eff">S · reuse the <code>index</code> stage of staged recall</span></li>
@@ -584,7 +584,7 @@ body::after {
   <section>
     <div class="sec-head"><span class="num">09</span><h2>Open questions</h2></div>
     <div class="qs">
-      <div class="qcard"><h3>Rule S9 vs <code>verified</code></h3><p>OKF expects <code>verified</code> in frontmatter. Our Rule S9 says frontmatter never changes after writing. Proposed: keep it in the DB and write it into frontmatter only on export.</p></div>
+      <div class="qcard"><h3>Rule S9 vs <code>verified</code></h3><p>OKF expects <code>verified</code> in frontmatter. Rule S9 keeps frontmatter immutable after writing, except a lifecycle carve-out: <code>status</code>, <code>verified</code> and <code>stale_after</code> may be rewritten in place through <code>okf.set_lifecycle_fields</code>. Open: should a user confirmation write <code>verified</code> into the note, or stay in the DB and reach frontmatter only on export?</p></div>
       <div class="qcard"><h3>Export directory layout</h3><p>By <code>learning_type</code>, by category, or by shard? This decides how good <code>index.md</code> browsing is.</p></div>
       <div class="qcard"><h3>Contribute upstream?</h3><p>Typed relationships would close OKF's biggest gap. The maintainer has answered no issues yet, so the payoff is uncertain.</p></div>
       <div class="qcard"><h3>Is the spec stable enough?</h3><p>It shipped a breaking timestamp change without a version bump (#24). Pin the export to v0.2 and version our mapping.</p></div>
