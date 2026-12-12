@@ -494,6 +494,19 @@ def test_customized_legacy_record_is_not_owned_and_install_refuses(tmp_path, cha
     assert json.loads(path.read_text()) == config   # the user's file is untouched
 
 
+def test_refusal_and_uninstall_name_the_file_to_remove_by_hand(tmp_path):
+    path, copilot_dir, config = _legacy_drop_in(tmp_path)
+    config["hooks"][next(iter(config["hooks"]))][0]["timeoutSec"] = 1
+    path.write_text(json.dumps(config))
+    adapter = copilot_adapter.CopilotAdapter(script_file=ADAPTER)
+    with pytest.raises(RuntimeError, match=r"delete .*reflect\.json yourself") as raised:
+        adapter._write_hooks(copilot_dir / "hooks" / "plugly-memory.json", with_bg_drain=True)
+    assert str(path) in str(raised.value)
+    actions = adapter.uninstall_extra(home=tmp_path)
+    assert any(str(path) in action and "left" in action and "by hand" in action for action in actions)
+    assert path.exists()                                                  # still the user's file
+
+
 def test_extra_top_level_fields_or_duplicated_records_make_the_legacy_drop_in_the_users(tmp_path):
     path, copilot_dir, config = _legacy_drop_in(tmp_path)
     assert copilot_adapter._owns_legacy_hooks(path, copilot_dir)

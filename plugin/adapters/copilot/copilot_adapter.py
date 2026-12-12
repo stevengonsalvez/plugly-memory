@@ -567,9 +567,15 @@ class CopilotAdapter(AdapterBase):
         hooks_path = home / self.HARNESS_DIR / HOOKS_DIR / HOOKS_FILE
         actions: list[str] = []
         legacy_path = hooks_path.with_name("reflect.json")
-        if legacy_path.exists() and _owns_legacy_hooks(legacy_path, home / self.HARNESS_DIR):
-            legacy_path.unlink()
-            actions.append(f"removed legacy drop-in {legacy_path}")
+        if legacy_path.exists():
+            if _owns_legacy_hooks(legacy_path, home / self.HARNESS_DIR):
+                legacy_path.unlink()
+                actions.append(f"removed legacy drop-in {legacy_path}")
+            else:
+                actions.append(
+                    f"left {legacy_path} in place: not a recognized legacy drop-in; "
+                    f"delete it by hand if it only holds the old reflect hooks"
+                )
         if not hooks_path.exists():
             return actions
         # We own the whole file — delete it unconditionally (corrupt or not).
@@ -636,7 +642,12 @@ class CopilotAdapter(AdapterBase):
         if legacy_path.exists():
             remove_legacy = _owns_legacy_hooks(legacy_path, copilot_dir)
             if not remove_legacy:
-                raise RuntimeError(f"{legacy_path} is not a recognized legacy drop-in; refusing duplicate hook installation")
+                raise RuntimeError(
+                    f"{legacy_path} is not a recognized legacy drop-in; refusing duplicate hook installation. "
+                    f"If it is only the old reflect hooks (an older release wrote a variant this check does not "
+                    f"know), delete {legacy_path} yourself and run the install again; if you edited it, keep it "
+                    f"and remove its reflect entries by hand."
+                )
         config = _build_hooks_config(copilot_dir, with_bg_drain=with_bg_drain)
         hooks_path.parent.mkdir(parents=True, exist_ok=True)
         hooks_path.write_text(
