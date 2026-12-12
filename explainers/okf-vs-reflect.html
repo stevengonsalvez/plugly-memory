@@ -325,7 +325,7 @@ body::after {
       <ul>
         <li>OKF is a <b>file format</b>, not a retrieval system. The spec says serving and search are out of scope. <span class="tag f">fact · SPEC §1</span></li>
         <li>reflect notes are already markdown files with frontmatter. OKF conformance is mostly a backfill of the <code>type</code> field. <span class="tag f">fact · SPEC §11</span></li>
-        <li>Before OKF support, <code>reflect add</code> required <code>title</code>, <code>category</code> and <code>key_insight</code> but not <code>type</code>, so existing notes can lack it. <span class="tag f">fact · learnings_cli.py:441</span></li>
+        <li>Before OKF support, <code>reflect add</code> required <code>title</code>, <code>category</code> and <code>key_insight</code> but not <code>type</code>, so existing notes can lack it. <span class="tag f">fact · learnings_cli.py add</span></li>
         <li>Open OKF issues ask for typed relationships and supersession. reflect already has both. <span class="tag f">fact · issues #16 #22 #11</span></li>
         <li>No benchmarks exist for OKF's approach of browsing <code>index.md</code> files. Any efficiency claim needs our own benchmark first. <span class="tag i">inference</span></li>
       </ul>
@@ -365,8 +365,8 @@ body::after {
     </div>
     <details><summary>[evidence ▸]</summary><ul>
       <li>OKF progressive disclosure: SPEC §8. No search, embeddings, or token budgets in the spec (§1 non-goals).</li>
-      <li>reflect pipeline: <code>plugin/skills/recall/scripts/recall.py:3080-3186</code>, RRF k=60 <code>:1474-1493</code>, rerank boosts <code>:1834-1905</code>.</li>
-      <li>1,500-char cap: <code>plugin/skills/recall/hooks/user_prompt_submit_recall.py:102,595-596</code>.</li>
+      <li>reflect pipeline: <code>plugin/skills/recall/scripts/recall.py</code> <code>recall</code>, RRF k=60 <code>RRF_K</code>, rerank boosts <code>rerank_with_scores</code>.</li>
+      <li>1,500-char cap: <code>plugin/skills/recall/hooks/user_prompt_submit_recall.py</code> <code>USER_PROMPT_MAX_CHARS</code>, <code>filter_to_new</code>.</li>
       <li>p50 12.8s: <code>tests/eval/results/baseline.json</code>.</li>
       <li>Flat-index estimate: ~25 tokens per index line, so a hypothetical corpus of 5,000 notes costs ~125k tokens for one flat index. The 5-6k figure assumes 3 index files of ~50 lines plus 2-3 note files. Both are inference.</li>
     </ul></details>
@@ -384,7 +384,7 @@ body::after {
         <tr><td>Required fields</td><td><code>type</code> only</td><td><code>title</code>, <code>category</code>, <code>key_insight</code> for <code>reflect add</code>; <code>type</code> was not required</td></tr>
         <tr><td>Identity</td><td>File path (renaming a file changes its ID)</td><td class="win"><code>id</code> field (but 3 writers use 3 ID schemes)</td></tr>
         <tr><td>Relations</td><td>Untyped markdown links</td><td class="win">14 typed relationship kinds, with valid-from/valid-to dates on edges</td></tr>
-        <tr><td>Supersession</td><td><code>status: deprecated</code> + prose</td><td class="win"><code>superseded_by</code>, DB <code>is_latest</code> (the ranker ignores <code>superseded_by</code> ⚠)</td></tr>
+        <tr><td>Supersession</td><td><code>status: deprecated</code> + prose</td><td class="win"><code>superseded_by</code>, DB <code>is_latest</code></td></tr>
         <tr><td>Trust</td><td class="win"><code>generated</code>/<code>verified</code> actors; trust tier derived (human / machine / none)</td><td><code>confidence_num</code>, <code>proof_count</code>, <code>authority</code>, <code>quarantine</code></td></tr>
         <tr><td>Freshness</td><td class="win"><code>stale_after</code> absolute date</td><td><code>forget_after</code> + recency boost</td></tr>
         <tr><td>Provenance</td><td class="win"><code>sources[]</code> + per-claim footnotes keyed by source ID</td><td><code>provenance{}</code>. The drain writer does not fill it ⚠</td></tr>
@@ -399,11 +399,11 @@ body::after {
     </table>
     </div>
     <details><summary>[evidence ▸]</summary><ul>
-      <li>reflect template: <code>plugin/assets/learning_template.md:10-62</code>. Entity sidecar format: <code>plugin/references/knowledge_format.md:16-102</code>.</li>
-      <li>Ranker ignores note <code>superseded_by</code>: it is referenced only in the edge-date filter, <code>recall.py:1396-1442</code>.</li>
-      <li>Drain writer writes no <code>provenance</code> block and no <code>discovery_tokens</code>: <code>plugin/scripts/drain_extract.py:229-251</code>.</li>
-      <li>3 ID schemes: <code>learnings_cli.py:106-122</code>, <code>drain_extract.py:147-156</code>, <code>user_prompt_submit_recall.py:387</code>.</li>
-      <li><code>reflect add</code> required fields: <code>learnings_cli.py:441</code>. <code>reflect serve</code> reads <code>type</code> as free text, case as written: <code>serve.py:88-93</code>.</li>
+      <li>reflect template: <code>plugin/assets/learning_template.md</code>. Entity sidecar format: <code>plugin/references/knowledge_format.md</code> "Entity Sidecar Format".</li>
+      <li>Recall drops a note with <code>superseded_by</code> set before ranking: <code>recall.py</code> <code>filter_superseded</code>, <code>is_superseded_in_frontmatter</code>.</li>
+      <li>Drain writer writes no <code>provenance</code> block and no <code>discovery_tokens</code>: <code>plugin/scripts/drain_extract.py</code> <code>render_md</code>.</li>
+      <li>3 ID schemes: <code>learnings_cli.py</code> <code>generate_document_id</code>, <code>drain_extract.py</code> <code>_slug</code> and <code>_learning_id</code>, <code>user_prompt_submit_recall.py</code> <code>maybe_capture_minilearning</code>.</li>
+      <li><code>reflect add</code> required fields: <code>learnings_cli.py</code> <code>add</code>. <code>reflect serve</code> reads <code>type</code> as free text, case as written: <code>serve.py</code> <code>_norm_type</code>.</li>
       <li>OKF trust tiers: SPEC §5.3, <code>trust_tier()</code> in <code>src/reference_agent/bundle/document.py</code>.</li>
     </ul></details>
   </section>
@@ -420,7 +420,7 @@ body::after {
           <li>+ Keyword, vector and graph search rank notes against the query, so recall does not depend on reading an index. Golden-query benchmark: R@5 1.0, MRR 0.94. <span class="tag f">fact</span></li>
           <li>+ Works without the agent choosing to look. <span class="tag f">fact</span></li>
           <li>− p50 retrieval takes 12.8s and loads local models. <span class="tag f">fact</span></li>
-          <li>− Runs on every prompt of 12 or more characters, system events such as <code>&lt;task-notification&gt;</code> text included. <span class="tag f">fact · user_prompt_submit_recall.py:660</span></li>
+          <li>− Runs on every prompt of 12 or more characters, system events such as <code>&lt;task-notification&gt;</code> text included. <span class="tag f">fact · user_prompt_submit_recall.py MIN_PROMPT_CHARS</span></li>
           <li>− A 20-query golden set and a 50-question LOCOMO pilot are small samples. <span class="tag i">inference</span></li>
         </ul>
       </div>
@@ -471,9 +471,9 @@ body::after {
     <div class="box warn" style="margin-top:16px">
       <h3>Fix these first, or the numbers are wrong</h3>
       <ul>
-        <li><code>recall_log.jsonl</code> logs <code>injected_tokens</code> <b>before</b> the hook truncates to 1,500 chars. The logged figure overstates what the model receives. <span class="tag f">fact · recall.py:2622-2657</span></li>
-        <li>"D → R, tok saved" uses a default D (e.g. 2,000 for corrections) because the drain writer never sets <code>discovery_tokens</code>. <span class="tag f">fact · recall.py:400-407</span></li>
-        <li>Recall runs on <code>&lt;task-notification&gt;</code> payloads, spending recall output on text that is not user intent: the hook gates on prompt length only. <span class="tag f">fact · user_prompt_submit_recall.py:660</span></li>
+        <li><code>recall_log.jsonl</code> logs <code>injected_tokens</code> <b>before</b> the hook truncates to 1,500 chars. The logged figure overstates what the model receives. <span class="tag f">fact · recall.py log_recall</span></li>
+        <li>"D → R, tok saved" uses a default D (e.g. 2,000 for corrections) because the drain writer never sets <code>discovery_tokens</code>. <span class="tag f">fact · recall.py DISCOVERY_CATEGORY_AVERAGES</span></li>
+        <li>Recall runs on <code>&lt;task-notification&gt;</code> payloads, spending recall output on text that is not user intent: the hook gates on prompt length only. <span class="tag f">fact · user_prompt_submit_recall.py MIN_PROMPT_CHARS</span></li>
       </ul>
     </div>
   </section>
