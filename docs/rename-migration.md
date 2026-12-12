@@ -59,17 +59,25 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    reflect --version
    ```
 
-5. Native Claude users remove old `reflect@ainb-reflect-memory` registration,
-   then add the new marketplace and plugin:
+5. Native Claude users install the replacement first, so a failed install
+   leaves the legacy plugin working, then retire the legacy registration:
 
    ```bash
-   claude plugin uninstall reflect@ainb-reflect-memory
    claude plugin marketplace add stevengonsalvez/plugly-memory
    claude plugin install plugly-memory@plugly-memory
+   claude plugin disable reflect@ainb-reflect-memory   # only one identity owns capture hooks
+   # after a session confirms the new plugin works:
+   claude plugin uninstall reflect@ainb-reflect-memory
+   claude plugin uninstall plugly-memory@ainb-reflect-memory   # only if installed under the old marketplace name
+   claude plugin marketplace remove ainb-reflect-memory
    ```
 
+   Roll back before the uninstall with
+   `claude plugin disable plugly-memory@plugly-memory && claude plugin enable reflect@ainb-reflect-memory`.
+   Once the legacy id is uninstalled it cannot be reinstalled from this repo
+   (the marketplace is now named `plugly-memory`), so verify first.
    Account for other installed marketplace identities, such as ai-coder-rules,
-   before enabling the replacement. Only one identity should own capture hooks.
+   before enabling the replacement.
 6. Inspect the machine before changing adapter registration:
 
    ```bash

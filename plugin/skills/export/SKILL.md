@@ -52,8 +52,13 @@ done
 if [ -z "$EXPORT_PY" ]; then
   echo "kb_export.py not found — install/update the reflect plugin:"
   echo "  already on plugly-memory:  claude plugin update plugly-memory@plugly-memory"
-  echo "  legacy reflect@ainb-reflect-memory: claude plugin uninstall reflect@ainb-reflect-memory"
-  echo "  then: claude plugin marketplace add stevengonsalvez/plugly-memory && claude plugin install plugly-memory@plugly-memory"
+  echo "  legacy reflect@ainb-reflect-memory, install the replacement first:"
+  echo "    claude plugin marketplace add stevengonsalvez/plugly-memory"
+  echo "    claude plugin install plugly-memory@plugly-memory"
+  echo "    claude plugin disable reflect@ainb-reflect-memory   (only one id may own capture hooks)"
+  echo "  once it works: claude plugin uninstall reflect@ainb-reflect-memory"
+  echo "    (and plugly-memory@ainb-reflect-memory if installed), then: claude plugin marketplace remove ainb-reflect-memory"
+  echo "  rollback before the uninstall: claude plugin disable plugly-memory@plugly-memory && claude plugin enable reflect@ainb-reflect-memory"
   exit 1
 fi
 # kb_import.py ships alongside kb_export.py.
