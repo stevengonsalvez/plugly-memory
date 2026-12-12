@@ -54,7 +54,7 @@ def find_cli() -> str | None:
     # the same files, say how to repair it instead of failing silently.
     try:
         hint = distribution_conflict()
-    except Exception:  # never let a diagnostic break a hook
+    except Exception:  # noqa: BLE001  never let a diagnostic break a hook
         hint = None
     if hint:
         import sys
@@ -124,8 +124,8 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
     file list, deleting files the engine just wrote. The bridge (which ships no
     files) is not a conflict. Returns None when the install is healthy.
     """
-    from importlib import metadata
     import importlib.util
+    from importlib import metadata
 
     repair = ("pip uninstall reflect-kb, then pip install --force-reinstall plugly-memory "
               "(uv tool users: uv tool uninstall reflect-kb, then reinstall plugly-memory)")
