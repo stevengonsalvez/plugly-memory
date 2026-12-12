@@ -59,17 +59,43 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    reflect --version
    ```
 
-5. Native Claude users remove old `reflect@ainb-reflect-memory` registration,
-   then add the new marketplace and plugin:
+5. Native Claude users install the replacement first, so a failed install
+   leaves the legacy plugin working, then retire the legacy registration in
+   two blocks. Only one identity may own capture hooks.
+
+   Block A: install the replacement and disable every active legacy id.
+   Run each disable only if that id is installed
+   (`claude plugin list` shows it).
 
    ```bash
-   claude plugin uninstall reflect@ainb-reflect-memory
-   claude plugin marketplace add stevengonsalvez/plugly-memory
-   claude plugin install plugly-memory@plugly-memory
+   claude plugin marketplace add stevengonsalvez/plugly-memory \
+     && claude plugin install plugly-memory@plugly-memory \
+     && {
+       claude plugin disable reflect@ainb-reflect-memory;        # if installed
+       claude plugin disable plugly-memory@ainb-reflect-memory;  # if installed
+     }
    ```
 
+   The disables run only if the install succeeded. Disabling an id that is not
+   installed fails harmlessly.
+
+   Block B: after a fresh session confirms the new plugin works, uninstall
+   the legacy ids you disabled, then remove their marketplace.
+
+   ```bash
+   claude plugin uninstall reflect@ainb-reflect-memory        # if installed
+   claude plugin uninstall plugly-memory@ainb-reflect-memory  # if installed
+   claude plugin marketplace remove ainb-reflect-memory
+   ```
+
+   Roll back before block B: disable `plugly-memory@plugly-memory`, then
+   re-enable whichever legacy id you disabled in block A
+   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`, or both),
+   and only those: do not enable an id that block A did not disable.
+   After block B the `@ainb-reflect-memory` ids cannot be reinstalled from this
+   repo (its marketplace is now named `plugly-memory`), so verify first.
    Account for other installed marketplace identities, such as ai-coder-rules,
-   before enabling the replacement. Only one identity should own capture hooks.
+   before enabling the replacement.
 6. Inspect the machine before changing adapter registration:
 
    ```bash

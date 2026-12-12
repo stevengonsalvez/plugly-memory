@@ -908,7 +908,7 @@ def timeline(explain_row):
 
     if not helper:
         click.echo(click.style("error: reflect plugin not found.", fg='red'), err=True)
-        click.echo("Install with: `claude plugin install plugly-memory@ainb-reflect-memory`", err=True)
+        click.echo("Install with: `claude plugin marketplace add stevengonsalvez/plugly-memory` then `claude plugin install plugly-memory@plugly-memory`", err=True)
         raise click.Abort()
 
     rc = subprocess.call([helper, '--explain', explain_row])

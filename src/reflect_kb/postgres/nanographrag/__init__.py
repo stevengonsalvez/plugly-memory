@@ -1,7 +1,7 @@
 """Postgres-backed storage backends for nano-graphrag.
 
 This optional submodule lets reflect's nano-graphrag run UNCHANGED against the
-shared ainb-reflect-memory Postgres, so the same vectors, entity/relation graph,
+shared plugly-memory Postgres, so the same vectors, entity/relation graph,
 and community reports are visible from every machine. It requires the
 ``[nanographrag]`` extra (nano-graphrag + its client stack) and ``[pg]``.
 

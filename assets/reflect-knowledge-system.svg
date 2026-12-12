@@ -22,7 +22,7 @@
 <text x="1025.0" y="155.0" text-anchor="middle" font-size="11" fill="#87867F">retrieve</text>
 <rect x="40" y="236" width="1120" height="350" rx="16" fill="#F6E7DF" stroke="#D97757" stroke-width="2"/>
 <text x="58" y="262" font-size="12" font-weight="700" letter-spacing="1" fill="#D97757">plugly-memory ENGINE</text>
-<text x="1142" y="262" text-anchor="end" font-size="11" fill="#87867F">ships from github.com/stevengonsalvez/ainb-reflect-memory</text>
+<text x="1142" y="262" text-anchor="end" font-size="11" fill="#87867F">ships from github.com/stevengonsalvez/plugly-memory</text>
 <rect x="62" y="300" width="150" height="64" rx="12" fill="#FFFFFF" stroke="#D97757" stroke-width="1.5"/>
 <text x="137.0" y="330.0" text-anchor="middle" font-size="15" font-weight="600" fill="#141413">/reflect</text>
 <text x="137.0" y="345.0" text-anchor="middle" font-size="11" fill="#87867F">analyse convo</text>

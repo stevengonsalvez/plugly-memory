@@ -11,7 +11,7 @@ import pytest
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # The recall layer (the home of the 4.1.0 ports). Skipped if absent (e.g. when
-# ainb-reflect-memory is extracted to its own repo without the reflect plugin).
+# plugly-memory is extracted to its own repo without the reflect plugin).
 _RECALL_FILES = [
     _ROOT / "src" / "reflect_kb" / "recall" / "recall.py",
     _ROOT / "plugin" / "skills" / "recall" / "scripts" / "recall.py",

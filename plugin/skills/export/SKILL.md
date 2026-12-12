@@ -51,7 +51,13 @@ for cand in \
 done
 if [ -z "$EXPORT_PY" ]; then
   echo "kb_export.py not found — install/update the reflect plugin:"
-  echo "  claude plugin update reflect@ainb-reflect-memory"
+  echo "  already on plugly-memory:  claude plugin update plugly-memory@plugly-memory"
+  echo "  legacy install, block A:"
+  echo "    claude plugin marketplace add stevengonsalvez/plugly-memory \\"
+  echo "      && claude plugin install plugly-memory@plugly-memory \\"
+  echo "      && { claude plugin disable reflect@ainb-reflect-memory; claude plugin disable plugly-memory@ainb-reflect-memory; }"
+  echo "    run each disable only if that id is installed"
+  echo "  then retire the legacy ids: https://github.com/stevengonsalvez/plugly-memory/blob/main/docs/rename-migration.md"
   exit 1
 fi
 # kb_import.py ships alongside kb_export.py.

@@ -1,4 +1,4 @@
-"""ainb-reflect-memory — Postgres-backed GraphRAG memory substrate.
+"""plugly-memory — Postgres-backed GraphRAG memory substrate.
 
 The server stays *dumb and searchable*: it stores memory, enforces tenancy,
 and runs lexical / graph queries. All LLM reasoning (embeddings, entity/edge
@@ -6,7 +6,7 @@ extraction, answer synthesis) stays client-side. This package is the typed
 boundary between the two.
 
 Public surface (kept deliberately small so it can be lifted into a standalone
-``ainb-reflect-memory`` repo unchanged):
+``plugly-memory`` repo unchanged):
 
     from reflect_kb.postgres import MemoryStore, Tenant, InsertMemoryInput
 
