@@ -25,6 +25,11 @@ on:
       - 'plugin/.codex-plugin/plugin.json'
       - '.claude-plugin/plugin.json'
   workflow_dispatch:
+    inputs:
+      force_pin:
+        description: "Pin an OLDER tag over a newer one already in the marketplace (rollback only)"
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -144,6 +149,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.release.outputs.tag }}
+      FORCE_PIN: ${{ inputs.force_pin || 'false' }}
     steps:
       - name: Verify the renamed repository answers and carries the tag
         env:
@@ -171,9 +177,12 @@ jobs:
           # existing `reflect@` installs keep updating while new installs use plugly-memory.
           # At least one managed entry must exist to copy from; duplicates of one name fail.
           jq --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" \
-             --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" '
+             --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" --argjson force "$FORCE_PIN" '
             ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |
+            def v: ltrimstr("v") | split("-")[0] | split(".") | map(tonumber? // 0);
             if ($managed | length) < 1 then error("expected at least one managed plugin entry")
+            elif ($force | not) and any($managed[]; ((.source.ref // "v0.0.0") | v) > ($ref | v))
+              then error("refusing to replace a newer pin with an older tag (a stale run); set force_pin to roll back")
             elif ([$managed[].name] | length) != ([$managed[].name] | unique | length)
               then error("duplicate managed plugin entry")
             elif any($managed[]; (.source | type) != "object") then error("managed entry has no object source")
@@ -196,5 +205,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "$FILE"
-          git commit -m "chore: pin ${NAME} and ${LEGACY_PLUGIN_NAME} plugins to ${TAG}" || { echo "no change"; exit 0; }
+          if git diff --cached --quiet; then
+            echo "no change"; exit 0                 # already pinned: the only reason to skip the commit
+          fi
+          git commit -m "chore: pin ${NAME} and ${LEGACY_PLUGIN_NAME} plugins to ${TAG}"
           git push

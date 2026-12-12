@@ -15,14 +15,15 @@ def _entry(name, repo="stevengonsalvez/ainb-reflect-memory", ref="v5.2.5", **ext
     return {"name": name, "source": {"source": "github", "repo": repo, "path": "plugin", "ref": ref}, **extra}
 
 
-def _pin(entries):
+def _pin(entries, ref="v5.2.6", force=False):
     workflow = WORKFLOW.read_text()
     start = workflow.index("            ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |")
     end = workflow.index("\n          ' \"$FILE\"", start)
     program = workflow[start:end]
     return subprocess.run(
         ["jq", "--arg", "name", "plugly-memory", "--arg", "old", "reflect",
-         "--arg", "repo", "stevengonsalvez/plugly-memory", "--arg", "ref", "v5.2.6", program],
+         "--arg", "repo", "stevengonsalvez/plugly-memory", "--arg", "ref", ref,
+         "--argjson", "force", "true" if force else "false", program],
         input=json.dumps({"plugins": entries}), text=True, capture_output=True, check=False,
     )
 
@@ -87,3 +88,26 @@ def test_propagation_waits_for_the_renamed_repository_before_any_write():
     assert verify < checkout < push
     run = _workflow()["jobs"]["propagate"]["steps"][verify]["run"]
     assert "git/ref/tags/" in run and "exit 1" in run
+
+
+@needs_jq
+@pytest.mark.parametrize("present_ref,new_ref,allowed", [
+    ("v5.3.0", "v5.2.6", False),        # an older run replayed after a newer propagation
+    ("v5.2.10", "v5.2.9", False),       # numeric, not lexical, comparison
+    ("v5.2.6", "v5.2.6", True),         # same tag is an idempotent retry
+    ("v5.2.5", "v5.2.6", True),
+    ("v5.9.9", "v6.0.0", True),
+])
+def test_an_older_pin_never_replaces_a_newer_one_unless_forced(present_ref, new_ref, allowed):
+    entries = [_entry("reflect", ref=present_ref), _entry("plugly-memory", ref=present_ref)]
+    assert (_pin(entries, ref=new_ref).returncode == 0) is allowed
+    if not allowed:
+        forced = _by_name(_pin(entries, ref=new_ref, force=True))
+        assert forced["reflect"]["source"]["ref"] == new_ref
+
+
+def test_the_commit_step_skips_only_an_empty_staged_diff():
+    run = next(step["run"] for step in _workflow()["jobs"]["propagate"]["steps"] if "Pin both" in step.get("name", ""))
+    assert "git diff --cached --quiet" in run
+    assert 'git commit -m' in run and '|| { echo "no change"' not in run     # a failed commit must fail the job
+    assert "force_pin" in WORKFLOW.read_text()                                    # the manual override exists
