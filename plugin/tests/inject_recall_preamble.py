@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[5]  # repo root
+ROOT = Path(__file__).resolve().parents[2]  # repo root
 # The curated skills moved to the standalone, flattened plugly-toolkit repo.
 # Point PLUGLY_TOOLKIT_SKILLS_DIR at a cloned plugly-toolkit's `skills/` to run
 # this against the canonical source; otherwise look for a sibling checkout.
