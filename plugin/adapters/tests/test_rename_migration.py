@@ -52,7 +52,18 @@ def test_codex_upgrade_replaces_legacy_commands_once(tmp_path):
 def _legacy_copilot_document(home):
     """The complete reflect.json the released legacy adapter wrote (pinned from main), for this home."""
     pinned = json.loads((Path(__file__).parent / "fixtures" / "legacy-copilot-reflect-json.json").read_text())
-    return json.dumps(pinned["with_bg_drain"]).replace("{COPILOT_DIR}", str(home / ".copilot"))
+    copilot = str(home / ".copilot")
+
+    def fill(node):                      # substitute before serializing: a Windows path needs JSON escaping
+        if isinstance(node, str):
+            return node.replace("{COPILOT_DIR}", copilot)
+        if isinstance(node, list):
+            return [fill(item) for item in node]
+        if isinstance(node, dict):
+            return {key: fill(value) for key, value in node.items()}
+        return node
+
+    return json.dumps(fill(pinned["with_bg_drain"]))
 
 
 def test_copilot_upgrade_keeps_a_partial_or_edited_legacy_dropin(tmp_path):
