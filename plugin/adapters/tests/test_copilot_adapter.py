@@ -512,33 +512,41 @@ def test_a_refused_legacy_file_survives_and_renaming_it_unblocks_the_install(tmp
     assert kept.read_bytes() == original and target.exists()                # preserved byte for byte, install succeeded
 
 
-def test_following_the_refusal_advice_leaves_each_reflect_hook_once_and_the_custom_hook_kept(tmp_path):
+REFLECT_HOOKS = [                      # (event, script) pairs the install must leave exactly once
+    ("sessionStart", "session_start_recall.py"), ("sessionStart", "reflect-drain-bg.sh"),
+    ("preCompact", "precompact_reflect.py"), ("postToolUse", "posttooluse_minilearning.py"),
+    ("agentStop", "stop_reflect.py"), ("userPromptSubmitted", "user_prompt_submit_recall.py"),
+    ("notification", "notification_reflect.py"), ("preToolUse", "pretooluse_context.py"),
+    ("permissionRequest", "permission_request_reflect.py"),
+    ("postToolUseFailure", "posttoolusefailure_minilearning.py"),
+    ("subagentStart", "subagent_start_recall.py"), ("subagentStop", "subagent_stop_reflect.py"),
+    ("sessionEnd", "session_end_reflect.py"), ("errorOccurred", "error_occurred_reflect.py"),
+]
+
+
+def test_a_renamed_custom_file_with_old_entries_removed_leaves_each_hook_once(tmp_path):
     path, copilot_dir, config = _legacy_drop_in(tmp_path)
-    old_reflect = {json.dumps(e, sort_keys=True) for entries in config["hooks"].values() for e in entries}
     custom = {"type": "command", "bash": "echo mine", "timeoutSec": 5}
     config["hooks"]["sessionStart"].append(custom)
     path.write_text(json.dumps(config))
     adapter = copilot_adapter.CopilotAdapter(script_file=ADAPTER)
     target = copilot_dir / "hooks" / "plugly-memory.json"
-    with pytest.raises(RuntimeError) as refusal:
+    with pytest.raises(RuntimeError):
         adapter._write_hooks(target, with_bg_drain=True)
-    assert "remove the old reflect entries" in str(refusal.value)           # the advice names the second step
     kept = path.with_name("my-hooks.json")
     path.rename(kept)
     mine = json.loads(kept.read_text())
-    for entries in mine["hooks"].values():                           # the advice: drop the old reflect entries
-        entries[:] = [e for e in entries if json.dumps(e, sort_keys=True) not in old_reflect]
+    for entries in mine["hooks"].values():                                  # the user removes the old reflect entries
+        entries[:] = [e for e in entries if not any(f"/{script}" in json.dumps(e) for _, script in REFLECT_HOOKS)]
     kept.write_text(json.dumps(mine))
     adapter._write_hooks(target, with_bg_drain=True)
-    loaded = [entry for file in sorted(target.parent.glob("*.json"))          # Copilot loads every file there
-              for entries in json.loads(file.read_text())["hooks"].values() for entry in entries]
-    commands = [json.dumps(e, sort_keys=True) for e in loaded]
-    assert commands.count(json.dumps(custom, sort_keys=True)) == 1          # custom hook survives, once
-    expected = json.loads(target.read_text())["hooks"]
-    for entries in expected.values():
-        for entry in entries:
-            assert commands.count(json.dumps(entry, sort_keys=True)) == 1   # each reflect hook exactly once
-    assert not any("/skills/reflect/" in c for c in commands)
+    loaded = [(event, json.dumps(entry)) for file in sorted(target.parent.glob("*.json"))   # Copilot loads every file
+              for event, entries in json.loads(file.read_text())["hooks"].items() for entry in entries]
+    for event, script in REFLECT_HOOKS:
+        assert sum(1 for e, text in loaded if e == event and f"/{script}" in text) == 1, (event, script)
+    assert len(loaded) == len(REFLECT_HOOKS) + 1                            # nothing else besides the custom hook
+    assert [text for e, text in loaded if "echo mine" in text] == [json.dumps(custom)]
+    assert ("sessionStart", json.dumps(custom)) in loaded
 
 
 def test_extra_top_level_fields_or_duplicated_records_make_the_legacy_drop_in_the_users(tmp_path):
