@@ -354,6 +354,7 @@ def test_a_descendant_with_redirected_pipes_cannot_outlive_a_successful_adapter(
     assert not marker.exists(), "the adapter's descendant kept writing after a successful exit"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="pthread_sigmask is POSIX-only")
 def test_cleanup_blocks_interrupt_signals_while_the_tree_is_killed(monkeypatch):
     import signal
 
@@ -380,6 +381,71 @@ def test_windows_shutdown_kills_the_whole_tree_with_taskkill(monkeypatch):
     migration._kill_tree(FakeProcess())
     assert ["taskkill", "/F", "/T", "/PID", "4242"] in seen
     assert "creationflags" in migration._popen_kwargs()                    # its own process group on Windows
+
+
+class _FakeKernel32:
+    """Records the Win32 calls a Job Object setup makes (simulated: no Windows here)."""
+
+    def __init__(self, fail_assign=False):
+        self.calls, self.fail_assign = [], fail_assign
+
+    def CreateJobObjectW(self, attributes, name):
+        self.calls.append("create")
+        return 77
+
+    def SetInformationJobObject(self, job, klass, info, size):
+        import ctypes
+
+        self.calls.append("set")
+        self.klass = klass
+        self.info = bytes((ctypes.c_char * size).from_address(ctypes.addressof(info._obj)))
+        return 1
+
+    def AssignProcessToJobObject(self, job, handle):
+        self.calls.append("assign")
+        return 0 if self.fail_assign else 1
+
+    def CloseHandle(self, handle):
+        self.calls.append(f"close:{handle}")
+        return 1
+
+
+def test_windows_adapter_runs_in_a_kill_on_close_job_closed_under_the_lock(monkeypatch):
+    fake = _FakeKernel32()
+    monkeypatch.setattr(migration, "_WINDOWS", True)
+    monkeypatch.setattr(migration, "_kernel32", lambda: fake)
+    monkeypatch.setattr(migration, "_popen_kwargs", lambda: {})
+
+    class Child:
+        pid, returncode, _handle = 4243, 0, 123
+
+        def __init__(self, *a, **k): pass
+        def communicate(self, timeout=None): return "", ""
+        def kill(self): fake.calls.append("kill")
+
+    monkeypatch.setattr(migration.subprocess, "Popen", Child)
+    migration._run_adapter(["adapter"], timeout=5)
+    assert fake.calls[:3] == ["create", "set", "assign"]                    # joined before it can spawn anything
+    assert "close:77" in fake.calls                                         # closing the job ends every member
+    assert fake.klass == 9                                                  # JobObjectExtendedLimitInformation
+    assert int.from_bytes(fake.info[16:20], "little") & 0x2000              # LimitFlags: KILL_ON_JOB_CLOSE
+
+
+def test_windows_falls_back_to_taskkill_when_the_job_cannot_be_assigned(monkeypatch):
+    fake = _FakeKernel32(fail_assign=True)
+    seen = []
+    monkeypatch.setattr(migration, "_WINDOWS", True)
+    monkeypatch.setattr(migration, "_kernel32", lambda: fake)
+    monkeypatch.setattr(migration.subprocess, "run", lambda cmd, **kw: seen.append(cmd))
+
+    class Child:
+        pid, _handle = 4244, 5
+        def kill(self): pass
+
+    assert migration._job_for(Child()) is None
+    assert "close:77" in fake.calls                                         # the half-built job is released
+    migration._kill_tree(Child(), None)
+    assert ["taskkill", "/F", "/T", "/PID", "4244"] in seen
 
 
 def _record_dir_syncs(monkeypatch):

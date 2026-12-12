@@ -205,14 +205,63 @@ def _popen_kwargs() -> dict:
     return {"start_new_session": True}
 
 
-def _kill_tree(process: subprocess.Popen) -> None:
-    """Kill the adapter and every descendant. POSIX: its process group; Windows: taskkill /T."""
+def _kernel32():
+    import ctypes
+
+    return ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def _job_for(process: subprocess.Popen):
+    """Windows: put the adapter in a Job Object that kills every member when closed.
+
+    Returns the job handle, or None when the job cannot be set up (taskkill is then
+    the fallback). A grandchild spawned before the assignment is not covered.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class _Extended(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    try:
+        kernel32 = _kernel32()
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000          # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok or not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _kill_tree(process: subprocess.Popen, job=None) -> None:
+    """Kill the adapter and every descendant. POSIX: its process group; Windows: closing its Job Object."""
     if _WINDOWS:
-        try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                           capture_output=True, timeout=30, check=False)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if job:
+            try:
+                _kernel32().CloseHandle(job)                    # KILL_ON_JOB_CLOSE ends every member
+            except (OSError, AttributeError):
+                pass
+        else:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                               capture_output=True, timeout=30, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
             process.kill()
         except OSError:
@@ -247,15 +296,16 @@ def _run_adapter(command: list[str], timeout: float) -> subprocess.CompletedProc
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **_popen_kwargs()
     )
+    job = _job_for(process) if _WINDOWS else None
     try:
         output, errors = process.communicate(timeout=timeout)
     except BaseException:
         with _signals_blocked():
-            _kill_tree(process)
+            _kill_tree(process, job)
             process.communicate()
         raise
     with _signals_blocked():
-        _kill_tree(process)              # descendants that outlived the adapter (redirected pipes)
+        _kill_tree(process, job)         # descendants that outlived the adapter (redirected pipes)
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command, output, errors)
     return subprocess.CompletedProcess(command, 0, output, errors)

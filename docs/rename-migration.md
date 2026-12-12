@@ -135,3 +135,7 @@ links; build APM and run install tests; check every manifest and packaged asset.
 The five `plugin/launchd/com.plugly-memory.*.plist` templates provide canonical job labels. Legacy `com.reflect.*` templates remain compatibility inputs. On macOS, unload each exact old label before loading its rendered replacement; never enable both sets. The canonical maintenance template checks canonical drain and maintenance labels. Linux validation parses templates but does not establish launchd runtime behavior.
 
 Rollback snapshots are integrity checked before any live path is replaced. Interrupted rollback remains journaled and can be retried with the same transaction ID. Close harness sessions before applying or restoring. Snapshots can contain private skill/configuration content and remain in a private directory; do not commit or upload them.
+
+### Windows behaviour
+
+The adapter runs inside a Job Object with `KILL_ON_JOB_CLOSE`, closed under the migration lock, so every descendant ends on every exit path (a grandchild spawned before the job is assigned is the only gap; `taskkill /T` is the fallback when the job cannot be created). Windows cannot fsync a directory and NTFS journals metadata, so the directory fsync steps are POSIX-only and skipped there. These Windows paths are covered by simulated tests only; they have not run on a real Windows host.
