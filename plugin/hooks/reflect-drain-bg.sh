@@ -118,10 +118,21 @@ MAX_RETRIES="${REFLECT_DRAIN_MAX_RETRIES:-3}"
 LOG_MAX_BYTES="${REFLECT_DRAIN_LOG_MAX_BYTES:-10485760}"
 DRY_RUN="${REFLECT_DRAIN_DRY_RUN:-0}"
 CLAUDE_BIN="${REFLECT_DRAIN_CLAUDE_BIN:-claude}"
-# reflect may be installed off-PATH (uv tool default ~/.local/bin); resolve it
-# once so the extract writer's `reflect add` calls find it even when the drain's
-# environment lacks that dir on PATH.
-REFLECT_BIN="${REFLECT_DRAIN_REFLECT_BIN:-$(command -v plugly-reflect-memory 2>/dev/null || command -v reflect 2>/dev/null || echo "${HOME}/.local/bin/plugly-reflect-memory")}"
+# reflect may be installed off-PATH (uv tool default ~/.local/bin), under the
+# canonical or the legacy name; resolve it once so the extract writer's
+# `reflect add` calls find it even when the drain's environment lacks that dir
+# on PATH. Order: PATH (canonical, legacy), then ~/.local/bin (canonical, legacy).
+_resolve_reflect_bin() {
+    local name
+    for name in plugly-reflect-memory reflect; do
+        command -v "$name" 2>/dev/null && return
+    done
+    for name in plugly-reflect-memory reflect; do
+        [[ -x "${HOME}/.local/bin/$name" ]] && { echo "${HOME}/.local/bin/$name"; return; }
+    done
+    echo "${HOME}/.local/bin/plugly-reflect-memory"
+}
+REFLECT_BIN="${REFLECT_DRAIN_REFLECT_BIN:-$(_resolve_reflect_bin)}"
 # Raised 180 -> 300 alongside MAX_TURNS 8 -> 16: the wall-clock cap must stay
 # above the turn budget's worst case, or a run that would cleanly stop at
 # max_turns (return 2, dropped) instead gets SIGTERMed with no envelope and is

@@ -83,3 +83,17 @@ def test_git_wrapper_refreshes_owned_paths_without_rechaining(tmp_path):
     assert str(tmp_path / "old-plugin") not in wrapper
     assert (hooks / "post-commit.reflect-chained").read_text() == original
     assert "PLUGLY_REFLECT_MEMORY_SCRIPTS_DIR=" in wrapper
+
+
+def test_drain_finds_legacy_cli_installed_off_path(tmp_path):
+    """An upgrader with only ~/.local/bin/reflect (not on PATH) must not get the install warning."""
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    legacy = bin_dir / "reflect"
+    legacy.write_text("#!/bin/sh\nexit 0\n")
+    legacy.chmod(0o755)
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    result = subprocess.run(["bash", str(PLUGIN / "hooks" / "reflect-drain-bg.sh")], env=env,
+                            capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stderr
+    assert "CLI not found" not in result.stderr
