@@ -275,25 +275,35 @@ def _job_for(process: subprocess.Popen):
     return job
 
 
+def _warn(message: str, *args) -> None:
+    """Log a warning; a failing log handler must never change how the adapter is cleaned up."""
+    try:
+        _log.warning(message, *args)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _kill_tree(process: subprocess.Popen, job=None) -> None:
     """Kill the adapter and every descendant. POSIX: its process group; Windows: closing its Job Object."""
     if _WINDOWS:
-        closed = False
+        closed = terminated = False
         if job:
             try:
                 kernel32 = _kernel32()
-                terminated = kernel32.TerminateJobObject(job, 1)  # ends every member now, even after the adapter exited
-                closed = bool(kernel32.CloseHandle(job))         # always closed: KILL_ON_JOB_CLOSE is the backstop
-                if not terminated:
-                    _log.warning("could not terminate the Job Object of adapter %s", process.pid)
+                try:
+                    terminated = bool(kernel32.TerminateJobObject(job, 1))   # ends every member now, even after the adapter exited
+                finally:
+                    closed = bool(kernel32.CloseHandle(job))     # always attempted: KILL_ON_JOB_CLOSE is the backstop
             except (OSError, AttributeError):
-                closed = False
+                pass                                             # whatever closed already holds stands
+            if not terminated:                                   # logged after the close result is settled
+                _warn("could not terminate the Job Object of adapter %s", process.pid)
         if not closed:                                           # no job, or it would not close: walk the tree
             try:
                 done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
                                       capture_output=True, timeout=30, check=False)
                 if done.returncode:
-                    _log.warning("taskkill for adapter %s exited %s", process.pid, done.returncode)
+                    _warn("taskkill for adapter %s exited %s", process.pid, done.returncode)
             except (OSError, subprocess.SubprocessError):
                 pass
         try:
