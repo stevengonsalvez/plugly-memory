@@ -49,13 +49,30 @@ def test_codex_upgrade_replaces_legacy_commands_once(tmp_path):
     assert hooks.read_text() == first
 
 
+def _legacy_copilot_document(home):
+    """The complete reflect.json the released legacy adapter wrote (pinned from main), for this home."""
+    pinned = json.loads((Path(__file__).parent / "fixtures" / "legacy-copilot-reflect-json.json").read_text())
+    return json.dumps(pinned["with_bg_drain"]).replace("{COPILOT_DIR}", str(home / ".copilot"))
+
+
+def test_copilot_upgrade_keeps_a_partial_or_edited_legacy_dropin(tmp_path):
+    hooks = tmp_path / ".copilot" / "hooks"
+    hooks.mkdir(parents=True)
+    old = hooks / "reflect.json"
+    edited = json.loads(_legacy_copilot_document(tmp_path))
+    edited["hooks"]["agentStop"][0]["timeoutSec"] = 5          # the user tuned one record
+    old.write_text(json.dumps(edited))
+    result = subprocess.run([sys.executable, str(ADAPTERS / "copilot" / "copilot_adapter.py"), "install",
+                             "--home", str(tmp_path)], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert json.loads(old.read_text()) == edited               # untouched
+
+
 def test_copilot_upgrade_removes_only_owned_legacy_dropin(tmp_path):
     hooks = tmp_path / ".copilot" / "hooks"
     hooks.mkdir(parents=True)
     old = hooks / "reflect.json"
-    old.write_text(json.dumps({"version": 1, "hooks": {"agentStop": [{
-        "type": "command", "command": f"REFLECT_HARNESS=copilot uv run {tmp_path}/.copilot/skills/reflect/hooks/stop_reflect.py"
-    }]}}))
+    old.write_text(_legacy_copilot_document(tmp_path))
     unrelated = hooks / "other.json"
     unrelated.write_text('{"version": 1, "hooks": {}}')
     install("copilot", tmp_path)
@@ -68,9 +85,7 @@ def test_copilot_uninstall_removes_recognized_legacy_dropin(tmp_path):
     hooks = tmp_path / ".copilot" / "hooks"
     hooks.mkdir(parents=True)
     legacy = hooks / "reflect.json"
-    legacy.write_text(json.dumps({"version": 1, "hooks": {"agentStop": [{
-        "type": "command", "command": f"REFLECT_HARNESS=copilot uv run {tmp_path}/.copilot/skills/reflect/hooks/stop_reflect.py"
-    }]}}))
+    legacy.write_text(_legacy_copilot_document(tmp_path))
     result = subprocess.run([sys.executable, str(ADAPTERS / "copilot" / "copilot_adapter.py"),
                              "uninstall", "--home", str(tmp_path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

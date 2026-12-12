@@ -1,0 +1,173 @@
+{
+  "with_bg_drain": {
+    "hooks": {
+      "agentStop": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/stop_reflect.py",
+          "type": "command"
+        }
+      ],
+      "errorOccurred": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/error_occurred_reflect.py",
+          "type": "command"
+        }
+      ],
+      "notification": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/notification_reflect.py",
+          "type": "command"
+        }
+      ],
+      "permissionRequest": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/permission_request_reflect.py",
+          "type": "command"
+        }
+      ],
+      "postToolUse": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/posttooluse_minilearning.py",
+          "type": "command"
+        }
+      ],
+      "postToolUseFailure": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/posttoolusefailure_minilearning.py",
+          "type": "command"
+        }
+      ],
+      "preCompact": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/precompact_reflect.py --auto --verbose",
+          "type": "command"
+        }
+      ],
+      "preToolUse": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/pretooluse_context.py",
+          "type": "command"
+        }
+      ],
+      "sessionEnd": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/session_end_reflect.py",
+          "type": "command"
+        }
+      ],
+      "sessionStart": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/recall/hooks/session_start_recall.py",
+          "type": "command"
+        },
+        {
+          "command": "(nohup {COPILOT_DIR}/skills/reflect/hooks/reflect-drain-bg.sh >/dev/null 2>&1 &) >/dev/null 2>&1",
+          "timeoutSec": 5,
+          "type": "command"
+        }
+      ],
+      "subagentStart": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/subagent_start_recall.py",
+          "type": "command"
+        }
+      ],
+      "subagentStop": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/subagent_stop_reflect.py",
+          "type": "command"
+        }
+      ],
+      "userPromptSubmitted": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/recall/hooks/user_prompt_submit_recall.py",
+          "type": "command"
+        }
+      ]
+    },
+    "version": 1
+  },
+  "without_bg_drain": {
+    "hooks": {
+      "agentStop": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/stop_reflect.py",
+          "type": "command"
+        }
+      ],
+      "errorOccurred": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/error_occurred_reflect.py",
+          "type": "command"
+        }
+      ],
+      "notification": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/notification_reflect.py",
+          "type": "command"
+        }
+      ],
+      "permissionRequest": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/permission_request_reflect.py",
+          "type": "command"
+        }
+      ],
+      "postToolUse": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/posttooluse_minilearning.py",
+          "type": "command"
+        }
+      ],
+      "postToolUseFailure": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/posttoolusefailure_minilearning.py",
+          "type": "command"
+        }
+      ],
+      "preCompact": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/precompact_reflect.py --auto --verbose",
+          "type": "command"
+        }
+      ],
+      "preToolUse": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/pretooluse_context.py",
+          "type": "command"
+        }
+      ],
+      "sessionEnd": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/session_end_reflect.py",
+          "type": "command"
+        }
+      ],
+      "sessionStart": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/recall/hooks/session_start_recall.py",
+          "type": "command"
+        }
+      ],
+      "subagentStart": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/subagent_start_recall.py",
+          "type": "command"
+        }
+      ],
+      "subagentStop": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/reflect/hooks/subagent_stop_reflect.py",
+          "type": "command"
+        }
+      ],
+      "userPromptSubmitted": [
+        {
+          "command": "REFLECT_HARNESS=copilot uv run {COPILOT_DIR}/skills/recall/hooks/user_prompt_submit_recall.py",
+          "type": "command"
+        }
+      ]
+    },
+    "version": 1
+  }
+}

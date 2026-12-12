@@ -492,3 +492,29 @@ def test_customized_legacy_record_is_not_owned_and_install_refuses(tmp_path, cha
         copilot_adapter.CopilotAdapter(script_file=ADAPTER)._write_hooks(
             copilot_dir / "hooks" / "plugly-memory.json", with_bg_drain=True)
     assert json.loads(path.read_text()) == config   # the user's file is untouched
+
+
+def test_extra_top_level_fields_or_duplicated_records_make_the_legacy_drop_in_the_users(tmp_path):
+    path, copilot_dir, config = _legacy_drop_in(tmp_path)
+    assert copilot_adapter._owns_legacy_hooks(path, copilot_dir)
+    edited = json.loads(json.dumps(config))
+    edited["customSetting"] = {"keep": "me"}
+    path.write_text(json.dumps(edited))
+    assert not copilot_adapter._owns_legacy_hooks(path, copilot_dir)
+    duplicated = json.loads(json.dumps(config))
+    event = next(iter(duplicated["hooks"]))
+    duplicated["hooks"][event].append(dict(duplicated["hooks"][event][0]))
+    path.write_text(json.dumps(duplicated))
+    assert not copilot_adapter._owns_legacy_hooks(path, copilot_dir)
+
+
+def test_a_legacy_drop_in_without_the_background_drain_is_still_recognised(tmp_path):
+    copilot_dir = tmp_path / ".copilot"
+    config = copilot_adapter._build_hooks_config(copilot_dir, with_bg_drain=False)
+    for entries in config["hooks"].values():
+        for entry in entries:
+            entry["command"] = entry["command"].replace("/skills/plugly-memory/", "/skills/reflect/")
+    path = copilot_dir / "hooks" / "reflect.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(config))
+    assert copilot_adapter._owns_legacy_hooks(path, copilot_dir)
