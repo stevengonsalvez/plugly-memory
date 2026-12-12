@@ -27,6 +27,18 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    before installing the new one. Both distributions own the `reflect` alias,
    so do not install both into one tool directory. Reinstall from the prior
    source/version to roll back if the replacement fails.
+
+   The old name is bridged, not duplicated. `packaging/reflect-kb-bridge` builds
+   `reflect-kb` 0.4.0, which depends on `plugly-memory==0.4.0` and ships no files,
+   so anything that still requires `reflect-kb` resolves to the one owner of
+   `reflect_kb` and `reflect`, and removing the bridge cannot delete engine files.
+   Install it only for that purpose:
+   `uv pip install 'git+https://github.com/stevengonsalvez/plugly-memory.git#subdirectory=packaging/reflect-kb-bridge'`.
+   In an environment that still holds the old 0.3 wheel, run `pip uninstall reflect-kb`
+   first: both wheels write `reflect_kb/`, so removing the old one after the engine
+   is installed would delete the engine's files. `uv tool` environments are isolated
+   per tool, so uninstall then install is always clean. Keep the bridge version and
+   pin equal to the engine version (a test enforces it).
 4. Install the canonical distribution from the renamed repository:
 
    ```bash
