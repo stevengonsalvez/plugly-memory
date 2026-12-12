@@ -274,22 +274,88 @@ def test_one_workspace_root_decides_both_settings_and_project_scope(resolver, ho
     assert resolver.plugin_roots(environ=env, cwd=proj) == []                  # and the other way round
 
 
-def test_the_hint_inspects_the_launchers_own_environment(resolver, monkeypatch, tmp_path):
-    fake_python = tmp_path / "tool-python"
-    fake_python.write_text("#!/bin/sh\necho 'conflict in the launcher environment'\n")
-    fake_python.chmod(0o755)
-    launcher = tmp_path / "plugly-memory"
-    launcher.write_text(f"#!{fake_python}\nprint('x')\n")
-    launcher.chmod(0o755)
+posix_only = pytest.mark.skipif(os.name == "nt", reason="runs extensionless shell-script fakes")
+
+
+def _fake_python(path, reply):
+    """An executable stand-in for an interpreter: prints `reply`, its own path, then its argv."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\necho "{reply} $0 $*"\n')
+    path.chmod(0o755)
+    return path
+
+
+def _launcher(path, *lines):
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _exec_line(python):
+    return "'''exec' \"" + str(python) + "\" \"$0\" \"$@\""
+
+
+@pytest.fixture
+def own_view(resolver, monkeypatch):
     monkeypatch.setattr(resolver, "distribution_conflict", lambda *a, **k: "this interpreter's view")
-    assert resolver.launcher_failure_hint(str(launcher)) == "conflict in the launcher environment"
+
+
+@posix_only
+def test_the_hint_inspects_the_launchers_own_environment(resolver, own_view, tmp_path):
+    python = _fake_python(tmp_path / "tool" / "bin" / "python3", "tool")
+    launcher = _launcher(tmp_path / "plugly-memory", f"#!{python}", "print('x')")
+    hint = resolver.launcher_failure_hint(launcher)
+    assert hint.startswith(f"tool {python} -I ")                        # isolated, by the launcher's own path
+    assert hint.endswith("--distribution-conflict")
     assert resolver.launcher_failure_hint() == "this interpreter's view"       # no launcher: this environment
     binary = tmp_path / "native"
     binary.write_bytes(b"\x7fELF")
     assert resolver.launcher_failure_hint(str(binary)) == "this interpreter's view"
-    same = tmp_path / "same"
-    same.write_text(f"#!{__import__('sys').executable}\n")
-    assert resolver.launcher_failure_hint(str(same)) == "this interpreter's view"
+    same = _launcher(tmp_path / "same", f"#!{sys.executable}")
+    assert resolver.launcher_failure_hint(same) == "this interpreter's view"
+
+
+@posix_only
+@pytest.mark.parametrize("shebang, flags", [
+    ("#!/usr/bin/env python3", ""),
+    ("#!/usr/bin/env -S python3 -X utf8", "-X utf8 "),
+])
+def test_an_env_shebang_finds_the_interpreter_on_path_and_keeps_its_flags(
+        resolver, own_view, monkeypatch, tmp_path, shebang, flags):
+    python = _fake_python(tmp_path / "bin" / "python3", "env")
+    monkeypatch.setenv("PATH", f"{python.parent}{os.pathsep}{os.environ['PATH']}")
+    launcher = _launcher(tmp_path / "plugly-memory", shebang, "print('x')")
+    assert resolver.launcher_failure_hint(launcher).startswith(f"env {python} {flags}-I ")
+
+
+@posix_only
+def test_a_pip_or_uv_shell_launcher_is_read_from_its_exec_line(resolver, own_view, tmp_path):
+    python = _fake_python(tmp_path / "venv" / "bin" / "python3.12", "venv")
+    launcher = _launcher(tmp_path / "plugly-memory", "#!/bin/sh", _exec_line(python), "' '''", "import sys")
+    assert resolver.launcher_failure_hint(launcher).startswith(f"venv {python} -I ")
+
+
+@posix_only
+@pytest.mark.parametrize("lines", [
+    ("#!/bin/sh", "exec something-else"),                      # a plain shell script: no interpreter to find
+    ("#!/bin/bash", "echo hi"),
+    ("#!/usr/bin/env node", "console.log(1)"),                 # not python
+    ("#!/bin/sh", _exec_line("/nonexistent/python3")),         # points nowhere
+])
+def test_a_launcher_without_a_python_interpreter_falls_back_to_this_environment(resolver, own_view, tmp_path, lines):
+    assert resolver.launcher_failure_hint(_launcher(tmp_path / "launcher", *lines)) == "this interpreter's view"
+
+
+@posix_only
+def test_two_venvs_sharing_one_base_binary_stay_distinct(resolver, own_view, monkeypatch, tmp_path):
+    base = _fake_python(tmp_path / "base" / "python3", "base")
+    mine, theirs = tmp_path / "mine" / "bin" / "python3", tmp_path / "theirs" / "bin" / "python3"
+    for link in (mine, theirs):
+        link.parent.mkdir(parents=True)
+        link.symlink_to(base)
+    monkeypatch.setattr(sys, "executable", str(mine))
+    launcher = _launcher(tmp_path / "plugly-memory", f"#!{theirs}", "print('x')")
+    assert resolver.launcher_failure_hint(launcher).startswith(f"base {theirs} -I ")   # not mistaken for this venv
 
 
 def test_the_cache_fallback_runs_only_when_no_registry_exists(resolver, home):

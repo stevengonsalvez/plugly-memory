@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import shutil
 import sys
 from collections.abc import Mapping
@@ -154,19 +156,43 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
     return None
 
 
-def _launcher_python(cli: str) -> str | None:
-    """The interpreter a console-script launcher runs under (its shebang), if it has one."""
+_PYTHON_NAME = re.compile(r"python[0-9.]*(?:\.exe)?", re.IGNORECASE)
+_EXEC_LINE = re.compile(r"^'''exec'\s+(.*)$")
+
+
+def _launcher_command(cli: str) -> list[str] | None:
+    """The interpreter command (path plus its own flags) a console-script launcher runs under.
+
+    Reads a python shebang, `env [-S] python3 [flags]`, or the `'''exec' "<python>" "$0"`
+    line pip and uv put under `#!/bin/sh`. None for anything else (a native binary, a plain
+    shell script): the caller then inspects the current environment.
+    """
     try:
         with open(cli, "rb") as handle:
-            first = handle.readline(512).decode("utf-8", "replace").strip()
+            lines = [handle.readline(512).decode("utf-8", "replace").strip() for _ in range(6)]
     except OSError:
         return None
-    if not first.startswith("#!"):
+    if not lines[0].startswith("#!"):
         return None
-    parts = first[2:].split()
-    if parts and Path(parts[0]).name == "env" and len(parts) > 1:
-        return shutil.which(parts[1])
-    return parts[0] if parts and Path(parts[0]).is_file() else None
+    parts = lines[0][2:].split()
+    if parts and Path(parts[0]).name == "env":
+        rest = [p for p in parts[1:] if p != "-S" and "=" not in p]       # env's own -S and NAME=value
+        found = shutil.which(rest[0]) if rest and not rest[0].startswith("-") else None
+        parts = [found, *rest[1:]] if found else []
+    elif parts and not _PYTHON_NAME.fullmatch(Path(parts[0]).name):
+        parts = []
+        for line in lines[1:]:
+            match = _EXEC_LINE.match(line)
+            if match:
+                try:
+                    tokens = shlex.split(match.group(1))
+                except ValueError:
+                    break
+                parts = tokens[:tokens.index("$0")] if "$0" in tokens else []
+                break
+    if not parts or not _PYTHON_NAME.fullmatch(Path(parts[0]).name) or not Path(parts[0]).is_file():
+        return None
+    return parts
 
 
 def launcher_failure_hint(cli: str | None = None) -> str | None:
@@ -174,14 +200,15 @@ def launcher_failure_hint(cli: str | None = None) -> str | None:
 
     The package lives in the launcher's own environment (a uv tool venv, say), not
     in the interpreter running this code, so inspect that environment when the
-    launcher's interpreter can be found; otherwise inspect this one.
+    launcher's interpreter can be found; otherwise inspect this one. The interpreter
+    runs by its launcher path, unresolved, so two venvs sharing a base binary stay distinct.
     """
     try:
-        python = _launcher_python(cli) if cli else None
-        if python and os.path.realpath(python) != os.path.realpath(sys.executable):
+        command = _launcher_command(cli) if cli else None
+        if command and os.path.abspath(command[0]) != os.path.abspath(sys.executable):
             import subprocess
 
-            done = subprocess.run([python, str(Path(__file__).resolve()), "--distribution-conflict"],
+            done = subprocess.run([*command, "-I", str(Path(__file__).resolve()), "--distribution-conflict"],
                                   capture_output=True, text=True, timeout=20, check=False)
             return done.stdout.strip() or None
         return distribution_conflict()
@@ -204,8 +231,6 @@ def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
 
 if __name__ == "__main__":
     import argparse
-    import re
-    import shlex
 
     parser = argparse.ArgumentParser(description="Export compatible product environment names")
     group = parser.add_mutually_exclusive_group(required=True)
