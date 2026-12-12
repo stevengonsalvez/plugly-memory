@@ -6,6 +6,7 @@ Keep this stdlib-only file identical to the standalone plugin copy.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from collections.abc import Mapping
@@ -15,6 +16,7 @@ from typing import TypeVar
 LEGACY_PREFIX = "REFLECT_"
 CANONICAL_PREFIX = "PLUGLY_MEMORY_"
 CLI_NAMES = ("plugly-memory", "reflect")  # canonical first, then legacy
+PLUGIN_NAMES = CLI_NAMES                    # the plugin carries the same two identities
 _Default = TypeVar("_Default")
 
 
@@ -51,6 +53,30 @@ def find_cli() -> str | None:
     return None
 
 
+def plugin_roots(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Install directories of the active plugly-memory or legacy reflect plugin.
+
+    Read from Claude's plugin registry, so any marketplace and either identity
+    counts but a different plugin that happens to ship the same file never does.
+    Without a usable registry entry, fall back to cache directories named after
+    one of the two identities (``cache/<marketplace>/<plugin>/<version>``).
+    """
+    source = os.environ if environ is None else environ
+    config = Path(source.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    roots: list[str] = []
+    try:
+        plugins = json.loads((config / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"]
+        for plugin_id, entries in plugins.items():
+            if plugin_id.split("@")[0] in PLUGIN_NAMES:
+                roots.extend(str(e["installPath"]) for e in entries if isinstance(e, dict) and e.get("installPath"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        roots = []
+    if roots:
+        return roots
+    cache = config / "plugins" / "cache"
+    return [str(path) for name in PLUGIN_NAMES for path in sorted(cache.glob(f"*/{name}/*")) if path.is_dir()]
+
+
 def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """Copy environment and expose both spellings to older child processes."""
     source = os.environ if environ is None else environ
@@ -70,8 +96,13 @@ if __name__ == "__main__":
     import shlex
 
     parser = argparse.ArgumentParser(description="Export compatible product environment names")
-    parser.add_argument("--shell", action="store_true", required=True)
-    parser.parse_args()
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--shell", action="store_true")
+    group.add_argument("--plugin-roots", action="store_true", help="print active plugin install directories")
+    args = parser.parse_args()
+    if args.plugin_roots:
+        print("\n".join(plugin_roots()))
+        raise SystemExit(0)
     for key, value in sorted(subprocess_env().items()):
         if key.startswith((LEGACY_PREFIX, CANONICAL_PREFIX)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             print(f"export {key}={shlex.quote(value)}")

@@ -6,7 +6,6 @@ Provides semantic search over the global learnings repository
 using nano-graphrag for vector + graph-based retrieval.
 """
 
-import glob
 import json
 import os
 import hashlib
@@ -883,7 +882,7 @@ def timeline(explain_row):
     the agents-in-a-box reflect plugin's reflect_timeline.sh helper to
     render the drill-down. The helper is auto-discovered via
     $CLAUDE_PLUGIN_ROOT, then via the newest matching plugin cache dir
-    under ~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/.
+    the active plugly-memory (or legacy reflect) plugin install.
     """
     if not explain_row:
         click.echo("Live dashboard renders on your Claude Code statusline.")
@@ -901,15 +900,13 @@ def timeline(explain_row):
             helper = str(candidate)
 
     if not helper:
-        # Marketplace- and plugin-name-agnostic (legacy `reflect` and the canonical
-        # plugin cache dir), dual-layout: installed plugin nests scripts under
-        # <ver>/plugin/scripts/ (post-split); older caches used <ver>/scripts/.
-        cache = Path.home() / '.claude' / 'plugins' / 'cache'
-        patterns = [
-            cache / '*' / '*' / '*' / 'plugin' / 'scripts' / 'reflect_timeline.sh',
-            cache / '*' / '*' / '*' / 'scripts' / 'reflect_timeline.sh',
-        ]
-        matches = [m for p in patterns for m in glob.glob(str(p))]
+        # Only an active install of plugly-memory or the legacy reflect plugin, in any
+        # marketplace; the post-split layout nests scripts under <root>/plugin/scripts/.
+        from reflect_kb.identity import plugin_roots
+
+        matches = [str(Path(root) / sub / 'reflect_timeline.sh') for root in plugin_roots()
+                   for sub in ('plugin/scripts', 'scripts')]
+        matches = [m for m in matches if os.path.isfile(m)]
         if matches:
             helper = max(matches, key=os.path.getmtime)
 

@@ -184,3 +184,41 @@ def test_find_cli_prefers_path_then_canonical_name(resolver, monkeypatch, tmp_pa
     assert resolver.find_cli() == str(on_path / "reflect")
     _stub(on_path / "plugly-memory")
     assert resolver.find_cli() == str(on_path / "plugly-memory")
+
+
+def _registry(home, entries):
+    path = home / ".claude/plugins/installed_plugins.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(__import__("json").dumps({"version": 2, "plugins": entries}))
+
+
+def test_plugin_roots_use_the_active_installs_of_either_identity(resolver, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    new, old, other = tmp_path / "n", tmp_path / "o", tmp_path / "x"
+    for path in (new, old, other):
+        path.mkdir()
+    _registry(tmp_path, {
+        "plugly-memory@plugly-memory": [{"scope": "user", "installPath": str(new)}],
+        "reflect@ainb-reflect-memory": [{"scope": "project", "installPath": str(old)}],
+        "unrelated@somewhere": [{"scope": "user", "installPath": str(other)}],
+    })
+    assert sorted(resolver.plugin_roots()) == sorted([str(new), str(old)])
+
+
+def test_plugin_roots_fall_back_to_identity_named_cache_dirs(resolver, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    cache = tmp_path / ".claude/plugins/cache"
+    wanted = [cache / "m1/plugly-memory/6.0.0", cache / "m2/reflect/5.9.0"]
+    for path in wanted + [cache / "m1/unrelated/1.0.0"]:
+        path.mkdir(parents=True)
+    assert sorted(resolver.plugin_roots()) == sorted(str(p) for p in wanted)
+
+
+def test_plugin_roots_ignore_a_broken_registry(resolver, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    registry = tmp_path / ".claude/plugins/installed_plugins.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text("{not json")
+    assert resolver.plugin_roots() == []
