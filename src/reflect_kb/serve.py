@@ -459,8 +459,6 @@ class KnowledgeBase:
             text = md.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
             status = okf.parse_note(text)[0].get("status")
             if status == "deprecated" or (status is not None and status not in okf.STATUSES):
-                # A stale marker would make restore rewrite this status.
-                marker.unlink(missing_ok=True)
                 return
             updated = okf.set_lifecycle_fields(text, status="deprecated")
             # Marker before the note: if the note write fails, restore
@@ -497,9 +495,14 @@ class KnowledgeBase:
             dest_dir.mkdir(parents=True, exist_ok=True)
             if (dest_dir / md.name).exists():
                 raise MutationError(f"archive already contains {md.name}")
+            marker = self._status_marker(dest_dir, md.stem)
+            try:  # a stale marker would make restore rewrite the status
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                raise MutationError(f"cannot clear stale {marker.name}: {exc}") from exc
             self._move_pair(md, dest_dir / md.name,
                             sidecar, dest_dir / (md.stem + ".entities.yaml"))
-            self._stamp_archived(dest_dir / md.name, self._status_marker(dest_dir, md.stem))
+            self._stamp_archived(dest_dir / md.name, marker)
             self._dequeue_from_compress(doc_id)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": True, "graph_index_stale": True}

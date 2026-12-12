@@ -26,7 +26,7 @@ from click.testing import CliRunner
 from reflect_kb import metrics, okf, okf_profile, write_flow
 from reflect_kb.cli import learnings_cli
 from reflect_kb.fleet import importer as fleet_importer
-from reflect_kb.serve import KnowledgeBase
+from reflect_kb.serve import KnowledgeBase, MutationError
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugin"
@@ -732,3 +732,43 @@ def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
     kb.restore("lrn-cafe")
     assert live.read_bytes() == original
     assert not list((kb_root / "archived").iterdir())
+
+
+def _kb_with_stale_marker(tmp_path, monkeypatch):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    (kb_root / "archived").mkdir()
+    original = okf.normalize_note(LEGACY_NOTE, actor="a/1")
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    live.write_text(original)
+    marker = kb_root / "archived" / "lrn-legacy-abc123.okf-prior-status"
+    marker.write_text("draft")
+    return KnowledgeBase(kb_root), live, marker, original
+
+
+def test_serve_archive_clears_a_stale_marker_even_when_the_stamp_fails(tmp_path, monkeypatch):
+    kb, live, marker, original = _kb_with_stale_marker(tmp_path, monkeypatch)
+    with monkeypatch.context() as m:
+        m.setattr(okf, "set_lifecycle_fields", lambda *_a, **_k: 1 / 0)
+        kb.archive("lrn-legacy-abc123")
+    assert not marker.exists()
+
+    kb.restore("lrn-legacy-abc123")
+    assert live.read_text() == original
+
+
+def test_serve_archive_stays_live_when_a_stale_marker_cannot_be_cleared(tmp_path, monkeypatch):
+    kb, live, marker, original = _kb_with_stale_marker(tmp_path, monkeypatch)
+    real_unlink = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self == marker:
+            raise PermissionError("read-only")
+        return real_unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(MutationError, match="read-only"):
+        kb.archive("lrn-legacy-abc123")
+    assert live.read_text() == original
+    assert not (marker.parent / live.name).exists()
