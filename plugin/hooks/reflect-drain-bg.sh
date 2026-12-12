@@ -1221,6 +1221,11 @@ if [[ "${REFLECT_QUIET_INSTALL_WARNING:-0}" != "1" ]]; then
   Install:
     uv tool install --upgrade --torch-backend cpu 'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
 
+  Upgraded from reflect-kb in place and `reflect` stopped working? Both
+  distributions wrote reflect_kb/. Repair: pip uninstall reflect-kb, then
+  pip install --force-reinstall plugly-memory (uv tool: uv tool uninstall
+  reflect-kb, then reinstall plugly-memory).
+
   Set REFLECT_QUIET_INSTALL_WARNING=1 to suppress this message.
 EOF
     fi
