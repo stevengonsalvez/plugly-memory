@@ -84,17 +84,19 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
 def ack(ids: list[str] | None = None) -> int:
     with open(_lock_path(), "w") as lock:
         _filelock.lock(lock)
-        doc = _load()
-        n = 0
-        for rec in doc["errors"]:
-            if ids is None or rec["id"] in ids:
-                if not rec.get("acked"):
-                    rec["acked"] = True
-                    n += 1
-        doc["updated_at"] = _now_iso()
-        _save(doc)
-        _filelock.unlock(lock)
-        return n
+        try:
+            doc = _load()
+            n = 0
+            for rec in doc["errors"]:
+                if ids is None or rec["id"] in ids:
+                    if not rec.get("acked"):
+                        rec["acked"] = True
+                        n += 1
+            doc["updated_at"] = _now_iso()
+            _save(doc)
+            return n
+        finally:
+            _filelock.unlock(lock)
 
 def count_unacked() -> int:
     return sum(1 for r in _load()["errors"] if not r.get("acked"))
