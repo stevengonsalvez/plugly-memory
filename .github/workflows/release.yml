@@ -181,11 +181,14 @@ jobs:
             ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |
             # SemVer 2.0 precedence: build metadata ignored, a prerelease sorts below its release,
             # numeric identifiers below alphanumeric ones, a shorter prefix below a longer one.
+            # Numbers compare as [digit count, digits] (no float conversion: jq numbers are binary64
+            # and lose precision past 2^53); leading zeros are dropped first.
+            def num: if test("^[0-9]+$") then sub("^0+(?=[0-9])"; "") | [length, .] else [1, "0"] end;
             def v: ltrimstr("v") | split("+")[0] | split("-") as $p
-                   | (($p[0] | split(".") | map(tonumber? // 0)) + [0, 0, 0] | .[:3])
+                   | (($p[0] | split(".") | map(num)) + [[1, "0"], [1, "0"], [1, "0"]] | .[:3])
                      + [if ($p | length) == 1 then [1]
                         else [0] + ($p[1:] | join("-") | split(".")
-                                    | map(if test("^[0-9]+$") then [0, tonumber] else [1, .] end)) end];
+                                    | map(if test("^[0-9]+$") then [0] + num else [1, .] end)) end];
             if ($managed | length) < 1 then error("expected at least one managed plugin entry")
             elif ($force | not) and any($managed[]; ((.source.ref // "v0.0.0") | v) > ($ref | v))
               then error("refusing to replace a newer pin with an older tag (a stale run); set force_pin to roll back")

@@ -105,6 +105,12 @@ def test_propagation_waits_for_the_renamed_repository_before_any_write():
     ("v5.2.6-rc.1", "v5.2.6-rc", False),      # a shorter prefix is older
     ("v5.2.6+build7", "v5.2.6+build3", True),  # build metadata never orders
     ("v5.3.0-rc.1", "v5.2.9", False),         # a newer core still wins over a prerelease label
+    ("v9007199254740993.0.0", "v9007199254740992.0.0", False),            # past 2^53: floats would call these equal
+    ("v1.9007199254740992.0", "v1.9007199254740993.0", True),
+    ("v1.0.0-rc.9007199254740993", "v1.0.0-rc.9007199254740992", False),  # prerelease numbers too
+    ("v1.0.0-rc.9007199254740992", "v1.0.0-rc.9007199254740993", True),
+    ("v1.0.0-rc.99", "v1.0.0-rc.100", True),                              # more digits is larger
+    ("v1.0.0-rc.007", "v1.0.0-rc.7", True),                               # leading zeros are not significant
 ])
 def test_an_older_pin_never_replaces_a_newer_one_unless_forced(present_ref, new_ref, allowed):
     entries = [_entry("reflect", ref=present_ref), _entry("plugly-memory", ref=present_ref)]
