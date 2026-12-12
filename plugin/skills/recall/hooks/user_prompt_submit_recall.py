@@ -66,7 +66,15 @@ from typing import NoReturn
 # Shared silent-fail mechanics.
 _HOOK_NAME = "user_prompt_submit_recall"
 _PLUGIN_ROOT = Path(__file__).resolve().parents[3]  # skills/recall/hooks/<this> → plugins/reflect/
-sys.path.insert(0, str(_PLUGIN_ROOT / "scripts"))
+_SHARED_SCRIPTS = _PLUGIN_ROOT / "scripts"
+if not _SHARED_SCRIPTS.is_dir():
+    _SHARED_SCRIPTS = Path(__file__).resolve().parents[2] / "plugly-memory" / "scripts"
+sys.path.insert(0, str(_SHARED_SCRIPTS))
+try:
+    from identity_env import getenv
+except ImportError:  # Broken legacy installs keep silent-fail behavior.
+    getenv = os.environ.get
+
 try:
     from silent_fail import write_last_event, forensics_log, scrub_secrets  # noqa: E402
 except ImportError:
@@ -118,7 +126,7 @@ MIN_PROMPT_CHARS = 12
 # --- Paths (resolved per-call to honor REFLECT_STATE_DIR at runtime) -----
 
 def state_dir() -> Path:
-    return Path(os.environ.get("REFLECT_STATE_DIR", str(Path.home() / ".reflect")))
+    return Path(getenv("REFLECT_STATE_DIR", str(Path.home() / ".reflect")))
 
 
 def session_injected_path(session_id: str) -> Path:
@@ -136,7 +144,7 @@ def permission_armed_path(session_id: str) -> Path:
 def learnings_dir() -> Path:
     """Where mini-learnings get written. Honors REFLECT_LEARNINGS_DIR
     override; defaults to ~/.learnings/documents/."""
-    custom = os.environ.get("REFLECT_LEARNINGS_DIR")
+    custom = getenv("REFLECT_LEARNINGS_DIR")
     if custom:
         return Path(custom).expanduser()
     return Path.home() / ".learnings" / "documents"
@@ -251,7 +259,7 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 # Cold model load is ~11-16s; the old 10s starved every uncached recall.
 try:
-    _RECALL_TIMEOUT = int(os.environ.get("REFLECT_RECALL_TIMEOUT", "30"))
+    _RECALL_TIMEOUT = int(getenv("REFLECT_RECALL_TIMEOUT", "30"))
 except ValueError:
     _RECALL_TIMEOUT = 30
 UV_BIN = shutil.which("uv")
@@ -316,13 +324,23 @@ def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
     return output, ids
 
 
-def filter_to_new(markdown: str, already_injected: set[str]) -> tuple[str, list[str]]:
+def filter_to_new(
+    markdown: str,
+    already_injected: set[str],
+    max_chars: int = USER_PROMPT_MAX_CHARS,
+) -> tuple[str, list[str]]:
     """Strip out blocks corresponding to already-injected learning IDs.
 
     The recall script emits markdown as a flat list of bullets (one per
-    learning). We split on top-level ``"- "`` lines and keep blocks whose
-    ``[lrn-...]`` ID is NOT in ``already_injected``. Returns
-    ``(filtered_markdown, new_ids)``.
+    learning) under a ``## ...`` header. We split on top-level ``"- "`` lines
+    and keep the header plus the first ``USER_PROMPT_LIMIT`` learning blocks
+    whose ``[lrn-...]`` ID is NOT in ``already_injected``, as long as the whole
+    output fits ``max_chars``. The budget is enforced at block boundaries: a
+    trailing block that does not fit is dropped whole (it stays eligible on the
+    next prompt), never cut mid-text. Only a single block that alone exceeds
+    the budget is hard-cut. Returns ``(filtered_markdown, new_ids)`` where
+    ``new_ids`` are exactly the learnings visible in the output; empty when no
+    new learning survives.
     """
     if not markdown:
         return "", []
@@ -338,18 +356,46 @@ def filter_to_new(markdown: str, already_injected: set[str]) -> tuple[str, list[
     if current:
         blocks.append(current)
 
+    # The recall markdown opens with a ``## Prior learnings ...`` header
+    # block. It is framing, not a learning: keep it, but never count it
+    # against USER_PROMPT_LIMIT (it used to, so only LIMIT-1 learnings
+    # reached the model).
+    header = ""
+    if blocks and not blocks[0][0].startswith("- "):
+        header = "\n".join(blocks.pop(0))
+
     kept_blocks: list[str] = []
     kept_ids: list[str] = []
     for block in blocks:
         block_text = "\n".join(block)
         ids_in_block = re.findall(r"\[(lrn-[a-z0-9\-]+)\]", block_text)
+        # A bullet with no learning id is not a learning (in practice recall's
+        # "N more truncated" marker): it cannot be deduped or tracked, so it
+        # neither counts toward USER_PROMPT_LIMIT nor is injected.
+        if not ids_in_block:
+            continue
         if any(i in already_injected for i in ids_in_block):
-            continue  # already injected this session — skip
+            continue  # already injected this session: skip
+        candidate = "\n".join([header, *kept_blocks, block_text] if header else [*kept_blocks, block_text])
+        if len(candidate) > max_chars:
+            if kept_blocks:
+                break  # drop this and later blocks whole; they stay eligible
+            # A single block alone over budget: hard-cut it (otherwise it
+            # would be re-offered and re-cut on every prompt).
+            kept_blocks.append(block_text)
+            kept_ids.extend(ids_in_block)
+            break
         kept_blocks.append(block_text)
         kept_ids.extend(ids_in_block)
         if len(kept_blocks) >= USER_PROMPT_LIMIT:
             break
-    return "\n".join(kept_blocks), kept_ids[:USER_PROMPT_LIMIT]
+    if not kept_blocks:
+        return "", []  # nothing new: a lone header is noise, inject nothing
+    out = "\n".join([header, *kept_blocks] if header else kept_blocks)
+    if len(out) > max_chars:
+        out = out[: max_chars - 2].rstrip() + " …"
+    # Record only ids still visible after any hard cut.
+    return out, [i for i in kept_ids if f"[{i}]" in out]
 
 
 # --- Mini-learning capture (Phase 2 of PostToolUse arming) ---------------
@@ -564,7 +610,7 @@ def emit(additional_context: str) -> NoReturn:
     ``session_start_recall.emit`` — confirm against the live binary once
     policy is lifted.
     """
-    if os.environ.get("REFLECT_HARNESS") == "copilot":
+    if getenv("REFLECT_HARNESS") == "copilot":
         print(json.dumps({"additionalContext": additional_context}))
     else:
         print(
@@ -624,15 +670,10 @@ def _main_body() -> NoReturn:
     if not filtered:
         emit("")
 
-    # Persist the new IDs so future prompts in this session don't
-    # re-inject the same learnings.
+    # Persist only the IDs actually emitted (filter_to_new enforces the char
+    # budget at block boundaries), so a dropped learning stays eligible.
     if session_id and new_ids:
         save_session_injected(session_id, already | set(new_ids))
-
-    # Truncate to the per-prompt char budget (filter_to_new uses block
-    # boundaries; this is a hard upper bound).
-    if len(filtered) > USER_PROMPT_MAX_CHARS:
-        filtered = filtered[:USER_PROMPT_MAX_CHARS].rstrip() + " …"
 
     emit(filtered)
 

@@ -1,5 +1,5 @@
 ---
-name: reflect:export
+name: plugly-memory:export
 description: |
   Export or import the reflect knowledge base as a deterministic,
   git-friendly tarball — the learnings markdown corpus plus the reflect.db
@@ -10,7 +10,7 @@ description: |
 version: "1.0.0"
 user-invocable: true
 triggers:
-  - reflect:export
+  - plugly-memory:export
   - reflect export
   - reflect import
   - export knowledge base
@@ -22,7 +22,7 @@ allowed-tools:
   - Bash
 ---
 
-# /reflect:export — Knowledge-base snapshot (export / import)
+# /plugly-memory:export : Knowledge-base snapshot (export / import)
 
 Snapshots the reflect knowledge base — the `~/.learnings` markdown corpus plus
 the `reflect.db` rows — into a single deterministic, git-friendly tarball, and
@@ -46,12 +46,18 @@ running plugin, else the newest cached version):
 EXPORT_PY=""
 for cand in \
   "${CLAUDE_PLUGIN_ROOT:-}/plugin/scripts/kb_export.py" \
-  $(ls -t "$HOME"/.claude/plugins/cache/*/reflect/*/plugin/scripts/kb_export.py "$HOME"/.claude/plugins/cache/*/reflect/*/scripts/kb_export.py 2>/dev/null); do
+  $(ls -t "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/plugin/scripts/kb_export.py "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/scripts/kb_export.py 2>/dev/null); do
   if [ -n "$cand" ] && [ -f "$cand" ]; then EXPORT_PY="$cand"; break; fi
 done
 if [ -z "$EXPORT_PY" ]; then
   echo "kb_export.py not found — install/update the reflect plugin:"
-  echo "  claude plugin update reflect@ainb-reflect-memory"
+  echo "  already on plugly-memory:  claude plugin update plugly-memory@plugly-memory"
+  echo "  legacy install, block A:"
+  echo "    claude plugin marketplace add stevengonsalvez/plugly-memory \\"
+  echo "      && claude plugin install plugly-memory@plugly-memory \\"
+  echo "      && { claude plugin disable reflect@ainb-reflect-memory; claude plugin disable plugly-memory@ainb-reflect-memory; }"
+  echo "    run each disable only if that id is installed"
+  echo "  then retire the legacy ids: https://github.com/stevengonsalvez/plugly-memory/blob/main/docs/rename-migration.md"
   exit 1
 fi
 # kb_import.py ships alongside kb_export.py.

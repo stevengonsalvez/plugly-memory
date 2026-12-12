@@ -23,15 +23,17 @@ learning out of quarantine — this module never promotes anything itself.
 
 from __future__ import annotations
 
-import fcntl
+from datetime import datetime, timezone
+from pathlib import Path
 import json
 import os
 import tempfile
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
+from reflect_kb import _filelock
 from reflect_kb.metrics import write_metric
+
+from reflect_kb.identity import getenv
 
 _LEDGER_VERSION = 1
 
@@ -42,7 +44,7 @@ PROMOTION_THRESHOLD = 3
 
 def state_dir() -> Path:
     return Path(
-        os.environ.get("REFLECT_STATE_DIR", str(Path.home() / ".reflect"))
+        getenv("REFLECT_STATE_DIR", str(Path.home() / ".reflect"))
     ).expanduser()
 
 
@@ -98,7 +100,7 @@ def record_occurrence(content_hash: str, doc_id: str, path: Optional[Path] = Non
     """
     state_dir().mkdir(parents=True, exist_ok=True)
     with open(_lock_path(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _filelock.lock(lock)
         try:
             ledger = load_ledger(path)
             now = _now_iso()
@@ -130,7 +132,7 @@ def record_occurrence(content_hash: str, doc_id: str, path: Optional[Path] = Non
                 )
             return dict(entry)
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            _filelock.unlock(lock)
 
 
 def stats(path: Optional[Path] = None) -> dict:

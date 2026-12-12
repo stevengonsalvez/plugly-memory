@@ -1,0 +1,167 @@
+# Rename migration: plugly-memory
+
+The product, Python distribution, executable, native plugin and marketplace use
+`plugly-memory`. Existing `reflect` executable calls remain supported.
+Python imports stay `reflect_kb`; canonical imports use `plugly_memory`.
+
+## Compatibility contracts
+
+Existing installs retain their memory and runtime state. Do not move or delete
+`~/.reflect`, `~/.learnings`, `~/.claude/global-learnings`, user-selected KB paths,
+`REFLECT_*` variables, `GLOBAL_LEARNINGS_PATH`, `reflect.toml`, Postgres tables,
+queue files, locks or persisted event identifiers during rename. Legacy launchd labels remain active until explicitly replaced with canonical templates.
+These are storage and integration contracts, not product branding.
+
+The `reflect-kb-frontmatter` pre-commit ID and `reflect-kb` Nix output remain
+aliases. Existing hook script filenames and the statusline timeline path remain
+valid. Historical design records, benchmark reports and released versions retain
+the names used when written. Browser storage keys and HTTP headers stay compatible.
+
+## Existing machine transition
+
+1. Save existing package source and version, enabled plugin identities and adapter
+   settings. Back up hook configuration before changing registration.
+2. Stop scheduling old capture hooks before enabling new registration. Let any
+   active drain finish; never remove its lock or queue to force migration.
+3. Uninstall the old Python tool distribution (`uv tool uninstall reflect-kb`)
+   before installing the new one. Both distributions own the `reflect` alias,
+   so do not install both into one tool directory. Reinstall from the prior
+   source/version to roll back if the replacement fails.
+
+   **Uninstall `reflect-kb` first, then install `plugly-memory`. Never upgrade in
+   place.** Both wheels write `reflect_kb/` and the `reflect` command, so with the old
+   0.3 wheel still installed, an installer can write the engine and then remove 0.3 by
+   its own file list, deleting the engine's files. None of `reflect-kb`, `plugly-memory`
+   or `ainb-reflect-memory` is published on PyPI (404 for each, checked 2026-12-12), so
+   installs come from git sources and the order above is the supported path. `uv tool`
+   environments are isolated per tool, so uninstall then install is clean.
+
+   If an in-place upgrade already happened and `reflect` or `import reflect_kb` fails,
+   repair it in the affected environment (the git source is the only source, nothing is
+   on PyPI): `pip uninstall reflect-kb`, then
+   `pip install --force-reinstall 'git+https://github.com/stevengonsalvez/plugly-memory.git'`
+   (`uv tool uninstall reflect-kb`, then
+   `uv tool install --force 'git+https://github.com/stevengonsalvez/plugly-memory.git'`).
+   The CLI lookup, the drain's missing-CLI warning and a failed reindex print this
+   command when both distributions claim `reflect_kb` or the package is missing while
+   `plugly-memory` is installed.
+
+   `packaging/reflect-kb-bridge` builds `reflect-kb` 0.4.0, which depends on
+   `plugly-memory==0.4.0` and ships no files. It exists only so a tool that still
+   *requires* `reflect-kb` resolves to the engine; it does not make an in-place upgrade
+   safe. Keep its version and pin equal to the engine version (a test enforces it).
+4. Install the canonical distribution from the renamed repository:
+
+   ```bash
+   uv tool install --upgrade --torch-backend cpu \
+     'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
+   plugly-memory --version
+   reflect --version
+   ```
+
+5. Native Claude users install the replacement first, so a failed install
+   leaves the legacy plugin working, then retire the legacy registration in
+   two blocks. Only one identity may own capture hooks.
+
+   Block A: install the replacement and disable every active legacy id.
+   Run each disable only if that id is installed
+   (`claude plugin list` shows it).
+
+   ```bash
+   claude plugin marketplace add stevengonsalvez/plugly-memory \
+     && claude plugin install plugly-memory@plugly-memory \
+     && {
+       claude plugin disable reflect@ainb-reflect-memory;        # if installed
+       claude plugin disable plugly-memory@ainb-reflect-memory;  # if installed
+     }
+   ```
+
+   The disables run only if the install succeeded. Disabling an id that is not
+   installed fails harmlessly.
+
+   Block B: after a fresh session confirms the new plugin works, uninstall
+   the legacy ids you disabled, then remove their marketplace.
+
+   ```bash
+   claude plugin uninstall reflect@ainb-reflect-memory        # if installed
+   claude plugin uninstall plugly-memory@ainb-reflect-memory  # if installed
+   claude plugin marketplace remove ainb-reflect-memory
+   ```
+
+   Roll back before block B: disable `plugly-memory@plugly-memory`, then
+   re-enable whichever legacy id you disabled in block A
+   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`, or both),
+   and only those: do not enable an id that block A did not disable.
+   After block B the `@ainb-reflect-memory` ids cannot be reinstalled from this
+   repo (its marketplace is now named `plugly-memory`), so verify first.
+   Account for other installed marketplace identities, such as ai-coder-rules,
+   before enabling the replacement.
+6. Inspect the machine before changing adapter registration:
+
+   ```bash
+   plugly-memory migrate inspect
+   ```
+
+   The packaged `migrate apply` command supports Codex, Copilot and Hermes.
+   For example, Codex users run:
+
+   ```bash
+   plugly-memory migrate apply --harness codex
+   ```
+
+   Snapshots and transaction journals live under `~/.reflect/rename-migrations`.
+   Repeat apply is safe; rollback refuses to overwrite later edits. Use the
+   returned transaction identifier with `migrate rollback` to restore a saved
+   transaction. Only adapter skills and hook settings are migrated. Claude
+   registry entries, launchd jobs and git wrappers remain operator-managed.
+   Unrelated user hooks remain intact. Native Codex and APM
+   users explicitly remove their previous package registration before installing
+   the canonical identity. Do not combine adapter and native hooks for one harness.
+7. APM package output is `build/apm/plugly-memory`; the old build marker
+   remains recognized when rebuilding an owned legacy output directory.
+8. Restart harness sessions and verify one SessionStart recall, one Stop enqueue,
+   one drain, one ingest, and unchanged note counts. Check errors and statusline.
+
+## Repository and release cutover
+
+Code changes alone do not rename the GitHub repository or deploy its Pages site.
+Before publishing a migration release:
+
+1. Rename `stevengonsalvez/ainb-reflect-memory` to
+   `stevengonsalvez/plugly-memory`; update local remotes and repository
+   homepage. Confirm old clone URLs and new URLs resolve as intended.
+2. Release plugin `6.0.0` across all four plugin manifests and engine `0.4.0`
+   after migration acceptance passes. These remain separate version streams.
+3. Review downstream `ai-coder-rules` marketplace changes. The release workflow
+   accepts exactly one old or new plugin entry, updates its canonical name, source
+   repository and tag, and records a `renames` mapping. Duplicate entries fail.
+   It does not rewrite third-party installs or migrate already enabled hooks.
+4. Deploy docs at `/plugly-memory/`. Old GitHub Pages URLs require a
+   separately verified redirect strategy; repository URL redirects alone do not
+   establish Pages continuity. Keep old published links working until transition.
+5. Update agents-in-a-box bootstrap, external statusline/plugin lookup code,
+   pinned marketplace consumers, bookmarks and installation automation.
+   Those repositories and installed copies are outside this change.
+6. Confirm any public package registry name availability before publishing there.
+   This change does not publish a registry package, release, site or marketplace.
+
+## Rollback and acceptance
+
+Disable new hook registration before restoring old registration. Reinstall the
+previous package source/version and restore backed-up adapter settings. Because
+state paths and schemas stay stable, rollback needs no data conversion.
+
+Validate canonical and alias commands against the same KB; install, reinstall
+and uninstall adapters in disposable homes; preserve unrelated hook entries;
+prove one enqueue and one drain across old/new transition; build docs and check
+links; build APM and run install tests; check every manifest and packaged asset.
+
+## Canonical scheduler templates
+
+The five `plugin/launchd/com.plugly-memory.*.plist` templates provide canonical job labels. Legacy `com.reflect.*` templates remain compatibility inputs. On macOS, unload each exact old label before loading its rendered replacement; never enable both sets. The canonical maintenance template checks canonical drain and maintenance labels. Linux validation parses templates but does not establish launchd runtime behavior.
+
+Rollback snapshots are integrity checked before any live path is replaced. Interrupted rollback remains journaled and can be retried with the same transaction ID. Close harness sessions before applying or restoring. Snapshots can contain private skill/configuration content and remain in a private directory; do not commit or upload them.
+
+### Windows behaviour
+
+The adapter starts suspended, joins a Job Object with `KILL_ON_JOB_CLOSE`, and only then resumes, so no descendant can exist before the job does. If the job cannot be created, configured or joined (for example a parent job that forbids nested jobs, as on Windows before 8), the migration aborts and restores the snapshot instead of running the adapter unprotected. Termination of the job is attempted and the job is closed (even when termination fails) under the migration lock on every exit path; if closing fails, `taskkill /F /T` walks the tree as a fallback. Windows cannot fsync a directory and NTFS journals metadata, so the directory fsync steps are POSIX-only and skipped there. These Windows paths are covered by simulated tests only; they have not run on a real Windows host.

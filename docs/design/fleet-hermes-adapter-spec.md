@@ -6,7 +6,7 @@
 
 ## Executive Summary
 
-Port fleet-lambda's memory surface (BANK retrieval, discoveries, corrections, HOT memory, journals) into ainb-reflect-memory as a first-class **hermes adapter** with parity to the claude/codex/copilot adapters. Everything works through hooks — hooks store AND retrieve; no instruction-only flows. Recall becomes personal-assistant-aware: fleet/non-coding knowledge is tagged by domain and source, ranked with soft boosts from a query-time domain hint, never hard-filtered.
+Port fleet-lambda's memory surface (BANK retrieval, discoveries, corrections, HOT memory, journals) into plugly-memory as a first-class **hermes adapter** with parity to the claude/codex/copilot adapters. Everything works through hooks — hooks store AND retrieve; no instruction-only flows. Recall becomes personal-assistant-aware: fleet/non-coding knowledge is tagged by domain and source, ranked with soft boosts from a query-time domain hint, never hard-filtered.
 
 ## Decisions (ASSUMED — Stevie veto window open)
 

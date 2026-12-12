@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+# Transitional distribution. The old `reflect-kb` name now installs NOTHING itself:
+# it depends on plugly-memory, which is the single owner of the `reflect_kb`
+# import package and the `reflect` command. Anything that still requires
+# `reflect-kb` is satisfied by plugly-memory, and uninstalling this bridge can
+# never remove files the real package needs. It does NOT make an in-place upgrade
+# from the old 0.3 wheel safe: uninstall reflect-kb first (docs/rename-migration.md).
+# Keep the version and the pin equal to the engine version
+# (tests/test_distribution_bridge.py enforces it).
+[project]
+name = "reflect-kb"
+version = "0.4.0"
+description = "Transitional name for plugly-memory: installs it, ships no files of its own"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["plugly-memory==0.4.0"]
+
+[project.optional-dependencies]
+graph = ["plugly-memory[graph]==0.4.0"]
+postgres = ["plugly-memory[postgres]==0.4.0"]
+dev = ["plugly-memory[dev]==0.4.0"]
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true

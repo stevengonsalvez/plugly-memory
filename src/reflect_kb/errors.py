@@ -3,15 +3,19 @@
 Single bounded JSON file at $REFLECT_STATE_DIR/errors.json. Designed to be
 called from both Python and bash (via `python -m reflect_kb.errors append ...`).
 """
-import argparse, fcntl, hashlib, json, os, sys, tempfile
+import argparse, hashlib, json, os, sys, tempfile
+
 from datetime import datetime, timezone
 from pathlib import Path
+
+from reflect_kb import _filelock
+from reflect_kb.identity import getenv
 
 MAX_RECORDS = 200
 DEDUPE_WINDOW_SEC = 86400  # 24h
 
 def _state_dir() -> Path:
-    return Path(os.environ.get("REFLECT_STATE_DIR", str(Path.home() / ".reflect"))).expanduser()
+    return Path(getenv("REFLECT_STATE_DIR", str(Path.home() / ".reflect"))).expanduser()
 
 def _path() -> Path:
     return _state_dir() / "errors.json"
@@ -46,7 +50,7 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
 
     _state_dir().mkdir(parents=True, exist_ok=True)
     with open(_lock_path(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _filelock.lock(lock)
         try:
             doc = _load()
             now = datetime.now(timezone.utc).timestamp()
@@ -75,22 +79,24 @@ def append(severity: str, source: str, kind: str, message: str, context: dict | 
             _save(doc)
             return id_
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            _filelock.unlock(lock)
 
 def ack(ids: list[str] | None = None) -> int:
     with open(_lock_path(), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        doc = _load()
-        n = 0
-        for rec in doc["errors"]:
-            if ids is None or rec["id"] in ids:
-                if not rec.get("acked"):
-                    rec["acked"] = True
-                    n += 1
-        doc["updated_at"] = _now_iso()
-        _save(doc)
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        return n
+        _filelock.lock(lock)
+        try:
+            doc = _load()
+            n = 0
+            for rec in doc["errors"]:
+                if ids is None or rec["id"] in ids:
+                    if not rec.get("acked"):
+                        rec["acked"] = True
+                        n += 1
+            doc["updated_at"] = _now_iso()
+            _save(doc)
+            return n
+        finally:
+            _filelock.unlock(lock)
 
 def count_unacked() -> int:
     return sum(1 for r in _load()["errors"] if not r.get("acked"))

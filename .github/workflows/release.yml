@@ -5,12 +5,14 @@ name: release
 # The version lives in ONE place: plugin/.claude-plugin/plugin.json. When a
 # commit that bumps it lands on main, this workflow:
 #   1. reads the version,
-#   2. no-ops if tag vX.Y.Z already exists (idempotent — safe on every push),
+#   2. no-ops if tag vX.Y.Z already exists (idempotent , safe on every push),
 #   3. else: guards manifest-version drift, builds a changelog, tags vX.Y.Z,
 #      cuts a GitHub Release, and
-#   4. propagates the new tag into the agents-in-a-box marketplace by setting
-#      plugins[reflect].source.ref = vX.Y.Z (direct push, mirrors the proven
-#      homebrew-tap job in ai-coder-rules/release.yml).
+#   4. in a SEPARATE job, propagates the tag into the agents-in-a-box marketplace
+#      by pinning BOTH the plugly-memory and the legacy reflect entries to the same
+#      tag (so existing reflect@ installs keep updating). That job runs whether or
+#      not this run cut the tag, only proceeds once the renamed repository answers
+#      and carries the tag, and can be re-run on its own after a failure.
 #
 # workflow_dispatch is kept as a manual re-run / backfill path.
 
@@ -23,6 +25,11 @@ on:
       - 'plugin/.codex-plugin/plugin.json'
       - '.claude-plugin/plugin.json'
   workflow_dispatch:
+    inputs:
+      force_pin:
+        description: "Pin an OLDER tag over a newer one already in the marketplace (rollback only)"
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -35,12 +42,16 @@ env:
   # The repo whose marketplace.json pins this plugin, and the plugin entry name.
   MARKETPLACE_REPO: stevengonsalvez/ai-coder-rules
   MARKETPLACE_FILE: .claude-plugin/marketplace.json
-  PLUGIN_NAME: reflect
+  PLUGIN_NAME: plugly-memory
+  LEGACY_PLUGIN_NAME: reflect
+  PLUGIN_SOURCE_REPO: stevengonsalvez/plugly-memory
 
 jobs:
   release:
-    name: tag + release + propagate
+    name: tag + release
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,7 +92,7 @@ jobs:
         run: |
           TAG="${{ steps.version.outputs.tag }}"
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists — nothing to release."
+            echo "Tag $TAG already exists , nothing to release."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -126,40 +137,82 @@ jobs:
           body: ${{ steps.changelog.outputs.body }}
           draft: false
 
-      # ---- Propagate the new tag into the agents-in-a-box marketplace pin ----
-      # GITHUB_TOKEN cannot push to another repo; MARKETPLACE_REPO_TOKEN is a
-      # PAT (or GitHub App token) with contents:write on MARKETPLACE_REPO.
+  # ---- Propagate the tag into the agents-in-a-box marketplace pin ----
+  # GITHUB_TOKEN cannot push to another repo; MARKETPLACE_REPO_TOKEN is a
+  # PAT (or GitHub App token) with contents:write on MARKETPLACE_REPO.
+  # Independent of `release`: if this job fails (repository not renamed yet, token,
+  # push race), "Re-run failed jobs" retries it without touching the tag.
+  propagate:
+    name: propagate marketplace pin
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      FORCE_PIN: ${{ inputs.force_pin || 'false' }}
+    steps:
+      - name: Verify the renamed repository answers and carries the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh api "repos/${PLUGIN_SOURCE_REPO}/git/ref/tags/${TAG}" --jq .ref; then
+            echo "::error::${PLUGIN_SOURCE_REPO} does not answer yet or has no tag ${TAG}. Rename the GitHub repository, then re-run this job; the release job does not need to run again."
+            exit 1
+          fi
+
       - name: Checkout marketplace repo
-        if: steps.guard.outputs.release == 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ env.MARKETPLACE_REPO }}
           token: ${{ secrets.MARKETPLACE_REPO_TOKEN }}
           path: marketplace
 
-      - name: Bump reflect source.ref + push
-        if: steps.guard.outputs.release == 'true'
+      - name: Pin both plugin identities to the tag + push
         working-directory: marketplace
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          FILE="${{ env.MARKETPLACE_FILE }}"
-          NAME="${{ env.PLUGIN_NAME }}"
+          FILE="${MARKETPLACE_FILE}"
+          NAME="${PLUGIN_NAME}"
 
-          jq --arg name "$NAME" --arg ref "$TAG" '
-            .plugins |= map(
-              if .name == $name and (.source | type) == "object"
-              then .source.ref = $ref
-              else . end)
+          # Keep the legacy entry next to the canonical one, both on the same source and tag:
+          # existing `reflect@` installs keep updating while new installs use plugly-memory.
+          # At least one managed entry must exist to copy from; duplicates of one name fail.
+          jq --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" \
+             --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" --argjson force "$FORCE_PIN" '
+            ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |
+            # SemVer 2.0 precedence; numbers compare as [digit count, digits] (jq binary64 loses precision past 2^53).
+            def num: if test("^[0-9]+$") then sub("^0+(?=[0-9])"; "") | [length, .] else [1, "0"] end;
+            def v: ltrimstr("v") | split("+")[0] | split("-") as $p
+                   | (($p[0] | split(".") | map(num)) + [[1, "0"], [1, "0"], [1, "0"]] | .[:3])
+                     + [if ($p | length) == 1 then [1]
+                        else [0] + ($p[1:] | join("-") | split(".")
+                                    | map(if test("^[0-9]+$") then [0] + num else [1, .] end)) end];
+            if ($managed | length) < 1 then error("expected at least one managed plugin entry")
+            elif ($force | not) and any($managed[]; ((.source.ref // "v0.0.0") | v) > ($ref | v))
+              then error("refusing to replace a newer pin with an older tag (a stale run); set force_pin to roll back")
+            elif ([$managed[].name] | length) != ([$managed[].name] | unique | length)
+              then error("duplicate managed plugin entry")
+            elif any($managed[]; (.source | type) != "object") then error("managed entry has no object source")
+            else
+              ($managed[0]) as $template |
+              .plugins |= (
+                map(if (.name == $name or .name == $old)
+                    then .source.repo = $repo | .source.ref = $ref else . end)
+                + ([$name, $old] | map(select(. as $n | [$managed[].name] | index($n) | not))
+                                 | map(. as $n | $template | .name = $n | .source.repo = $repo | .source.ref = $ref))
+              )
+            end
           ' "$FILE" > "$FILE.tmp" && mv "$FILE.tmp" "$FILE"
 
-          # Confirm the pin actually changed to the expected tag.
-          GOT=$(jq -r --arg name "$NAME" '.plugins[] | select(.name==$name) | .source.ref' "$FILE")
-          if [ "$GOT" != "$TAG" ]; then
-            echo "::error::failed to set $NAME source.ref to $TAG (got '$GOT')"; exit 1
-          fi
+          jq -e --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" '
+            ([.plugins[] | select(.name == $name and .source.repo == $repo and .source.ref == $ref)] | length) == 1 and
+            ([.plugins[] | select(.name == $old and .source.repo == $repo and .source.ref == $ref)] | length) == 1
+          ' "$FILE" >/dev/null
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "$FILE"
-          git commit -m "chore: pin ${NAME} plugin to ${TAG}" || { echo "no change"; exit 0; }
+          if git diff --cached --quiet; then
+            echo "no change"; exit 0                 # already pinned: the only reason to skip the commit
+          fi
+          git commit -m "chore: pin ${NAME} and ${LEGACY_PLUGIN_NAME} plugins to ${TAG}"
           git push

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Global Learnings CLI - Knowledge base with GraphRAG search.
+plugly-memory: knowledge base with GraphRAG search.
 
 Provides semantic search over the global learnings repository
 using nano-graphrag for vector + graph-based retrieval.
 """
 
-import glob
 import json
 import os
 import hashlib
@@ -153,9 +152,11 @@ def _get_graph_engine():
 
 @click.group()
 @click.version_option(version=__version__)
-def cli():
-    """Global Learnings CLI - Knowledge base with GraphRAG search."""
-    ensure_repo_exists()
+@click.pass_context
+def cli(ctx):
+    """plugly-memory: knowledge base with GraphRAG search."""
+    if ctx.invoked_subcommand != "migrate":
+        ensure_repo_exists()
 
 
 @cli.command()
@@ -898,8 +899,8 @@ def timeline(explain_row):
     Without --explain, prints a usage hint. With --explain, shells out to
     the agents-in-a-box reflect plugin's reflect_timeline.sh helper to
     render the drill-down. The helper is auto-discovered via
-    $CLAUDE_PLUGIN_ROOT, then via the highest-versioned plugin cache dir
-    under ~/.claude/plugins/cache/agents-in-a-box/reflect/.
+    $CLAUDE_PLUGIN_ROOT, then via the newest matching plugin cache dir
+    the active plugly-memory (or legacy reflect) plugin install.
     """
     if not explain_row:
         click.echo("Live dashboard renders on your Claude Code statusline.")
@@ -909,28 +910,23 @@ def timeline(explain_row):
         )
         return
 
-    helper = None
-    plugin_root = os.environ.get('CLAUDE_PLUGIN_ROOT')
-    if plugin_root:
-        candidate = Path(plugin_root) / 'scripts' / 'reflect_timeline.sh'
-        if candidate.is_file():
-            helper = str(candidate)
+    # Only an enabled, in-scope install of plugly-memory or the legacy reflect plugin, in any
+    # marketplace. CLAUDE_PLUGIN_ROOT is honoured only when it IS one of those installs; the
+    # post-split layout nests scripts under <root>/plugin/scripts/.
+    from reflect_kb.identity import plugin_roots
 
-    if not helper:
-        # Marketplace-agnostic, dual-layout: installed plugin nests scripts under
-        # <ver>/plugin/scripts/ (post-split); older caches used <ver>/scripts/.
-        cache = Path.home() / '.claude' / 'plugins' / 'cache'
-        patterns = [
-            cache / '*' / 'reflect' / '*' / 'plugin' / 'scripts' / 'reflect_timeline.sh',
-            cache / '*' / 'reflect' / '*' / 'scripts' / 'reflect_timeline.sh',
-        ]
-        matches = [m for p in patterns for m in glob.glob(str(p))]
-        if matches:
-            helper = max(matches, key=os.path.getmtime)
+    roots = plugin_roots()
+    plugin_root = os.environ.get('CLAUDE_PLUGIN_ROOT')
+    if plugin_root and os.path.realpath(plugin_root) in {os.path.realpath(r) for r in roots}:
+        roots = [plugin_root]
+    matches = [str(Path(root) / sub / 'reflect_timeline.sh') for root in roots
+               for sub in ('plugin/scripts', 'scripts')]
+    matches = [m for m in matches if os.path.isfile(m)]
+    helper = max(matches, key=os.path.getmtime) if matches else None
 
     if not helper:
         click.echo(click.style("error: reflect plugin not found.", fg='red'), err=True)
-        click.echo("Install with: `claude plugin install reflect@ainb-reflect-memory`", err=True)
+        click.echo("Install with: `claude plugin marketplace add stevengonsalvez/plugly-memory` then `claude plugin install plugly-memory@plugly-memory`", err=True)
         raise click.Abort()
 
     rc = subprocess.call([helper, '--explain', explain_row])

@@ -4,7 +4,25 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
-## [Unreleased] - Learning notes are Open Knowledge Format (OKF) v0.2 concepts
+## [6.0.0] - 2026-11-11
+
+### Changed
+
+- Canonical plugin, marketplace and base skill name is `plugly-memory`.
+  Namespaced commands use `plugly-memory:recall` and sibling names.
+  `/reflect` remains a compatibility skill without its own lifecycle hooks.
+- Adapters deploy shared runtime under `skills/plugly-memory` and
+  recognize legacy `reflect-kb/adapters/*` ownership during upgrades.
+  Codex replaces exact legacy hook commands; Copilot replaces recognized
+  `reflect.json` registrations with `plugly-memory.json`.
+- Hooks honor `PLUGLY_MEMORY_*` before legacy `REFLECT_*` settings.
+  Existing state directories, database, queue and lock filenames stay shared.
+- Agentic capture invokes the canonical skill; recursion detection accepts
+  both skill identities. CLI lookup prefers `plugly-memory`, then `reflect`.
+
+## [Unreleased]
+
+### Learning notes are Open Knowledge Format (OKF) v0.2 concepts
 
 Every writer (drain extract, mini and permission hooks, `reflect add`, fleet
 import, team share, `/reflect` project notes) now emits OKF v0.2 frontmatter:
@@ -31,6 +49,38 @@ next to the old copy. After upgrading, run `reflect reindex` and dedupe any
 such pairs. Notes whose closing fence is glued to the last value (written by
 `/reflect` without PyYAML before this release) are still read, but are not
 rewritten in place.
+
+### Added
+
+- **APM distribution channel.** `scripts/build_apm_package.py` generates a
+  Microsoft APM (apm-cli 0.33.0) package from `plugin/` into `build/apm/reflect`:
+  the 10 skills, one hook file per agent (Claude 13 events, Codex 10, Copilot 13,
+  camelCase Cursor 10) and the runtime bundled under `.apm/hooks/rt/`. It is an
+  extra channel for Codex, Copilot and Cursor and wires agents only: it does not
+  install the `reflect-kb` CLI, launchd timers, the post-commit hook or the KB
+  bootstrap. A new `apm` CI job installs it into a fake HOME with the pinned
+  apm-cli. Live hook firing in Codex, Copilot and Cursor is unverified.
+
+### Fixed
+
+- **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
+  header against the 3-learning cap, so only 2 learnings reached the model per
+  prompt. The header no longer counts, and an all-already-injected result now
+  injects nothing instead of a lone header.
+- **Recall ignored supersession.** Recall now drops notes retired by frontmatter
+  (`superseded_by`, `status` superseded or archived), by `archived/` or
+  `documents/.forgotten/`, or by a ledger row with `is_latest = 0`, before
+  ranking. `REFLECT_RECALL_INCLUDE_SUPERSEDED=1` restores the old behaviour.
+- **Drain dry run lost work.** `REFLECT_DRAIN_DRY_RUN=1` consumed the queue
+  entry, wrote a cost row against the daily cap and recorded cascade chunk
+  hashes. A dry run now leaves all durable state untouched.
+- **Claude adapter wrote a dead hook.** `claude_adapter.py install` now refuses
+  and points at `claude plugin install`; `uninstall` still removes entries it
+  wrote earlier.
+- **LoCoMo `arms_off`.** The harness left the arm env vars unset, which means
+  ON, so `arms_on` and `arms_off` ran identical retrieval. `arms_off` now
+  exports `=0` for every arm. Stored results from the old pair are not a valid
+  ablation and must be re-run.
 
 ## [5.2.5] - 2026-08-11 - Single-shot extract is the default writer
 

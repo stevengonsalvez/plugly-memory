@@ -1,5 +1,5 @@
 ---
-name: reflect:cost
+name: plugly-memory:cost
 description: |
   Report reflect drain spend over a time window — tokens split by cached
   (cache_read), uncached writes (cache_creation), and io (input+output), with a
@@ -12,7 +12,7 @@ description: |
 version: "4.1.0"
 user-invocable: true
 triggers:
-  - reflect:cost
+  - plugly-memory:cost
   - reflect cost
   - reflection cost
   - cost of reflection
@@ -23,7 +23,7 @@ allowed-tools:
   - Bash
 ---
 
-# /reflect:cost — Drain spend report
+# /plugly-memory:cost : Drain spend report
 
 Shows what the reflect background drainer is spending: token volume split into
 **cached** (cheap reuse), **uncached writes** (expensive cache_creation), and
@@ -67,12 +67,18 @@ WINDOW="1d"   # ← substitute from the table above
 COST_PY=""
 for cand in \
   "${CLAUDE_PLUGIN_ROOT:-}/plugin/scripts/reflect_cost.py" \
-  $(ls -t "$HOME"/.claude/plugins/cache/*/reflect/*/plugin/scripts/reflect_cost.py "$HOME"/.claude/plugins/cache/*/reflect/*/scripts/reflect_cost.py 2>/dev/null); do
+  $(ls -t "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/plugin/scripts/reflect_cost.py "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/scripts/reflect_cost.py 2>/dev/null); do
   if [ -n "$cand" ] && [ -f "$cand" ]; then COST_PY="$cand"; break; fi
 done
 if [ -z "$COST_PY" ]; then
   echo "reflect_cost.py not found — install/update the reflect plugin (v4+):"
-  echo "  claude plugin update reflect@ainb-reflect-memory"
+  echo "  already on plugly-memory:  claude plugin update plugly-memory@plugly-memory"
+  echo "  legacy install, block A:"
+  echo "    claude plugin marketplace add stevengonsalvez/plugly-memory \\"
+  echo "      && claude plugin install plugly-memory@plugly-memory \\"
+  echo "      && { claude plugin disable reflect@ainb-reflect-memory; claude plugin disable plugly-memory@ainb-reflect-memory; }"
+  echo "    run each disable only if that id is installed"
+  echo "  then retire the legacy ids: https://github.com/stevengonsalvez/plugly-memory/blob/main/docs/rename-migration.md"
   exit 1
 fi
 
@@ -166,7 +172,12 @@ uncached split, the model, the $est, and call out any outlier transcript.
 ## Troubleshooting
 
 - **"reflect_cost.py not found"** — the installed plugin predates v4. Run
-  `claude plugin update reflect@ainb-reflect-memory` and restart.
+  `claude plugin update plugly-memory@plugly-memory` and restart. A legacy
+  `reflect@ainb-reflect-memory` install cannot update to the new id. Install the
+  replacement (`claude plugin marketplace add stevengonsalvez/plugly-memory`,
+  `claude plugin install plugly-memory@plugly-memory`), then follow step 5 of
+  <https://github.com/stevengonsalvez/plugly-memory/blob/main/docs/rename-migration.md>
+  to retire the legacy id. Restart afterwards.
 - **All rows show model `?` and 0 tokens** — pre-v4 events only; run the
   backfill above.
 - **No events at all** — the drain hasn't run in the window, or

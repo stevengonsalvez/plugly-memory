@@ -122,3 +122,15 @@ def test_cli_smoke_append_count_ack(_isolated_state_dir, tmp_path):
 
     r4 = run("count")
     assert r4.stdout.strip() == "0"
+
+
+def test_ack_releases_the_lock_when_the_save_fails(_isolated_state_dir, monkeypatch):
+    errors = _isolated_state_dir
+    errors.append(severity="warn", source="parse", kind="k", message="m")
+    held = []
+    real_unlock = errors._filelock.unlock
+    monkeypatch.setattr(errors._filelock, "unlock", lambda handle: (held.append("unlock"), real_unlock(handle))[1])
+    monkeypatch.setattr(errors, "_save", lambda doc: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        errors.ack()
+    assert held == ["unlock"]                                    # no stuck lock after a failed write
