@@ -25,7 +25,8 @@ versioning.
 ### Learning notes are Open Knowledge Format (OKF) v0.2 concepts
 
 Every writer (drain extract, mini and permission hooks, `reflect add`, fleet
-import, team share, `/reflect` project notes) now emits OKF v0.2 frontmatter:
+import, team share, `/reflect` project notes) now emits OKF v0.2 frontmatter
+(exceptions below):
 lowercase `type` (legacy `LEARNING` is normalized on write), `title`,
 `description` (from `key_insight`), `generated {by, at}` with the writer actor
 (e.g. `reflect-drain/<version>`), `sources[]` from `source_path`/`session_id`,
@@ -33,6 +34,14 @@ and `stale_after` mirrored from `forget_after` (kept for back-compat). All
 reflect keys stay as OKF extension keys. Shared code: `reflect_kb.okf` plus the
 stdlib-only `okf_profile.py`, vendored byte-identically into `plugin/scripts/`
 (Python 3.9 compatible, since the drain runs under the system `python3`).
+
+**Exceptions.** The mini and permission hooks, when installed in a layout
+without `plugin/scripts/` (so `okf_profile.py` cannot be imported), fall back
+to a minimal renderer: `type: learning` plus the captured fields, but no
+`generated` or the other keys `okf_profile.to_okf` derives. `reflect add` and
+team share store a note verbatim, without OKF keys, when its frontmatter cannot
+be parsed or safely edited (invalid YAML, non-UTF-8 bytes); `reflect add`
+prints a warning, team share copies it silently.
 
 **Rule S9 reworded.** Frontmatter stays immutable after write, with one narrow
 carve-out: only `status`, `verified` and `stale_after` may be rewritten in
