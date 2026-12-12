@@ -280,8 +280,9 @@ def _kill_tree(process: subprocess.Popen, job=None) -> None:
         if job:
             try:
                 kernel32 = _kernel32()
-                kernel32.TerminateJobObject(job, 1)              # ends every member now, even after the adapter exited
-                closed = bool(kernel32.CloseHandle(job))
+                if not kernel32.TerminateJobObject(job, 1):      # ends every member now, even after the adapter exited
+                    click.echo(f"warning: could not terminate the Job Object of adapter {process.pid}", err=True)
+                closed = bool(kernel32.CloseHandle(job))         # still closed: KILL_ON_JOB_CLOSE is the backstop
             except (OSError, AttributeError):
                 closed = False
         if not closed:                                           # no job, or it would not close: walk the tree

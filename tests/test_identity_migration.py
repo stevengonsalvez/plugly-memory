@@ -409,7 +409,7 @@ class _FakeKernel32:
 
     def TerminateJobObject(self, job, code):
         self.calls.append(f"terminate:{job}")
-        return 1
+        return 0 if "terminate" in self.fail else 1
 
     def CloseHandle(self, handle):
         self.calls.append(f"close:{handle}")
@@ -471,6 +471,14 @@ def test_windows_walks_the_tree_when_the_job_handle_will_not_close(monkeypatch):
     _, events = _windows(monkeypatch, fail={"close"})
     migration._run_adapter(["adapter"], timeout=5)
     assert events.index("close:77") < events.index("taskkill /F /T /PID 4243")   # fallback after the failed close
+
+
+def test_windows_logs_a_failed_termination_and_still_closes_the_job(monkeypatch, capsys):
+    _, events = _windows(monkeypatch, fail={"terminate"})
+    migration._run_adapter(["adapter"], timeout=5)
+    assert "could not terminate the Job Object of adapter 4243" in capsys.readouterr().err
+    assert events.index("terminate:77") < events.index("close:77")          # the handle is still released
+    assert "taskkill /F /T /PID 4243" not in events                         # and the close succeeded, so no fallback
 
 
 def test_windows_logs_a_taskkill_that_fails(monkeypatch, capsys):
