@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -378,10 +379,9 @@ def test_windows_shutdown_kills_the_whole_tree_with_taskkill(monkeypatch):
             seen.append("kill")
 
     monkeypatch.setattr(migration, "_WINDOWS", True)
-    monkeypatch.setattr(migration.subprocess, "run", lambda cmd, **kw: seen.append(cmd))
+    monkeypatch.setattr(migration.subprocess, "run", lambda cmd, **kw: (seen.append(cmd), SimpleNamespace(returncode=0))[1])
     migration._kill_tree(FakeProcess())
     assert ["taskkill", "/F", "/T", "/PID", "4242"] in seen
-    assert "creationflags" in migration._popen_kwargs()                    # its own process group on Windows
 
 
 class _FakeKernel32:
@@ -407,6 +407,10 @@ class _FakeKernel32:
         self.calls.append("assign")
         return 0 if "assign" in self.fail else 1
 
+    def TerminateJobObject(self, job, code):
+        self.calls.append(f"terminate:{job}")
+        return 1
+
     def CloseHandle(self, handle):
         self.calls.append(f"close:{handle}")
         return 0 if "close" in self.fail else 1
@@ -417,9 +421,10 @@ class _FakeChild:
 
     pid, returncode, _handle = 4243, 0, 123
     events: ClassVar[list] = []
+    flags: ClassVar[list] = []                 # the creationflags each Popen call received
 
     def __init__(self, *a, **k):
-        self.flags = k.get("creationflags")
+        self.flags.append(k.get("creationflags"))
 
     def communicate(self, timeout=None):
         self.events.append("communicate")
@@ -429,24 +434,25 @@ class _FakeChild:
         self.events.append("kill")
 
 
-def _windows(monkeypatch, fail=()):
+def _windows(monkeypatch, fail=(), taskkill_exit=0):
     events = []
     fake = _FakeKernel32(events, fail)
-    _FakeChild.events = events
+    _FakeChild.events, _FakeChild.flags = events, []
     monkeypatch.setattr(migration, "_WINDOWS", True)
     monkeypatch.setattr(migration, "_kernel32", lambda: fake)
     monkeypatch.setattr(migration, "_resume_process", lambda process: events.append("resume"))
     monkeypatch.setattr(migration.subprocess, "Popen", _FakeChild)
-    monkeypatch.setattr(migration.subprocess, "run", lambda cmd, **kw: events.append(" ".join(cmd[:2])))
+    monkeypatch.setattr(migration.subprocess, "run", lambda cmd, **kw: (
+        events.append(" ".join(cmd)), SimpleNamespace(returncode=taskkill_exit))[1])
     return fake, events
 
 
 def test_windows_adapter_starts_suspended_joins_a_kill_on_close_job_then_runs(monkeypatch):
     fake, events = _windows(monkeypatch)
-    assert migration._popen_kwargs()["creationflags"] & 0x4                 # CREATE_SUSPENDED
     migration._run_adapter(["adapter"], timeout=5)
+    assert _FakeChild.flags == [0x200 | 0x4]                                # NEW_PROCESS_GROUP | CREATE_SUSPENDED, as Popen got it
     assert events[:5] == ["create", "set", "assign", "resume", "communicate"]   # joined before it ran
-    assert "close:77" in events                                             # closing the job ends every member
+    assert events.index("terminate:77") < events.index("close:77")          # the job is killed outright, then released
     assert fake.klass == 9                                                  # JobObjectExtendedLimitInformation
     assert int.from_bytes(fake.info[16:20], "little") & 0x2000              # LimitFlags: KILL_ON_JOB_CLOSE
 
@@ -458,13 +464,19 @@ def test_windows_aborts_and_releases_the_job_when_it_cannot_be_set_up(monkeypatc
         migration._run_adapter(["adapter"], timeout=5)
     assert "resume" not in events and "communicate" not in events[:-1]      # the adapter never ran
     assert ("close:77" in events) == (failing != "create")                  # a built job is closed, none to close otherwise
-    assert "kill" in events and "taskkill /F" in events                     # the suspended process is stopped
+    assert "kill" in events and "taskkill /F /T /PID 4243" in events        # the suspended process is stopped
 
 
 def test_windows_walks_the_tree_when_the_job_handle_will_not_close(monkeypatch):
     _, events = _windows(monkeypatch, fail={"close"})
     migration._run_adapter(["adapter"], timeout=5)
-    assert events.index("close:77") < events.index("taskkill /F")           # fallback after the failed close
+    assert events.index("close:77") < events.index("taskkill /F /T /PID 4243")   # fallback after the failed close
+
+
+def test_windows_logs_a_taskkill_that_fails(monkeypatch, capsys):
+    _, events = _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
+    migration._run_adapter(["adapter"], timeout=5)
+    assert "taskkill for adapter 4243 exited 128" in capsys.readouterr().err
 
 
 def test_windows_job_is_closed_before_the_migration_lock_is_released(tmp_path, monkeypatch):

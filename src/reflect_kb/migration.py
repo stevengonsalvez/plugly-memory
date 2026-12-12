@@ -219,6 +219,7 @@ def _kernel32():
     kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
     kernel32.SetInformationJobObject.restype = wintypes.BOOL
     kernel32.AssignProcessToJobObject.argtypes, kernel32.AssignProcessToJobObject.restype = [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes, kernel32.TerminateJobObject.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL
     kernel32.CloseHandle.argtypes, kernel32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
     return kernel32
 
@@ -278,13 +279,17 @@ def _kill_tree(process: subprocess.Popen, job=None) -> None:
         closed = False
         if job:
             try:
-                closed = bool(_kernel32().CloseHandle(job))      # KILL_ON_JOB_CLOSE ends every member
+                kernel32 = _kernel32()
+                kernel32.TerminateJobObject(job, 1)              # ends every member now, even after the adapter exited
+                closed = bool(kernel32.CloseHandle(job))
             except (OSError, AttributeError):
                 closed = False
         if not closed:                                           # no job, or it would not close: walk the tree
             try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                               capture_output=True, timeout=30, check=False)
+                done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                                      capture_output=True, timeout=30, check=False)
+                if done.returncode:
+                    click.echo(f"warning: taskkill for adapter {process.pid} exited {done.returncode}", err=True)
             except (OSError, subprocess.SubprocessError):
                 pass
         try:
