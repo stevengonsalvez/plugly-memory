@@ -507,8 +507,45 @@ class KnowledgeBase:
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": True, "graph_index_stale": True}
 
+    def _interrupted_restore(self, adir: Path, doc_id: str) -> Path:
+        """Archive path of a live note whose restore left its sidecar or marker behind."""
+        self._invalidate()  # the failed restore may have moved the note without a reload
+        live = self._doc_paths(doc_id)
+        if live is not None:
+            src = adir / live[0].name
+            leftovers = (self._status_marker(adir, src.stem), adir / (src.stem + ".entities.yaml"))
+            if not src.exists() and any(p.exists() for p in leftovers):
+                return src
+        raise MutationError(f"not in archive: {doc_id}")
+
+    @classmethod
+    def _restore_note(cls, src: Path, dst: Path, sidecar: Path, live_sidecar: Path,
+                      marker: Path) -> None:
+        """Put back the prior status, then move the note and its sidecar live."""
+        if dst.exists():
+            raise MutationError(f"a live note already occupies {src.name}")
+        archived_text = restored_text = None  # unmarked notes move as raw bytes (may not be UTF-8)
+        if marker.exists():
+            archived_text = src.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
+            prior = marker.read_text().strip() or None
+            restored_text = okf.set_lifecycle_fields(archived_text, status=prior)
+        # Status first, marker last: a failure before the move lands leaves the archived state.
+        if restored_text != archived_text:
+            cls._atomic_write(src, restored_text)
+        try:
+            cls._move_pair(src, dst, sidecar, live_sidecar)
+        except BaseException:
+            if restored_text != archived_text and src.exists():
+                cls._atomic_write(src, archived_text)
+            raise
+
     def restore(self, doc_id: str) -> Dict[str, Any]:
-        """Reverse an archive: move note + sidecar back into documents/."""
+        """Reverse an archive: move note + sidecar back into documents/.
+
+        Re-runnable: each step is skipped once done, so a restore interrupted
+        after any step (note moved without its sidecar, marker left behind)
+        finishes on the next call.
+        """
         with self._mut_lock:
             adir = self._archive_dir()
             src = None
@@ -521,31 +558,21 @@ class KnowledgeBase:
                     src = p
                     break
             if src is None:
-                raise MutationError(f"not in archive: {doc_id}")
+                src = self._interrupted_restore(adir, doc_id)
             docs_dir = self._repo / DOCUMENTS_DIR
             docs_dir.mkdir(parents=True, exist_ok=True)
-            if (docs_dir / src.name).exists():
-                raise MutationError(f"a live note already occupies {src.name}")
             sidecar = adir / (src.stem + ".entities.yaml")
+            live_sidecar = docs_dir / sidecar.name
             marker = self._status_marker(adir, src.stem)
-            archived_text = restored_text = None  # unmarked notes move as raw bytes (may not be UTF-8)
-            if marker.exists():
-                archived_text = src.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
-                prior = marker.read_text().strip() or None
-                restored_text = okf.set_lifecycle_fields(archived_text, status=prior)
-            # Status first, marker last: a failure before the move lands leaves the archived state.
-            if restored_text != archived_text:
-                self._atomic_write(src, restored_text)
-            try:
-                self._move_pair(src, docs_dir / src.name,
-                                sidecar, docs_dir / (src.stem + ".entities.yaml"))
-            except BaseException:
-                if restored_text != archived_text and src.exists():
-                    self._atomic_write(src, archived_text)
-                raise
+            if src.exists():
+                self._restore_note(src, docs_dir / src.name, sidecar, live_sidecar, marker)
+            elif sidecar.exists():
+                if live_sidecar.exists():
+                    raise MutationError(f"a live sidecar already occupies {sidecar.name}")
+                sidecar.replace(live_sidecar)
             try:
                 marker.unlink(missing_ok=True)
-            except OSError as exc:  # restored already; archive drops a stale marker
+            except OSError as exc:  # restored already; a re-run or the next archive clears it
                 self._log_stamp_failure(src, exc, archived=False)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": False, "graph_index_stale": True}

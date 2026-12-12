@@ -711,6 +711,67 @@ def test_serve_restore_failure_leaves_the_archived_state(tmp_path, monkeypatch, 
     assert live.read_text() == original and not marker.exists()
 
 
+def _fail_restore_after(step, m, live, archived_sidecar, marker):
+    def fail(*_a, **_k):
+        raise OSError(f"failed after {step}")
+
+    if step == "status_written":  # the move fails, then so does the rollback write
+        real_write = KnowledgeBase._atomic_write
+        writes = []
+
+        def write_once(path, text):
+            writes.append(path)
+            return real_write(path, text) if len(writes) == 1 else fail()
+
+        m.setattr(KnowledgeBase, "_atomic_write", staticmethod(write_once))
+        m.setattr(KnowledgeBase, "_move_pair", staticmethod(fail))
+    elif step == "note_moved":  # the sidecar move fails, then so does the note rollback
+        real_replace = Path.replace
+        m.setattr(Path, "replace", lambda self, target: fail() if self in (archived_sidecar, live)
+                  else real_replace(self, target))
+    else:  # "sidecar_moved": the marker delete fails
+        real_unlink = Path.unlink
+        m.setattr(Path, "unlink", lambda self, missing_ok=False: fail() if self == marker
+                  else real_unlink(self, missing_ok))
+
+
+@pytest.mark.parametrize("step,note_live,sidecar_live", [
+    ("status_written", False, False),
+    ("note_moved", True, False),
+    ("sidecar_moved", True, True),
+])
+def test_serve_restore_rerun_finishes_after_a_failure_at_any_step(
+        tmp_path, monkeypatch, step, note_live, sidecar_live):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    original = okf.set_lifecycle_fields(okf.normalize_note(LEGACY_NOTE, actor="a/1"),
+                                        status="stable")
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    live.write_text(original)
+    live_sidecar = live.with_name("lrn-legacy-abc123.entities.yaml")
+    live_sidecar.write_text("entities: []\n")
+    kb = KnowledgeBase(kb_root)
+    kb.archive("lrn-legacy-abc123")
+    adir = kb_root / "archived"
+    marker = adir / "lrn-legacy-abc123.okf-prior-status"
+
+    with monkeypatch.context() as m:
+        _fail_restore_after(step, m, live, adir / live_sidecar.name, marker)
+        try:
+            kb.restore("lrn-legacy-abc123")
+        except OSError:
+            pass
+    assert (live.exists(), live_sidecar.exists(), marker.exists()) == (note_live, sidecar_live, True)
+    note_now = live if note_live else adir / live.name
+    assert okf.parse_note(note_now.read_text())[0]["status"] == "stable"
+
+    kb.restore("lrn-legacy-abc123")
+    assert live.read_text() == original
+    assert live_sidecar.read_text() == "entities: []\n"
+    assert not list(adir.iterdir())
+
+
 def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
     monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
     real_read_text = Path.read_text
