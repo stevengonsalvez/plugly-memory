@@ -474,7 +474,7 @@ def test_windows_walks_the_tree_when_the_job_handle_will_not_close(monkeypatch):
 
 
 def test_windows_logs_a_taskkill_that_fails(monkeypatch, capsys):
-    _, events = _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
+    _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
     migration._run_adapter(["adapter"], timeout=5)
     assert "taskkill for adapter 4243 exited 128" in capsys.readouterr().err
 

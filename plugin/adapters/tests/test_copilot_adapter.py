@@ -526,7 +526,7 @@ def test_following_the_refusal_advice_leaves_each_reflect_hook_once_and_the_cust
     kept = path.with_name("my-hooks.json")
     path.rename(kept)
     mine = json.loads(kept.read_text())
-    for event, entries in mine["hooks"].items():                           # the advice: drop the old reflect entries
+    for entries in mine["hooks"].values():                           # the advice: drop the old reflect entries
         entries[:] = [e for e in entries if json.dumps(e, sort_keys=True) not in old_reflect]
     kept.write_text(json.dumps(mine))
     adapter._write_hooks(target, with_bg_drain=True)
