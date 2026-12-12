@@ -709,3 +709,26 @@ def test_serve_restore_failure_leaves_the_archived_state(tmp_path, monkeypatch, 
 
     kb.restore("lrn-legacy-abc123")
     assert live.read_text() == original and not marker.exists()
+
+
+def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    real_read_text = Path.read_text
+
+    # The serve loader reads with the locale codec, so a cp1252 note loads on Windows.
+    def cp1252_locale(self, encoding=None, errors=None, newline=None):
+        return real_read_text(self, encoding or "cp1252", errors, newline)
+
+    monkeypatch.setattr(Path, "read_text", cp1252_locale)
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    live = kb_root / "documents" / "lrn-cafe.md"
+    original = b"---\ntype: learning\nid: lrn-cafe\ntitle: caf\xe9\n---\n\nbody\n"
+    live.write_bytes(original)
+    kb = KnowledgeBase(kb_root)
+
+    kb.archive("lrn-cafe")
+    assert (kb_root / "archived" / live.name).read_bytes() == original
+    kb.restore("lrn-cafe")
+    assert live.read_bytes() == original
+    assert not list((kb_root / "archived").iterdir())

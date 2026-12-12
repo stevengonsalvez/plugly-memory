@@ -525,9 +525,9 @@ class KnowledgeBase:
                 raise MutationError(f"a live note already occupies {src.name}")
             sidecar = adir / (src.stem + ".entities.yaml")
             marker = self._status_marker(adir, src.stem)
-            archived_text = src.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
-            restored_text = archived_text
+            archived_text = restored_text = None  # unmarked notes move as raw bytes (may not be UTF-8)
             if marker.exists():
+                archived_text = src.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
                 prior = marker.read_text().strip() or None
                 restored_text = okf.set_lifecycle_fields(archived_text, status=prior)
             # Status first, marker last: a failure before the move lands leaves the archived state.
