@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import signal
@@ -24,6 +25,7 @@ import click
 from reflect_kb import _filelock
 
 _WINDOWS = os.name == "nt"
+_log = logging.getLogger(__name__)
 HARNESSES = ("codex", "copilot", "hermes")
 
 
@@ -280,9 +282,10 @@ def _kill_tree(process: subprocess.Popen, job=None) -> None:
         if job:
             try:
                 kernel32 = _kernel32()
-                if not kernel32.TerminateJobObject(job, 1):      # ends every member now, even after the adapter exited
-                    click.echo(f"warning: could not terminate the Job Object of adapter {process.pid}", err=True)
-                closed = bool(kernel32.CloseHandle(job))         # still closed: KILL_ON_JOB_CLOSE is the backstop
+                terminated = kernel32.TerminateJobObject(job, 1)  # ends every member now, even after the adapter exited
+                closed = bool(kernel32.CloseHandle(job))         # always closed: KILL_ON_JOB_CLOSE is the backstop
+                if not terminated:
+                    _log.warning("could not terminate the Job Object of adapter %s", process.pid)
             except (OSError, AttributeError):
                 closed = False
         if not closed:                                           # no job, or it would not close: walk the tree
@@ -290,7 +293,7 @@ def _kill_tree(process: subprocess.Popen, job=None) -> None:
                 done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
                                       capture_output=True, timeout=30, check=False)
                 if done.returncode:
-                    click.echo(f"warning: taskkill for adapter {process.pid} exited {done.returncode}", err=True)
+                    _log.warning("taskkill for adapter %s exited %s", process.pid, done.returncode)
             except (OSError, subprocess.SubprocessError):
                 pass
         try:

@@ -473,18 +473,23 @@ def test_windows_walks_the_tree_when_the_job_handle_will_not_close(monkeypatch):
     assert events.index("close:77") < events.index("taskkill /F /T /PID 4243")   # fallback after the failed close
 
 
-def test_windows_logs_a_failed_termination_and_still_closes_the_job(monkeypatch, capsys):
+def _warned_about(caplog, pid):
+    return [r for r in caplog.records if r.levelname == "WARNING" and r.name == migration.__name__ and pid in r.args]
+
+
+def test_windows_logs_a_failed_termination_and_still_closes_the_job(monkeypatch, caplog):
     _, events = _windows(monkeypatch, fail={"terminate"})
     migration._run_adapter(["adapter"], timeout=5)
-    assert "could not terminate the Job Object of adapter 4243" in capsys.readouterr().err
+    assert len(_warned_about(caplog, 4243)) == 1                            # a warning record carrying the adapter pid
     assert events.index("terminate:77") < events.index("close:77")          # the handle is still released
     assert "taskkill /F /T /PID 4243" not in events                         # and the close succeeded, so no fallback
 
 
-def test_windows_logs_a_taskkill_that_fails(monkeypatch, capsys):
+def test_windows_logs_a_taskkill_that_fails(monkeypatch, caplog):
     _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
     migration._run_adapter(["adapter"], timeout=5)
-    assert "taskkill for adapter 4243 exited 128" in capsys.readouterr().err
+    (record,) = _warned_about(caplog, 4243)
+    assert 128 in record.args                                               # the pid and the exit code, not the wording
 
 
 def test_windows_job_is_closed_before_the_migration_lock_is_released(tmp_path, monkeypatch):
