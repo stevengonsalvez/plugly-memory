@@ -79,13 +79,14 @@ def _opens_frontmatter(first_line: str) -> bool:
 def _closing_delimiter(lines: list[str]) -> int | None:
     """Index of the closing `---` LINE (same rule as serve._split_frontmatter).
 
-    Only a line that is exactly `---` delimits, so a value containing `---`
-    (`title: cost --- benefit`) cannot truncate the frontmatter.
+    Only a line that is exactly `---` at column 0 delimits, so a value containing
+    `---` (`title: cost --- benefit`) or an indented `---` inside a block scalar
+    cannot truncate the frontmatter.
     """
     if not lines or not _opens_frontmatter(lines[0]):
         return None
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if lines[i].rstrip(" \t\r") == "---":
             return i
     return None
 

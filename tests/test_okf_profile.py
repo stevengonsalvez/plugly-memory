@@ -423,6 +423,15 @@ def test_production_parsers_split_on_delimiter_lines_only():
     assert write_flow.parse_frontmatter(text) == (fm, "body --- here")
 
 
+def test_indented_dashes_in_a_block_scalar_do_not_close_the_frontmatter():
+    text = "---\ntype: learning\ndescription: |-\n  intro\n  ---\n  more\n---\nbody\n"
+    out = okf.set_lifecycle_fields(text, status="deprecated")
+    fm = yaml.safe_load(out.split("\n---\n")[0].split("---\n", 1)[1])
+    assert fm["status"] == "deprecated"
+    assert fm["description"] == "intro\n---\nmore"
+    assert out.endswith("---\nbody\n")
+
+
 def test_descriptions_never_carry_a_dash_run():
     assert okf_profile.one_line("no --- use rg ----- ok -- fine") == "no - use rg - ok -- fine"
     out = okf.normalize_note("---\ntype: learning\n---\nUse rg --- not grep. Faster.\n",

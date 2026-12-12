@@ -121,15 +121,16 @@ def _split_frontmatter(text: str) -> Optional[tuple[str, str]]:
     """Split a note into (frontmatter_text, body) on `---` DELIMITER LINES.
 
     Unlike ``str.split("---", 2)``, this only treats a line that is exactly
-    ``---`` as a delimiter, so a frontmatter *value* containing ``---`` (e.g.
-    ``title: cost --- benefit``) can't truncate the frontmatter and corrupt the
-    note on write-back. Returns None when there is no frontmatter block.
+    ``---`` at column 0 as a delimiter, so a frontmatter *value* containing
+    ``---`` (e.g. ``title: cost --- benefit``) or an indented ``---`` inside a
+    block scalar can't truncate the frontmatter and corrupt the note on
+    write-back. Returns None when there is no frontmatter block.
     """
     lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         return None
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if lines[i].rstrip(" \t\r") == "---":
             return "\n".join(lines[1:i]), "\n".join(lines[i + 1:])
     return None
 
