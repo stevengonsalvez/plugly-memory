@@ -179,7 +179,13 @@ jobs:
           jq --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" \
              --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" --argjson force "$FORCE_PIN" '
             ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |
-            def v: ltrimstr("v") | split("-")[0] | split(".") | map(tonumber? // 0);
+            # SemVer 2.0 precedence: build metadata ignored, a prerelease sorts below its release,
+            # numeric identifiers below alphanumeric ones, a shorter prefix below a longer one.
+            def v: ltrimstr("v") | split("+")[0] | split("-") as $p
+                   | (($p[0] | split(".") | map(tonumber? // 0)) + [0, 0, 0] | .[:3])
+                     + [if ($p | length) == 1 then [1]
+                        else [0] + ($p[1:] | join("-") | split(".")
+                                    | map(if test("^[0-9]+$") then [0, tonumber] else [1, .] end)) end];
             if ($managed | length) < 1 then error("expected at least one managed plugin entry")
             elif ($force | not) and any($managed[]; ((.source.ref // "v0.0.0") | v) > ($ref | v))
               then error("refusing to replace a newer pin with an older tag (a stale run); set force_pin to roll back")

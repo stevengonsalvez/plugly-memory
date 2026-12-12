@@ -97,6 +97,14 @@ def test_propagation_waits_for_the_renamed_repository_before_any_write():
     ("v5.2.6", "v5.2.6", True),         # same tag is an idempotent retry
     ("v5.2.5", "v5.2.6", True),
     ("v5.9.9", "v6.0.0", True),
+    ("v5.2.6", "v5.2.6-rc.1", False),   # a prerelease is older than its release
+    ("v5.2.6-rc.1", "v5.2.6", True),
+    ("v5.2.6-rc.10", "v5.2.6-rc.9", False),   # numeric identifiers compare as numbers
+    ("v5.2.6-rc.2", "v5.2.6-rc.10", True),
+    ("v5.2.6-beta.1", "v5.2.6-rc.1", True),   # alphanumeric identifiers compare lexically
+    ("v5.2.6-rc.1", "v5.2.6-rc", False),      # a shorter prefix is older
+    ("v5.2.6+build7", "v5.2.6+build3", True),  # build metadata never orders
+    ("v5.3.0-rc.1", "v5.2.9", False),         # a newer core still wins over a prerelease label
 ])
 def test_an_older_pin_never_replaces_a_newer_one_unless_forced(present_ref, new_ref, allowed):
     entries = [_entry("reflect", ref=present_ref), _entry("plugly-memory", ref=present_ref)]
