@@ -19,11 +19,11 @@ def invoke(*args):
 def test_module_aliases_share_class_and_singleton_identity():
     for name in ("errors", "migration", "recall.corpus", "cli.main"):
         old = importlib.import_module(f"reflect_kb.{name}")
-        new = importlib.import_module(f"plugly_reflect_memory.{name}")
+        new = importlib.import_module(f"plugly_memory.{name}")
         assert old is new
 
 
-@pytest.mark.parametrize("module", ["plugly_reflect_memory", "plugly_reflect_memory.cli.main"])
+@pytest.mark.parametrize("module", ["plugly_memory", "plugly_memory.cli.main"])
 def test_module_console_entrypoint(module):
     result = subprocess.run([sys.executable, "-m", module, "--help"], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -51,7 +51,7 @@ def test_apply_repeat_rollback_preserves_original_files(tmp_path, harness):
     first = invoke("apply", "--home", tmp_path, "--harness", harness)
     assert first.exit_code == 0, first.output
     transaction = first.output.strip().split()[-1]
-    assert (skills / "plugly-reflect-memory" / "SKILL.md").exists()
+    assert (skills / "plugly-memory" / "SKILL.md").exists()
     second = invoke("apply", "--home", tmp_path, "--harness", harness)
     assert second.exit_code == 0, second.output
     second_tx = second.output.strip().split()[-1]
@@ -60,7 +60,7 @@ def test_apply_repeat_rollback_preserves_original_files(tmp_path, harness):
     assert rollback.exit_code == 0, rollback.output
     for relative, value in original.items():
         assert (tmp_path / relative).read_bytes() == value
-    assert not (skills / "plugly-reflect-memory").exists()
+    assert not (skills / "plugly-memory").exists()
     assert invoke("rollback", transaction, "--home", tmp_path).exit_code == 0
     assert not (tmp_path / ".learnings").exists()
 
@@ -87,7 +87,7 @@ def test_rollback_refuses_post_migration_edits(tmp_path):
     result = invoke("apply", "--home", tmp_path, "--harness", "hermes")
     assert result.exit_code == 0, result.output
     tx = result.output.strip().split()[-1]
-    skill = tmp_path / ".hermes" / "skills" / "plugly-reflect-memory" / "SKILL.md"
+    skill = tmp_path / ".hermes" / "skills" / "plugly-memory" / "SKILL.md"
     skill.write_text("new user edits")
     result = invoke("rollback", tx, "--home", tmp_path)
     assert result.exit_code != 0
@@ -198,13 +198,13 @@ def test_canonical_scheduler_templates_keep_shared_state_and_point_to_shipped_fi
     import plistlib
     plugin = migration._plugin_root()
     for job in ("drain", "idle", "maintenance", "forget", "synthesis"):
-        path = plugin / "launchd" / f"com.plugly-reflect-memory.{job}.plist"
+        path = plugin / "launchd" / f"com.plugly-memory.{job}.plist"
         rendered = path.read_text().replace("{{PLUGIN_ROOT}}", str(plugin))
         doc = plistlib.loads(rendered.encode())
-        assert doc["Label"] == f"com.plugly-reflect-memory.{job}"
+        assert doc["Label"] == f"com.plugly-memory.{job}"
         script = next(arg for arg in doc["ProgramArguments"] if str(plugin) in arg)
         assert Path(script).is_file()
         if job == "maintenance":
             env = doc["EnvironmentVariables"]
-            assert env["PLUGLY_REFLECT_MEMORY_WATCH_DRAIN_LABEL"] == "com.plugly-reflect-memory.drain"
+            assert env["PLUGLY_MEMORY_WATCH_DRAIN_LABEL"] == "com.plugly-memory.drain"
     assert (plugin / "launchd" / "com.reflect.drain.plist").exists()

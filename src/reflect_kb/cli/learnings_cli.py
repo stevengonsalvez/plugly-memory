@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-plugly-reflect-memory: knowledge base with GraphRAG search.
+plugly-memory: knowledge base with GraphRAG search.
 
 Provides semantic search over the global learnings repository
 using nano-graphrag for vector + graph-based retrieval.
@@ -155,7 +155,7 @@ def _get_graph_engine():
 @click.version_option(version=__version__)
 @click.pass_context
 def cli(ctx):
-    """plugly-reflect-memory: knowledge base with GraphRAG search."""
+    """plugly-memory: knowledge base with GraphRAG search."""
     if ctx.invoked_subcommand != "migrate":
         ensure_repo_exists()
 
@@ -915,7 +915,7 @@ def timeline(explain_row):
 
     if not helper:
         click.echo(click.style("error: reflect plugin not found.", fg='red'), err=True)
-        click.echo("Install with: `claude plugin install plugly-reflect-memory@ainb-reflect-memory`", err=True)
+        click.echo("Install with: `claude plugin install plugly-memory@ainb-reflect-memory`", err=True)
         raise click.Abort()
 
     rc = subprocess.call([helper, '--explain', explain_row])

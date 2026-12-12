@@ -71,7 +71,7 @@ FAKE_QMD = "#!/bin/sh\nexit 1\n"  # no lexical arm: keeps the pool deterministic
 def sandbox(tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name, body in (("plugly-reflect-memory", FAKE_REFLECT), ("reflect", FAKE_REFLECT),
+    for name, body in (("plugly-memory", FAKE_REFLECT), ("reflect", FAKE_REFLECT),
                        ("qmd", FAKE_QMD)):
         p = bindir / name
         p.write_text(body)

@@ -7,8 +7,8 @@ from click.testing import CliRunner
 from reflect_kb.cli.learnings_cli import cli
 
 CACHE_LAYOUTS = [
-    "plugly-reflect-memory/plugly-reflect-memory/6.0.0/plugin/scripts",  # canonical
-    "plugly-reflect-memory/plugly-reflect-memory/6.0.0/scripts",
+    "plugly-memory/plugly-memory/6.0.0/plugin/scripts",  # canonical
+    "plugly-memory/plugly-memory/6.0.0/scripts",
     "ainb-reflect-memory/reflect/5.9.0/plugin/scripts",  # legacy upgrade
     "ainb-reflect-memory/reflect/5.9.0/scripts",
 ]

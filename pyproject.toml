@@ -3,7 +3,7 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "plugly-reflect-memory"
+name = "plugly-memory"
 version = "0.4.0"
 description = "Universal cross-harness retrieval + learning KB for AI coding agents"
 readme = "README.md"
@@ -84,17 +84,17 @@ postgres = [
 ]
 
 [project.scripts]
-plugly-reflect-memory = "plugly_reflect_memory.cli.main:main"
-reflect = "plugly_reflect_memory.cli.main:main"
+plugly-memory = "plugly_memory.cli.main:main"
+reflect = "plugly_memory.cli.main:main"
 
 [project.urls]
-Homepage = "https://github.com/stevengonsalvez/plugly-reflect-memory"
-Repository = "https://github.com/stevengonsalvez/plugly-reflect-memory"
-Issues = "https://github.com/stevengonsalvez/plugly-reflect-memory/issues"
+Homepage = "https://github.com/stevengonsalvez/plugly-memory"
+Repository = "https://github.com/stevengonsalvez/plugly-memory"
+Issues = "https://github.com/stevengonsalvez/plugly-memory/issues"
 Specification = "https://github.com/stevengonsalvez/ai-coder-rules/blob/main/plans/reflect-v4-universal-install-spec.md"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/reflect_kb", "src/plugly_reflect_memory"]
+packages = ["src/reflect_kb", "src/plugly_memory"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugin" = "reflect_kb/_plugin"

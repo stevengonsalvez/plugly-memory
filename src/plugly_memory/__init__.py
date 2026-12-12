@@ -1,4 +1,4 @@
-"""Canonical Python interface to plugly-reflect-memory.
+"""Canonical Python interface to plugly-memory.
 
 The implementation retains its legacy package path during migration. Aliases
 resolve to the same module objects so class identities, caches and singleton
@@ -32,7 +32,7 @@ class _AliasLoader(importlib.abc.Loader):
     def get_code(self, fullname):
         # Support python -m for existing operational entry points.
         source = f"import runpy; runpy.run_module({self.legacy_name!r}, run_name='__main__')"
-        return compile(source, "<plugly-reflect-memory compatibility entry>", "exec")
+        return compile(source, "<plugly-memory compatibility entry>", "exec")
 
     def is_package(self, fullname):
         return importlib.util.find_spec(self.legacy_name).submodule_search_locations is not None

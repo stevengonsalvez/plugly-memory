@@ -27,11 +27,11 @@ def resolver(request):
 
 def test_current_environment_precedence_and_removal(resolver, monkeypatch):
     monkeypatch.setenv("REFLECT_STATE_DIR", "/legacy")
-    monkeypatch.setenv("PLUGLY_REFLECT_MEMORY_STATE_DIR", "/canonical")
+    monkeypatch.setenv("PLUGLY_MEMORY_STATE_DIR", "/canonical")
     assert resolver.getenv("REFLECT_STATE_DIR") == "/canonical"
-    monkeypatch.setenv("PLUGLY_REFLECT_MEMORY_STATE_DIR", "")
+    monkeypatch.setenv("PLUGLY_MEMORY_STATE_DIR", "")
     assert resolver.getenv("REFLECT_STATE_DIR", "/fallback") == ""
-    monkeypatch.delenv("PLUGLY_REFLECT_MEMORY_STATE_DIR")
+    monkeypatch.delenv("PLUGLY_MEMORY_STATE_DIR")
     assert resolver.getenv("REFLECT_STATE_DIR") == "/legacy"
     monkeypatch.delenv("REFLECT_STATE_DIR")
     assert resolver.getenv("REFLECT_STATE_DIR", "/fallback") == "/fallback"
@@ -40,14 +40,14 @@ def test_current_environment_precedence_and_removal(resolver, monkeypatch):
 def test_subprocess_aliases_are_pure_and_preserve_empty_override(resolver):
     original = {
         "REFLECT_STATE_DIR": "/legacy",
-        "PLUGLY_REFLECT_MEMORY_STATE_DIR": "",
+        "PLUGLY_MEMORY_STATE_DIR": "",
         "REFLECT_DRAIN_MAX": "3",
-        "PLUGLY_REFLECT_MEMORY_PG_DSN": "test-dsn",
+        "PLUGLY_MEMORY_PG_DSN": "test-dsn",
         "HOME": "/example",
     }
     result = resolver.subprocess_env(original)
     assert result["REFLECT_STATE_DIR"] == ""
-    assert result["PLUGLY_REFLECT_MEMORY_DRAIN_MAX"] == "3"
+    assert result["PLUGLY_MEMORY_DRAIN_MAX"] == "3"
     assert result["REFLECT_PG_DSN"] == "test-dsn"
     assert result["HOME"] == "/example"
     assert original["REFLECT_STATE_DIR"] == "/legacy"
@@ -55,7 +55,7 @@ def test_subprocess_aliases_are_pure_and_preserve_empty_override(resolver):
 
 
 def test_explicit_empty_mapping_does_not_read_process(resolver, monkeypatch):
-    monkeypatch.setenv("PLUGLY_REFLECT_MEMORY_STATE_DIR", "/process")
+    monkeypatch.setenv("PLUGLY_MEMORY_STATE_DIR", "/process")
     assert resolver.getenv("REFLECT_STATE_DIR", "/default", environ={}) == "/default"
     assert resolver.subprocess_env({}) == {}
 
@@ -67,15 +67,15 @@ def test_unrelated_variables_keep_existing_meaning(resolver):
 
 def test_engine_state_uses_canonical_and_legacy(monkeypatch, tmp_path):
     monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "old"))
-    monkeypatch.setenv("PLUGLY_REFLECT_MEMORY_STATE_DIR", str(tmp_path / "new"))
+    monkeypatch.setenv("PLUGLY_MEMORY_STATE_DIR", str(tmp_path / "new"))
     assert errors._state_dir() == tmp_path / "new"
-    monkeypatch.delenv("PLUGLY_REFLECT_MEMORY_STATE_DIR")
+    monkeypatch.delenv("PLUGLY_MEMORY_STATE_DIR")
     assert errors._state_dir() == tmp_path / "old"
 
 
 def test_standalone_shell_exports_quote_values_without_execution(tmp_path):
     value = f"{tmp_path}/spaced ' directory; $(false)"
-    env = {"PATH": os.environ["PATH"], "PLUGLY_REFLECT_MEMORY_STATE_DIR": value}
+    env = {"PATH": os.environ["PATH"], "PLUGLY_MEMORY_STATE_DIR": value}
     # Shell consumes the helper's quoted exports as production hooks do.
     script = 'eval "$("$1" "$2" --shell)"; printf "%s" "$REFLECT_STATE_DIR"'
     result = subprocess.run(["sh", "-c", script, "identity-test", sys.executable, str(STANDALONE)], env=env, capture_output=True, text=True, check=True)
@@ -90,14 +90,14 @@ def test_plugin_config_canonical_env_preserves_legacy_layering(monkeypatch):
     import reflect_config as plugin_config
 
     monkeypatch.setenv("REFLECT_DB_PATH", "/legacy/database.db")
-    monkeypatch.setenv("PLUGLY_REFLECT_MEMORY_DB_PATH", "/canonical/database.db")
+    monkeypatch.setenv("PLUGLY_MEMORY_DB_PATH", "/canonical/database.db")
     baseline = {"storage": {"db_path": "/file/database.db", "artifacts_dir": "/unchanged"}}
     result = plugin_config._apply_env_overrides(baseline)
     assert result["storage"] == {
         "db_path": "/canonical/database.db",
         "artifacts_dir": "/unchanged",
     }
-    monkeypatch.delenv("PLUGLY_REFLECT_MEMORY_DB_PATH")
+    monkeypatch.delenv("PLUGLY_MEMORY_DB_PATH")
     assert plugin_config._apply_env_overrides(baseline)["storage"]["db_path"] == "/legacy/database.db"
 
 
@@ -105,13 +105,13 @@ def test_plugin_event_hook_exports_both_runtime_payloads(monkeypatch):
     import reflect_events
 
     observed = {}
-    monkeypatch.setenv("PLUGLY_REFLECT_MEMORY_EVENT", "stale-event")
+    monkeypatch.setenv("PLUGLY_MEMORY_EVENT", "stale-event")
     monkeypatch.setattr(reflect_events, "hook_for", lambda event: "example-command")
     monkeypatch.setattr(reflect_events.subprocess, "run", lambda *args, **kwargs: observed.update(kwargs))
     reflect_events._run_hook("learning.created", {"id": "test-note"})
     child_env = observed["env"]
-    assert child_env["REFLECT_EVENT"] == child_env["PLUGLY_REFLECT_MEMORY_EVENT"] == "learning.created"
-    assert child_env["REFLECT_EVENT_PAYLOAD"] == child_env["PLUGLY_REFLECT_MEMORY_EVENT_PAYLOAD"]
+    assert child_env["REFLECT_EVENT"] == child_env["PLUGLY_MEMORY_EVENT"] == "learning.created"
+    assert child_env["REFLECT_EVENT_PAYLOAD"] == child_env["PLUGLY_MEMORY_EVENT_PAYLOAD"]
 
 
 def test_standalone_hook_canonical_env_shares_queue_with_legacy(tmp_path):
@@ -119,10 +119,10 @@ def test_standalone_hook_canonical_env_shares_queue_with_legacy(tmp_path):
 
     state = tmp_path / "state"
     payload = json.dumps({"session_id": "alias-test", "transcript_path": "/tmp/identity-alias-test.jsonl"})
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("REFLECT_", "PLUGLY_REFLECT_MEMORY_"))}
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("REFLECT_", "PLUGLY_MEMORY_"))}
     hook = ROOT / "plugin/hooks/session_end_reflect.py"
     for overrides in (
-        {"PLUGLY_REFLECT_MEMORY_STATE_DIR": str(state), "REFLECT_STATE_DIR": str(tmp_path / "unused")},
+        {"PLUGLY_MEMORY_STATE_DIR": str(state), "REFLECT_STATE_DIR": str(tmp_path / "unused")},
         {"REFLECT_STATE_DIR": str(state)},
     ):
         result = subprocess.run([sys.executable, str(hook)], input=payload, text=True, capture_output=True, env={**env, **overrides}, timeout=10, check=True)
@@ -147,7 +147,7 @@ def test_standalone_hook_canonical_env_shares_queue_with_legacy(tmp_path):
 def test_skill_tier_threshold_defaults_and_alias_precedence(monkeypatch, legacy, canonical, expected):
     for name, value in (
         ("REFLECT_SKILL_TIER_MIN_SCORE", legacy),
-        ("PLUGLY_REFLECT_MEMORY_SKILL_TIER_MIN_SCORE", canonical),
+        ("PLUGLY_MEMORY_SKILL_TIER_MIN_SCORE", canonical),
     ):
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -166,7 +166,7 @@ def _stub(path):
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize("name", ["plugly-reflect-memory", "reflect"])
+@pytest.mark.parametrize("name", ["plugly-memory", "reflect"])
 def test_find_cli_falls_back_to_off_path_uv_tool_dir(resolver, monkeypatch, tmp_path, name):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", "/nonexistent")
@@ -179,8 +179,8 @@ def test_find_cli_prefers_path_then_canonical_name(resolver, monkeypatch, tmp_pa
     monkeypatch.setenv("HOME", str(tmp_path))
     on_path = tmp_path / "onpath"
     _stub(on_path / "reflect")
-    _stub(tmp_path / ".local/bin/plugly-reflect-memory")
+    _stub(tmp_path / ".local/bin/plugly-memory")
     monkeypatch.setenv("PATH", str(on_path))
     assert resolver.find_cli() == str(on_path / "reflect")
-    _stub(on_path / "plugly-reflect-memory")
-    assert resolver.find_cli() == str(on_path / "plugly-reflect-memory")
+    _stub(on_path / "plugly-memory")
+    assert resolver.find_cli() == str(on_path / "plugly-memory")
