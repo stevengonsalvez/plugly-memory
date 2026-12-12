@@ -512,6 +512,35 @@ def test_a_refused_legacy_file_survives_and_renaming_it_unblocks_the_install(tmp
     assert kept.read_bytes() == original and target.exists()                # preserved byte for byte, install succeeded
 
 
+def test_following_the_refusal_advice_leaves_each_reflect_hook_once_and_the_custom_hook_kept(tmp_path):
+    path, copilot_dir, config = _legacy_drop_in(tmp_path)
+    old_reflect = {json.dumps(e, sort_keys=True) for entries in config["hooks"].values() for e in entries}
+    custom = {"type": "command", "bash": "echo mine", "timeoutSec": 5}
+    config["hooks"]["sessionStart"].append(custom)
+    path.write_text(json.dumps(config))
+    adapter = copilot_adapter.CopilotAdapter(script_file=ADAPTER)
+    target = copilot_dir / "hooks" / "plugly-memory.json"
+    with pytest.raises(RuntimeError) as refusal:
+        adapter._write_hooks(target, with_bg_drain=True)
+    assert "remove the old reflect entries" in str(refusal.value)           # the advice names the second step
+    kept = path.with_name("my-hooks.json")
+    path.rename(kept)
+    mine = json.loads(kept.read_text())
+    for event, entries in mine["hooks"].items():                           # the advice: drop the old reflect entries
+        entries[:] = [e for e in entries if json.dumps(e, sort_keys=True) not in old_reflect]
+    kept.write_text(json.dumps(mine))
+    adapter._write_hooks(target, with_bg_drain=True)
+    loaded = [entry for file in sorted(target.parent.glob("*.json"))          # Copilot loads every file there
+              for entries in json.loads(file.read_text())["hooks"].values() for entry in entries]
+    commands = [json.dumps(e, sort_keys=True) for e in loaded]
+    assert commands.count(json.dumps(custom, sort_keys=True)) == 1          # custom hook survives, once
+    expected = json.loads(target.read_text())["hooks"]
+    for entries in expected.values():
+        for entry in entries:
+            assert commands.count(json.dumps(entry, sort_keys=True)) == 1   # each reflect hook exactly once
+    assert not any("/skills/reflect/" in c for c in commands)
+
+
 def test_extra_top_level_fields_or_duplicated_records_make_the_legacy_drop_in_the_users(tmp_path):
     path, copilot_dir, config = _legacy_drop_in(tmp_path)
     assert copilot_adapter._owns_legacy_hooks(path, copilot_dir)

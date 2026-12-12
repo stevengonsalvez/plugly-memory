@@ -574,8 +574,8 @@ class CopilotAdapter(AdapterBase):
             else:
                 actions.append(
                     f"left {legacy_path} in place: not a recognized legacy drop-in; rename it to "
-                    f"another .json file in {legacy_path.parent} to keep custom hooks, or delete it "
-                    f"if it only holds the old reflect hooks"
+                    f"another .json file in {legacy_path.parent} to keep custom hooks and remove the "
+                    f"old reflect entries from it, or delete it if it only holds the old reflect hooks"
                 )
         if not hooks_path.exists():
             return actions
@@ -646,8 +646,9 @@ class CopilotAdapter(AdapterBase):
                 raise RuntimeError(
                     f"{legacy_path} is not a recognized legacy drop-in; refusing duplicate hook installation. "
                     f"To keep hooks you added to it, rename it to another .json file in {legacy_path.parent} "
-                    f"(Copilot loads every file there), then run the install again. If it only holds the "
-                    f"old reflect hooks, delete it and run the install again."
+                    f"(Copilot loads every file there), remove the old reflect entries from the renamed "
+                    f"file (the install adds them again), then run the install again. If it only holds "
+                    f"the old reflect hooks, delete it and run the install again."
                 )
         config = _build_hooks_config(copilot_dir, with_bg_drain=with_bg_drain)
         hooks_path.parent.mkdir(parents=True, exist_ok=True)
