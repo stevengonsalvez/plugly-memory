@@ -28,17 +28,24 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    so do not install both into one tool directory. Reinstall from the prior
    source/version to roll back if the replacement fails.
 
-   The old name is bridged, not duplicated. `packaging/reflect-kb-bridge` builds
-   `reflect-kb` 0.4.0, which depends on `plugly-memory==0.4.0` and ships no files,
-   so anything that still requires `reflect-kb` resolves to the one owner of
-   `reflect_kb` and `reflect`, and removing the bridge cannot delete engine files.
-   Install it only for that purpose:
-   `uv pip install 'git+https://github.com/stevengonsalvez/plugly-memory.git#subdirectory=packaging/reflect-kb-bridge'`.
-   In an environment that still holds the old 0.3 wheel, run `pip uninstall reflect-kb`
-   first: both wheels write `reflect_kb/`, so removing the old one after the engine
-   is installed would delete the engine's files. `uv tool` environments are isolated
-   per tool, so uninstall then install is always clean. Keep the bridge version and
-   pin equal to the engine version (a test enforces it).
+   **Uninstall `reflect-kb` first, then install `plugly-memory`. Never upgrade in
+   place.** Both wheels write `reflect_kb/` and the `reflect` command, so with the old
+   0.3 wheel still installed, an installer can write the engine and then remove 0.3 by
+   its own file list, deleting the engine's files. None of `reflect-kb`, `plugly-memory`
+   or `ainb-reflect-memory` is published on PyPI (404 for each, checked 2026-12-12), so
+   installs come from git sources and the order above is the supported path. `uv tool`
+   environments are isolated per tool, so uninstall then install is clean.
+
+   If an in-place upgrade already happened and `reflect` or `import reflect_kb` fails,
+   repair it: `pip uninstall reflect-kb`, then `pip install --force-reinstall plugly-memory`
+   (`uv tool uninstall reflect-kb`, then reinstall `plugly-memory`). The CLI lookup and the
+   drain's missing-CLI warning print this command when both distributions claim
+   `reflect_kb` or the package is missing while `plugly-memory` is installed.
+
+   `packaging/reflect-kb-bridge` builds `reflect-kb` 0.4.0, which depends on
+   `plugly-memory==0.4.0` and ships no files. It exists only so a tool that still
+   *requires* `reflect-kb` resolves to the engine; it does not make an in-place upgrade
+   safe. Keep its version and pin equal to the engine version (a test enforces it).
 4. Install the canonical distribution from the renamed repository:
 
    ```bash

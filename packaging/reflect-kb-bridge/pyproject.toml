@@ -6,8 +6,10 @@ build-backend = "hatchling.build"
 # it depends on plugly-memory, which is the single owner of the `reflect_kb`
 # import package and the `reflect` command. Anything that still requires
 # `reflect-kb` is satisfied by plugly-memory, and uninstalling this bridge can
-# never remove files the real package needs. Keep the version and the pin equal
-# to the engine version (tests/test_distribution_bridge.py enforces it).
+# never remove files the real package needs. It does NOT make an in-place upgrade
+# from the old 0.3 wheel safe: uninstall reflect-kb first (docs/rename-migration.md).
+# Keep the version and the pin equal to the engine version
+# (tests/test_distribution_bridge.py enforces it).
 [project]
 name = "reflect-kb"
 version = "0.4.0"
