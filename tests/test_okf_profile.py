@@ -384,6 +384,31 @@ def test_skill_knowledge_note_is_conformant(tmp_path, monkeypatch, with_pyyaml):
     assert fm["key_insight"] == "Quote them." and fm["description"] == "Quote them."
 
 
+@pytest.mark.parametrize("with_pyyaml", [True, False])
+def test_skill_knowledge_note_quotes_and_newlines_round_trip(tmp_path, monkeypatch, with_pyyaml):
+    import output_generator
+
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    if not with_pyyaml:
+        monkeypatch.setattr(output_generator, "yaml", None)
+    title = 'Use "rg", not \'grep\': C:\\tmp # really'
+    root_cause = 'line one: "quoted"\n---\nline three'
+    key_insight = "Multi\nline \"insight\"\ttabbed"
+    path, _ = output_generator.create_knowledge_note(
+        title=title, category="build-errors", tags=['a "b"', "c: d"], symptoms=["x\ny"],
+        root_cause=root_cause, key_insight=key_insight,
+        problem="Schema rejected it.", solution="Quote it.", session_id='s"1',
+    )
+    text = path.read_text()
+    fm = yaml.safe_load(text[len("---\n"):text.index("\n---\n")])
+    assert fm["title"] == title and fm["root_cause"] == root_cause
+    assert fm["key_insight"] == key_insight
+    assert fm["tags"] == ['a "b"', "c: d"] and fm["symptoms"] == ["x\ny"]
+    assert fm["provenance"]["session_id"] == 's"1'
+    assert _assert_conformant(text) == fm
+
+
 def test_team_share_copy_is_conformant_source_untouched(tmp_path):
     src = tmp_path / "local" / "legacy.md"
     src.parent.mkdir()
