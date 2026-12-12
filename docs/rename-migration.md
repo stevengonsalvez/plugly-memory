@@ -37,10 +37,14 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    environments are isolated per tool, so uninstall then install is clean.
 
    If an in-place upgrade already happened and `reflect` or `import reflect_kb` fails,
-   repair it: `pip uninstall reflect-kb`, then `pip install --force-reinstall plugly-memory`
-   (`uv tool uninstall reflect-kb`, then reinstall `plugly-memory`). The CLI lookup and the
-   drain's missing-CLI warning print this command when both distributions claim
-   `reflect_kb` or the package is missing while `plugly-memory` is installed.
+   repair it in the affected environment (the git source is the only source, nothing is
+   on PyPI): `pip uninstall reflect-kb`, then
+   `pip install --force-reinstall 'git+https://github.com/stevengonsalvez/plugly-memory.git'`
+   (`uv tool uninstall reflect-kb`, then
+   `uv tool install --force 'git+https://github.com/stevengonsalvez/plugly-memory.git'`).
+   The CLI lookup, the drain's missing-CLI warning and a failed reindex print this
+   command when both distributions claim `reflect_kb` or the package is missing while
+   `plugly-memory` is installed.
 
    `packaging/reflect-kb-bridge` builds `reflect-kb` 0.4.0, which depends on
    `plugly-memory==0.4.0` and ships no files. It exists only so a tool that still

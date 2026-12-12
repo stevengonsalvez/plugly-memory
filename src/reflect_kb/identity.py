@@ -16,6 +16,7 @@ from typing import TypeVar
 LEGACY_PREFIX = "REFLECT_"
 CANONICAL_PREFIX = "PLUGLY_MEMORY_"
 CLI_NAMES = ("plugly-memory", "reflect")  # canonical first, then legacy
+INSTALL_SOURCE = "git+https://github.com/stevengonsalvez/plugly-memory.git"  # not on PyPI
 PLUGIN_NAMES = CLI_NAMES                    # the plugin carries the same two identities
 _Default = TypeVar("_Default")
 
@@ -52,10 +53,7 @@ def find_cli() -> str | None:
             return str(candidate)
     # Not found: if an in-place upgrade left reflect-kb and plugly-memory fighting over
     # the same files, say how to repair it instead of failing silently.
-    try:
-        hint = distribution_conflict()
-    except Exception:  # noqa: BLE001  never let a diagnostic break a hook
-        hint = None
+    hint = launcher_failure_hint()
     if hint:
         import sys
 
@@ -135,10 +133,12 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
     import importlib.util
     from importlib import metadata
 
-    repair = ("pip uninstall reflect-kb, then pip install --force-reinstall plugly-memory "
-              "(uv tool users: uv tool uninstall reflect-kb, then reinstall plugly-memory)")
+    repair = (f"in the affected environment run pip uninstall reflect-kb, then "
+              f"pip install --force-reinstall '{INSTALL_SOURCE}' "
+              f"(uv tool users: uv tool uninstall reflect-kb, then uv tool install --force '{INSTALL_SOURCE}')")
     engine = reflect = None
-    for dist in metadata.distributions(path=path):
+    # path=None would search nothing; omit it to scan the interpreter's own sys.path.
+    for dist in metadata.distributions(**({} if path is None else {"path": path})):
         name = (dist.metadata["Name"] or "").lower().replace("_", "-")
         if name == "plugly-memory":
             engine = dist
@@ -153,6 +153,14 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
     if reflect is not None and any(str(f).replace("\\", "/").startswith("reflect_kb/") for f in (reflect.files or [])):
         return f"reflect-kb and plugly-memory both claim reflect_kb: {repair}"
     return None
+
+
+def launcher_failure_hint() -> str | None:
+    """Repair hint to print when the selected launcher exits non-zero, else None."""
+    try:
+        return distribution_conflict()
+    except Exception:  # noqa: BLE001  never let a diagnostic break a hook
+        return None
 
 
 def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -177,9 +185,13 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--shell", action="store_true")
     group.add_argument("--plugin-roots", action="store_true", help="print active plugin install directories")
+    group.add_argument("--distribution-conflict", action="store_true", help="print the repair hint, if any")
     args = parser.parse_args()
     if args.plugin_roots:
         print("\n".join(plugin_roots()))
+        raise SystemExit(0)
+    if args.distribution_conflict:
+        print(launcher_failure_hint() or "")
         raise SystemExit(0)
     for key, value in sorted(subprocess_env().items()):
         if key.startswith((LEGACY_PREFIX, CANONICAL_PREFIX)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):

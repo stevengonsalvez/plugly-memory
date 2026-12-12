@@ -1198,6 +1198,8 @@ main() {
                 log "reindex OK"
             else
                 log "reindex returned non-zero (continuing; not fatal)"
+                _hint="$(python3 "$_IDENTITY_ENV" --distribution-conflict 2>/dev/null || true)"
+                [[ -n "$_hint" ]] && log "repair: $_hint"
                 emit_error error reindex_fail "reflect reindex non-zero exit" ""
             fi
         fi
@@ -1222,9 +1224,11 @@ if [[ "${REFLECT_QUIET_INSTALL_WARNING:-0}" != "1" ]]; then
     uv tool install --upgrade --torch-backend cpu 'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
 
   Upgraded from reflect-kb in place and `reflect` stopped working? Both
-  distributions wrote reflect_kb/. Repair: pip uninstall reflect-kb, then
-  pip install --force-reinstall plugly-memory (uv tool: uv tool uninstall
-  reflect-kb, then reinstall plugly-memory).
+  distributions wrote reflect_kb/. In the affected environment, repair with:
+    pip uninstall reflect-kb
+    pip install --force-reinstall 'git+https://github.com/stevengonsalvez/plugly-memory.git'
+  (uv tool: uv tool uninstall reflect-kb, then uv tool install --force
+  'git+https://github.com/stevengonsalvez/plugly-memory.git'). Not on PyPI.
 
   Set REFLECT_QUIET_INSTALL_WARNING=1 to suppress this message.
 EOF

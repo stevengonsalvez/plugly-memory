@@ -295,7 +295,9 @@ def test_both_distributions_owning_the_package_are_reported_with_a_repair_comman
     _dist(site, "reflect-kb", "0.3.0", ["reflect_kb/__init__.py", "bin/reflect"])
     _dist(site, "plugly-memory", "0.4.0", ["reflect_kb/__init__.py", "plugly_memory/__init__.py"])
     message = resolver.distribution_conflict(path=[str(site)])
-    assert message and "pip uninstall reflect-kb" in message and "pip install --force-reinstall plugly-memory" in message
+    assert message and "pip uninstall reflect-kb" in message
+    assert "pip install --force-reinstall 'git+https://github.com/stevengonsalvez/plugly-memory.git'" in message
+    assert "affected environment" in message
 
 
 def test_the_bridge_and_a_lone_engine_are_not_a_conflict(resolver, tmp_path):
@@ -310,7 +312,30 @@ def test_a_missing_package_with_the_engine_installed_is_reported(resolver, tmp_p
     site = tmp_path / "site"
     _dist(site, "plugly-memory", "0.4.0", ["reflect_kb/__init__.py"])
     message = resolver.distribution_conflict(path=[str(site)], package_importable=False)
-    assert message and "pip install --force-reinstall plugly-memory" in message
+    assert message and "git+https://github.com/stevengonsalvez/plugly-memory.git" in message
+
+
+def test_the_default_scan_searches_the_interpreter_path_instead_of_passing_none(resolver, monkeypatch, tmp_path):
+    from importlib import metadata
+
+    seen = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs)
+        if "path" in kwargs and kwargs["path"] is None:
+            raise TypeError("'NoneType' object is not iterable")   # what the real call does
+        return []
+
+    monkeypatch.setattr(metadata, "distributions", fake)
+    assert resolver.distribution_conflict() is None
+    assert "path" not in seen
+
+
+def test_a_failed_launcher_gets_the_repair_hint(resolver, monkeypatch):
+    monkeypatch.setattr(resolver, "distribution_conflict", lambda *a, **k: "both claim reflect_kb: repair")
+    assert resolver.launcher_failure_hint() == "both claim reflect_kb: repair"
+    monkeypatch.setattr(resolver, "distribution_conflict", lambda *a, **k: 1 / 0)
+    assert resolver.launcher_failure_hint() is None                      # a diagnostic never breaks the caller
 
 
 def test_find_cli_prints_the_repair_command_when_it_finds_nothing(resolver, monkeypatch, tmp_path, capsys):
