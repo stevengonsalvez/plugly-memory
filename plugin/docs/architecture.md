@@ -2,18 +2,18 @@
 
 > **Audience**: Engineers joining the project with no prior context on reflect.
 > **Date**: 2026-04-25
-> **Repos**: `ai-coder-rules` (toolkit) · `plugly-reflect-memory` (standalone CLI + KB)
+> **Repos**: `ai-coder-rules` (toolkit) · `plugly-memory` (standalone CLI + KB)
 >
 > **v4.0.0 update (cost rearchitecture)**: the auto-drain is now gated + sliced
 > + capped and runs on **Sonnet** by default, see [`../CHANGELOG.md`](../CHANGELOG.md)
-> for the full diff. §5.4–§5.5 below plugly-reflect-memory v4; the rest of this doc predates it
+> for the full diff. §5.4–§5.5 below plugly-memory v4; the rest of this doc predates it
 > and stays accurate for everything outside the drain.
 
 ---
 
 ## 1. TL;DR
 
-The plugly-reflect-memory + retrieval system is a personal knowledge-management layer that sits on top of every AI coding assistant you use, Claude Code, Codex CLI, and GitHub Copilot. Every time you correct the assistant, discover a root cause, or make a design decision, `/plugly-reflect-memory` captures it as a structured learning note with an entity graph sidecar. Those notes are indexed into a hybrid search engine (nano-graphrag vector search fused with BM25 lexical search via `qmd`). From that point forward, every new session automatically surfaces the top-three most relevant prior learnings before the first token is generated, so the assistant already knows what you have already figured out. You stop re-explaining the same things and the assistant stops making the same mistakes.
+The plugly-memory + retrieval system is a personal knowledge-management layer that sits on top of every AI coding assistant you use, Claude Code, Codex CLI, and GitHub Copilot. Every time you correct the assistant, discover a root cause, or make a design decision, `/plugly-memory` captures it as a structured learning note with an entity graph sidecar. Those notes are indexed into a hybrid search engine (nano-graphrag vector search fused with BM25 lexical search via `qmd`). From that point forward, every new session automatically surfaces the top-three most relevant prior learnings before the first token is generated, so the assistant already knows what you have already figured out. You stop re-explaining the same things and the assistant stops making the same mistakes.
 
 ---
 
@@ -31,14 +31,14 @@ flowchart TD
         BA["base.py\nAdapterBase"]
         CA["claude_adapter.py\n(uninstall only)"]
         XA["codex_adapter.py\n+ hooks.json hook merge"]
-        PA["copilot_adapter.py\n+ hooks/plugly-reflect-memory.json drop-in"]
+        PA["copilot_adapter.py\n+ hooks/plugly-memory.json drop-in"]
         BA --> CA
         BA --> XA
         BA --> PA
     end
 
     subgraph Skills["SKILL.md Pointers (per harness)"]
-        SR["plugly-reflect-memory"]
+        SR["plugly-memory"]
         SRC["recall"]
         SI["ingest"]
         SC["consolidate"]
@@ -66,7 +66,7 @@ flowchart TD
     end
 
     subgraph CapturePipeline["Capture Pipeline"]
-        RF["/plugly-reflect-memory skill\nSignal Detection"]
+        RF["/plugly-memory skill\nSignal Detection"]
         CR["Confidence Router\nwrite_flow.py"]
         HIGH["HIGH → commit main\n+ push"]
         MED["MED → draft PR\nknowledge/slug branch"]
@@ -130,14 +130,14 @@ flowchart TD
 When you open Claude Code in any project directory, the `SessionStart` hook fires automatically (wired by the plugin runtime from `.claude-plugin/plugin.json`). It runs `session_start_recall.py`, which:
 
 1. Reads `CLAUDE_PROJECT_DIR` (or `cwd`) and calls `git remote get-url origin` to derive a project name.
-2. Reads the current branch and the last five commit subjects, extracting tokens (filtering stopwords) to assemble a focused query such as `"ai-coder-rules plugly-reflect-memory retrieval-phase".`
+2. Reads the current branch and the last five commit subjects, extracting tokens (filtering stopwords) to assemble a focused query such as `"ai-coder-rules plugly-memory retrieval-phase".`
 3. Calls `recall.py` with a 3-result cap, 10-second timeout, and `--confidence ANY`.
 4. Returns the result as a `hookSpecificOutput.additionalContext` JSON object to Claude.
 
 You see something like this at the top of your new session (invisibly injected into context, no UI chrome):
 
 ```
-## Prior learnings relevant to `ai-coder-rules plugly-reflect-memory retrieval`
+## Prior learnings relevant to `ai-coder-rules plugly-memory retrieval`
 
 - **[lrn-nano-graphrag-multi-insert-79d7b2]** Never call graph.insert() sequentially, batching required.
   How to apply: Use insert_documents_batch() for all multi-doc ingest runs.
@@ -152,30 +152,30 @@ The recall SKILL.md instructs the assistant to run `recall.py` as a preamble whe
 
 ### Context is about to compact
 
-When Claude Code's context window approaches its limit, the `PreCompact` hook fires. By default (`--remind` mode) it injects a reminder: _"Context compaction triggered. Consider running `/plugly-reflect-memory` before compaction."_ If you have previously run `/plugly-reflect-memory on` (enabling `auto_reflect: true` in `~/.reflect/reflect-state.yaml`), the hook instead creates a minimal episode placeholder and runs signal detection automatically.
+When Claude Code's context window approaches its limit, the `PreCompact` hook fires. By default (`--remind` mode) it injects a reminder: _"Context compaction triggered. Consider running `/plugly-memory` before compaction."_ If you have previously run `/plugly-memory on` (enabling `auto_reflect: true` in `~/.reflect/reflect-state.yaml`), the hook instead creates a minimal episode placeholder and runs signal detection automatically.
 
-### Running `/plugly-reflect-memory`
+### Running `/plugly-memory`
 
-You run `/plugly-reflect-memory` after a session where something interesting happened. The skill:
+You run `/plugly-memory` after a session where something interesting happened. The skill:
 
 1. Scans the conversation for behavioral signals ("never do X", "always Y") and knowledge signals (root causes, fixed bugs, architecture decisions).
 2. Classifies them by confidence: HIGH / MEDIUM / LOW.
 3. Proposes agent file diffs and knowledge notes with entity sidecars.
 4. Shows you a diff and asks for approval (`Y / N / modify / 1,3 / k1,k2`).
-5. On approval: writes `docs/solutions/<category>/<slug>.md` and `.entities.yaml`, validates the sidecar, runs `plugly-reflect-memory add --entities --force`, and commits.
+5. On approval: writes `docs/solutions/<category>/<slug>.md` and `.entities.yaml`, validates the sidecar, runs `plugly-memory add --entities --force`, and commits.
 
-### Running `/plugly-reflect-memory:ingest`
+### Running `/plugly-memory:ingest`
 
-You run `/plugly-reflect-memory:ingest` periodically (weekly recommended) to sweep all memory sources across every tool and project into the global KB. It discovers `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/*.md`, `~/.copilot/AGENTS.md`, `~/.gemini/GEMINI.md`, and project-local `docs/solutions/**/*.md`, deduplicates against the ingest log, and presents an approval table before writing. Nothing is indexed without your approval.
+You run `/plugly-memory:ingest` periodically (weekly recommended) to sweep all memory sources across every tool and project into the global KB. It discovers `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/*.md`, `~/.copilot/AGENTS.md`, `~/.gemini/GEMINI.md`, and project-local `docs/solutions/**/*.md`, deduplicates against the ingest log, and presents an approval table before writing. Nothing is indexed without your approval.
 
-### Running `plugly-reflect-memory search` and `plugly-reflect-memory stats`
+### Running `plugly-memory search` and `plugly-memory stats`
 
 ```bash
 # Semantic search
 learnings search "tokio runtime panic" --mode local
 
 # Stats overview
-plugly-reflect-memory metrics stats
+plugly-memory metrics stats
 ```
 
 Stats output:
@@ -231,17 +231,17 @@ Live filesystem as of the time this document was written:
 │   └── <slug>.yaml                    # pointer record queued for human promotion
 ├── metrics.jsonl                      # append-only JSONL (rotates at 10 MB)
 ├── config.toml                        # optional: [dashboard] endpoint + token
-├── .memory-ingest-log.yaml            # dedup tracking for plugly-reflect-memory:ingest
-└── team-config.yaml                   # team KB path (set by `plugly-reflect-memory team clone`)
+├── .memory-ingest-log.yaml            # dedup tracking for plugly-memory:ingest
+└── team-config.yaml                   # team KB path (set by `plugly-memory team clone`)
 
 ~/.cache/qmd/                          # qmd BM25 index (managed by qmd CLI)
 ├── index.sqlite
 └── (collections: learnings, obsidian, blog, writing)
 
-~/.reflect/                            # plugly-reflect-memory state (toolkit side)
+~/.reflect/                            # plugly-memory state (toolkit side)
 ├── reflect-state.yaml                 # auto_reflect flag, last_reflection ts
 ├── reflect-metrics.yaml               # aggregate counts (sessions, signals, etc.)
-├── reflect.db                         # SQLite: plugly-reflect-memory provider discovery cache
+├── reflect.db                         # SQLite: plugly-memory provider discovery cache
 ├── recall_cache/                      # per-query JSON cache files (1h TTL)
 │   └── <sha1-16>.json
 ├── recall_log.jsonl                   # every recall event (ts, query, mode, count, cached)
@@ -254,7 +254,7 @@ Live filesystem as of the time this document was written:
 │   │   └── session_start_recall.py    # SessionStart hook
 │   └── scripts/
 │       └── recall.py                  # recall engine (hybrid search)
-├── plugly-reflect-memory/
+├── plugly-memory/
 │   ├── SKILL.md                       # pointer → toolkit plugin source
 │   ├── hooks/
 │   │   ├── precompact_reflect.py      # PreCompact hook
@@ -285,14 +285,14 @@ Live filesystem as of the time this document was written:
 
 ~/.codex/skills/                       # Codex skills (full SKILL.md content); hooks wired in ~/.codex/hooks.json
 ├── recall/SKILL.md                    # managed_by: reflect-kb/adapters/codex
-├── plugly-reflect-memory/SKILL.md
+├── plugly-memory/SKILL.md
 ├── ingest/SKILL.md
 ├── consolidate/SKILL.md
 └── status/SKILL.md
 
-~/.copilot/skills/                     # Copilot skills (full SKILL.md content); hooks wired in ~/.copilot/hooks/plugly-reflect-memory.json
+~/.copilot/skills/                     # Copilot skills (full SKILL.md content); hooks wired in ~/.copilot/hooks/plugly-memory.json
 ├── recall/SKILL.md                    # managed_by: reflect-kb/adapters/copilot
-├── plugly-reflect-memory/SKILL.md
+├── plugly-memory/SKILL.md
 ├── ingest/SKILL.md
 ├── consolidate/SKILL.md
 └── status/SKILL.md
@@ -302,19 +302,19 @@ Live filesystem as of the time this document was written:
 
 ## 5. Sequence Diagrams
 
-### 5.1 Capture Flow (`/plugly-reflect-memory` → write to KB)
+### 5.1 Capture Flow (`/plugly-memory` → write to KB)
 
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant A as Agent (/plugly-reflect-memory skill)
+    participant A as Agent (/plugly-memory skill)
     participant SD as signal_detector.py
     participant V as validate_sidecar.py
     participant LC as learnings CLI
     participant WF as write_flow.py
     participant KB as ~/.learnings/
 
-    U->>A: /plugly-reflect-memory (or PreCompact fires)
+    U->>A: /plugly-memory (or PreCompact fires)
     A->>SD: scan conversation transcript
     SD-->>A: signals[] (behavioral + knowledge, with confidence)
     A->>U: propose diffs, notes, sidecars
@@ -324,7 +324,7 @@ sequenceDiagram
     A->>V: validate_sidecar.py --strict <sidecar>
     V-->>A: ok / schema error
     alt validation passes
-        A->>LC: plugly-reflect-memory add <doc> --entities <sidecar> --force
+        A->>LC: plugly-memory add <doc> --entities <sidecar> --force
         LC->>KB: copy to documents/learnings/<id>.md + sidecar
         LC->>KB: nano-graphrag insert (batch)
         LC->>KB: qmd update + embed
@@ -337,7 +337,7 @@ sequenceDiagram
     end
 ```
 
-### 5.2 Recall Flow (explicit `/plugly-reflect-memory:recall`)
+### 5.2 Recall Flow (explicit `/plugly-memory:recall`)
 
 ```mermaid
 sequenceDiagram
@@ -345,12 +345,12 @@ sequenceDiagram
     participant A as Agent
     participant R as recall.py
     participant C as Cache (~/.reflect/recall_cache/)
-    participant GR as plugly-reflect-memory CLI (GraphRAG)
+    participant GR as plugly-memory CLI (GraphRAG)
     participant QM as qmd (BM25)
     participant RRF as RRF fuse
     participant RR as rerank
 
-    U->>A: /plugly-reflect-memory:recall "tokio runtime panic"
+    U->>A: /plugly-memory:recall "tokio runtime panic"
     A->>R: query="tokio runtime panic" --limit 10 --mode naive
     R->>C: read_cache(sha1(query|mode|limit))
     alt cache hit (< 1h, KB not modified)
@@ -359,7 +359,7 @@ sequenceDiagram
         RR-->>R: ranked results
     else cache miss
         par parallel fetch
-            R->>GR: plugly-reflect-memory search query --format json --limit 20
+            R->>GR: plugly-memory search query --format json --limit 20
             GR-->>R: graph_results[]
         and
             R->>QM: qmd search query -c learnings --limit 20
@@ -391,7 +391,7 @@ sequenceDiagram
     SS->>G: git remote get-url origin → project_name
     SS->>G: git branch --show-current → branch (skip if main/master)
     SS->>G: git log -5 --format=%s → commit tokens
-    SS->>SS: build_query() → "ai-coder-rules plugly-reflect-memory retrieval"
+    SS->>SS: build_query() → "ai-coder-rules plugly-memory retrieval"
     SS->>R: recall.py query --limit 3 --confidence ANY --format markdown --max-chars 1500 --tags [...]
     Note over R,KB: recall engine runs (cache read or parallel fetch)
     R-->>SS: markdown (≤1500 chars)
@@ -436,10 +436,10 @@ sequenceDiagram
     participant LCK as ~/.reflect/drain.lock
     participant Q as ~/.reflect/pending_reflections.jsonl
     participant CASC as reflect_cascade.py (gate+slice, $0)
-    participant CP as claude -p "/plugly-reflect-memory $SLICE" --model sonnet --max-turns 8
+    participant CP as claude -p "/plugly-memory $SLICE" --model sonnet --max-turns 8
     participant DOC as ~/.learnings/documents/<slug>.md
     participant SC as <slug>.entities.yaml
-    participant IDX as plugly-reflect-memory reindex --incremental
+    participant IDX as plugly-memory reindex --incremental
     participant GR as nano_graphrag_cache + qmd
 
     CC->>H: SessionStart fires
@@ -454,7 +454,7 @@ sequenceDiagram
             alt cascade verdict = skip (reflect-on-reflect / no-signal / dup)
                 CASC-->>DRN: {action: skip}, $0, entries=0
                 DRN-->>Q: drop from queue (never spent a token)
-            else cascade verdict = plugly-reflect-memory
+            else cascade verdict = plugly-memory
                 CASC-->>DRN: {action: reflect, slice_path} (~10x smaller input)
                 DRN->>CP: --model sonnet, bypassPermissions, neutral cwd ($HOME)
                 alt exit 0 (success, tokens <= REFLECT_DRAIN_TOKEN_MAX)
@@ -474,7 +474,7 @@ sequenceDiagram
             end
         end
     end
-    DRN->>IDX: graphml_repair.py (self-heal) then plugly-reflect-memory reindex --incremental
+    DRN->>IDX: graphml_repair.py (self-heal) then plugly-memory reindex --incremental
     IDX->>GR: update graphml + vdb_entities + kv_store_full_docs
     DRN-->>LCK: release on EXIT/INT/TERM trap
 ```
@@ -491,7 +491,7 @@ sequenceDiagram
 - **Gated + sliced (v4)**: before any model spend, `reflect_cascade.py`
   gates the transcript ($0 regex via `reflect_gate.py`, skips
   reflect-on-reflect / no-signal / already-captured) and slices it to the
-  signal-bearing windows (~10x smaller) so `/plugly-reflect-memory` runs cheap. Default
+  signal-bearing windows (~10x smaller) so `/plugly-memory` runs cheap. Default
   on (`REFLECT_DRAIN_CASCADE=1`).
 - **Sonnet by default (v4)**: `REFLECT_DRAIN_MODEL` defaults to `sonnet`;
   Opus is reserved for rare escalation and the weekly synthesis pass.
@@ -513,11 +513,11 @@ sequenceDiagram
 - **Self-healing reindex (v4)**: before reindex, `graphml_repair.py`
   validates and repairs the GraphRAG `graphml` (a doubled-close-tag
   corruption is what the incident agent spent ~200 turns chasing, here
-  it's a cheap batch step). Then runs `plugly-reflect-memory reindex --incremental` so
+  it's a cheap batch step). Then runs `plugly-memory reindex --incremental` so
   new docs land in GraphRAG (`graphml` + `vdb_entities`) **and** QMD
   without manual intervention. Recall in the *next* session sees the
   freshly-captured learnings.
-- **Neutral cwd (v4)**: the drain runs `/plugly-reflect-memory` in `REFLECT_DRAIN_CWD`
+- **Neutral cwd (v4)**: the drain runs `/plugly-memory` in `REFLECT_DRAIN_CWD`
   (default `$HOME`), not whatever repo triggered it, so it can't touch a
   random project tree.
 - **Sole queue consumer (v4)**: the SessionStart surfacer
@@ -537,10 +537,10 @@ sequenceDiagram
 | `REFLECT_DRAIN_MAX` | `3` | Max transcripts processed per session-start fire |
 | `REFLECT_DRAIN_DAILY_MAX` | `20` | Hard daily entry cap (sums `entries`; $0 skips excluded) |
 | `REFLECT_DRAIN_MODEL` | `sonnet` | Model alias for `claude -p` (Opus reserved for escalation/synthesis) |
-| `REFLECT_DRAIN_MAX_TURNS` | `16` | Per-`/plugly-reflect-memory` LLM turn limit (was 25 pre-v4, 8 in v4) |
+| `REFLECT_DRAIN_MAX_TURNS` | `16` | Per-`/plugly-memory` LLM turn limit (was 25 pre-v4, 8 in v4) |
 | `REFLECT_DRAIN_TIMEOUT` | `300` | Per-entry `claude -p` wall-clock cap, seconds (was 600 pre-v4, 180 in v4) |
 | `REFLECT_DRAIN_TOKEN_MAX` | `2000000` | Post-hoc poison: archive a run reporting more total tokens than this |
-| `REFLECT_DRAIN_CASCADE` | `1` | Gate + slice the transcript before `/plugly-reflect-memory` (set `0` to disable) |
+| `REFLECT_DRAIN_CASCADE` | `1` | Gate + slice the transcript before `/plugly-memory` (set `0` to disable) |
 | `REFLECT_DRAIN_DEBOUNCE_SEC` | `600` | Min seconds between drain runs (collapse session-start bursts) |
 | `REFLECT_DRAIN_CWD` | `$HOME` | Neutral cwd for the `claude -p` call |
 | `REFLECT_DISABLED` | unset | Set `1` for a hard kill switch, drainer is a no-op |
@@ -555,7 +555,7 @@ sequenceDiagram
 | `~/.reflect/drain.lock.d/` | Atomic mkdir lock dir (single drain at a time) |
 | `~/.reflect/drain.last-run` | Debounce marker (epoch of last drain start) |
 | `~/.reflect/drain.log` | Run log, rotates at 10 MB |
-| `~/.reflect/drain-cost.jsonl` | Daily-cap accounting + per-run token/cost envelope (read by `plugly-reflect-memory cost`) |
+| `~/.reflect/drain-cost.jsonl` | Daily-cap accounting + per-run token/cost envelope (read by `plugly-memory cost`) |
 | `~/.reflect/retry-count.jsonl` | Per-transcript retry counters |
 | `~/.reflect/poison-reflections.jsonl` | Transcripts archived as poison (retry/budget exceeded) |
 | `~/.reflect/pending_reflections.jsonl.processed-YYYYMMDD` | Archive of successful drains |
@@ -569,7 +569,7 @@ sequenceDiagram
 | `base.py` | toolkit | `adapters/base.py` | Shared `AdapterBase`, pointer write, sentinel guard, uninstall, argparse CLI skeleton |
 | `claude_adapter.py` | toolkit | `adapters/claude/` | Claude harness: `install` refused (use `claude plugin install`); `uninstall` removes old adapter-written skills and SessionStart hook |
 | `codex_adapter.py` | toolkit | `adapters/codex/` | Codex harness: full skill deploy + 6-hook merge into `~/.codex/hooks.json` |
-| `copilot_adapter.py` | toolkit | `adapters/copilot/` | Copilot harness: full skill deploy + copilot-native drop-in `~/.copilot/hooks/plugly-reflect-memory.json` |
+| `copilot_adapter.py` | toolkit | `adapters/copilot/` | Copilot harness: full skill deploy + copilot-native drop-in `~/.copilot/hooks/plugly-memory.json` |
 | `session_start_recall.py` | toolkit | `skills/recall/hooks/` | SessionStart hook: builds git-context query, calls recall.py, emits additionalContext JSON |
 | `recall.py` (skills) | toolkit | `skills/recall/scripts/` | Hybrid recall engine: GraphRAG + qmd BM25 fan-out, RRF fuse, rerank, 1h cache |
 | `precompact_reflect.py` | toolkit | `hooks/` | PreCompact hook: reminder or auto-episode mode depending on reflect-state.yaml |
@@ -581,17 +581,17 @@ sequenceDiagram
 | `metrics_updater.py` | toolkit | `scripts/` | Append to `~/.reflect/reflect-metrics.yaml` (aggregate session counts) |
 | `validate_sidecar.py` | toolkit | `scripts/` | JSON Schema validation of `.entities.yaml` sidecars before ingest |
 | `reflect.toml` | toolkit | `reflect.toml` | Plugin-bundled config defaults (layer 1 of the config cascade) |
-| `learnings_cli.py` | plugly-reflect-memory | `src/reflect_kb/cli/` | Click CLI entry-point: `search`, `add`, `reindex`, `share`, `stats`, `team`, `metrics` |
-| `graph_engine.py` | plugly-reflect-memory | `src/reflect_kb/cli/` | nano-graphrag wrapper: lazy model load, passthrough LLM, `insert_documents_batch()` |
-| `entity_store.py` | plugly-reflect-memory | `src/reflect_kb/cli/` | Sidecar parse, GraphRAG tuple format, heuristic auto-extraction |
-| `graspologic_shim.py` | plugly-reflect-memory | `src/reflect_kb/cli/` | Pure-networkx graspologic shim (avoids broken `llvmlite` dep chain) |
-| `team.py` | plugly-reflect-memory | `src/reflect_kb/cli/` | `plugly-reflect-memory team clone/init/push`, provision and sync team KB git repo |
-| `write_flow.py` | plugly-reflect-memory | `src/reflect_kb/` | Confidence-gated document router: HIGH→commit, MED→draft PR, LOW→review-queue |
-| `metrics.py` | plugly-reflect-memory | `src/reflect_kb/` | Best-effort JSONL metrics writer (auto-rotate at 10 MB) |
-| `metrics_stats.py` | plugly-reflect-memory | `src/reflect_kb/` | Linear-scan JSONL aggregator: all-time + 7-day `StatsReport` |
-| `metrics_cli.py` | plugly-reflect-memory | `src/reflect_kb/cli/` | `plugly-reflect-memory metrics stats` + `plugly-reflect-memory metrics dashboard sync` CLI |
-| `dashboard.py` | plugly-reflect-memory | `src/reflect_kb/` | Opt-in POST client: builds envelope, retries once on 5xx/transport error |
-| `frontmatter.schema.json` | plugly-reflect-memory | `schemas/` | JSON Schema v2020-12 for learning document frontmatter validation |
+| `learnings_cli.py` | plugly-memory | `src/reflect_kb/cli/` | Click CLI entry-point: `search`, `add`, `reindex`, `share`, `stats`, `team`, `metrics` |
+| `graph_engine.py` | plugly-memory | `src/reflect_kb/cli/` | nano-graphrag wrapper: lazy model load, passthrough LLM, `insert_documents_batch()` |
+| `entity_store.py` | plugly-memory | `src/reflect_kb/cli/` | Sidecar parse, GraphRAG tuple format, heuristic auto-extraction |
+| `graspologic_shim.py` | plugly-memory | `src/reflect_kb/cli/` | Pure-networkx graspologic shim (avoids broken `llvmlite` dep chain) |
+| `team.py` | plugly-memory | `src/reflect_kb/cli/` | `plugly-memory team clone/init/push`, provision and sync team KB git repo |
+| `write_flow.py` | plugly-memory | `src/reflect_kb/` | Confidence-gated document router: HIGH→commit, MED→draft PR, LOW→review-queue |
+| `metrics.py` | plugly-memory | `src/reflect_kb/` | Best-effort JSONL metrics writer (auto-rotate at 10 MB) |
+| `metrics_stats.py` | plugly-memory | `src/reflect_kb/` | Linear-scan JSONL aggregator: all-time + 7-day `StatsReport` |
+| `metrics_cli.py` | plugly-memory | `src/reflect_kb/cli/` | `plugly-memory metrics stats` + `plugly-memory metrics dashboard sync` CLI |
+| `dashboard.py` | plugly-memory | `src/reflect_kb/` | Opt-in POST client: builds envelope, retries once on 5xx/transport error |
+| `frontmatter.schema.json` | plugly-memory | `schemas/` | JSON Schema v2020-12 for learning document frontmatter validation |
 
 ---
 
@@ -611,7 +611,7 @@ Without this section, all dashboard commands exit 0 with "dashboard not configur
 
 ### Claude Code hooks (wired by the plugin runtime)
 
-As a Claude Code plugin, plugly-reflect-memory declares its hooks in `.claude-plugin/plugin.json`; installing the plugin auto-wires the lifecycle hooks (no manual settings.json editing required). The core entries are:
+As a Claude Code plugin, plugly-memory declares its hooks in `.claude-plugin/plugin.json`; installing the plugin auto-wires the lifecycle hooks (no manual settings.json editing required). The core entries are:
 
 ```json
 {
@@ -670,7 +670,7 @@ enabled_providers = ["claude", "codex", "copilot", "gemini"]
 staleness_days    = 30
 
 [indexers.graphrag]
-cli_path    = "plugly-reflect-memory"   # reflect-kb; resolved via $PATH
+cli_path    = "plugly-memory"   # reflect-kb; resolved via $PATH
 auto_sidecar = true
 
 [policies]
@@ -712,7 +712,7 @@ JSON Schema 2020-12. Required fields: `title`, `created`, `confidence`. All othe
 
 ### Pre-commit hook (team KB repos)
 
-Team KB repos provisioned via `plugly-reflect-memory team init/clone` include a `.pre-commit-config.yaml` that runs `validate_sidecar.py --strict` on every staged `.entities.yaml`. This catches malformed sidecars at commit time before they reach the GraphRAG ingest pipeline.
+Team KB repos provisioned via `plugly-memory team init/clone` include a `.pre-commit-config.yaml` that runs `validate_sidecar.py --strict` on every staged `.entities.yaml`. This catches malformed sidecars at commit time before they reach the GraphRAG ingest pipeline.
 
 ### Environment variables, quick reference
 
@@ -720,7 +720,7 @@ Team KB repos provisioned via `plugly-reflect-memory team init/clone` include a 
 |----------|---------|--------|
 | `REFLECT_STATE_DIR` | `~/.reflect` | Relocate state dir (recall cache, metrics) |
 | `REFLECT_DB_PATH` | `~/.reflect/reflect.db` | SQLite DB path |
-| `REFLECT_ARTIFACTS_DIR` | `docs/solutions` | Where `/plugly-reflect-memory` writes knowledge notes |
+| `REFLECT_ARTIFACTS_DIR` | `docs/solutions` | Where `/plugly-memory` writes knowledge notes |
 | `REFLECT_PROVIDERS` | `claude,codex,copilot,gemini` | Active providers for ingest discovery |
 | `REFLECT_STALENESS_DAYS` | `30` | Age threshold for stale source detection |
 | `REFLECT_LOG_LEVEL` | `info` | Telemetry log level |
@@ -746,7 +746,7 @@ All three harnesses, Claude Code, Codex CLI, GitHub Copilot, read from the **sam
 plugin/
 └── skills/
     ├── recall/SKILL.md          ← canonical source
-    ├── plugly-reflect-memory/SKILL.md
+    ├── plugly-memory/SKILL.md
     ├── ingest/SKILL.md
     ├── consolidate/SKILL.md
     └── status/SKILL.md
@@ -758,19 +758,19 @@ plugin/
 
 ### Sentinel-aware collision protection
 
-Every pointer contains a `managed_by:` YAML field unique to its harness (`reflect-kb/adapters/claude`, `/codex`, `/copilot`). Before writing, `_write_pointer()` in `base.py` checks whether an existing file at the destination lacks this sentinel, if so, it refuses to overwrite and returns a "refused to overwrite non-pointer file" message. The user must pass `--force` to replace hand-written siblings. This protects users who happen to have named their own skill `recall` or `plugly-reflect-memory`.
+Every pointer contains a `managed_by:` YAML field unique to its harness (`reflect-kb/adapters/claude`, `/codex`, `/copilot`). Before writing, `_write_pointer()` in `base.py` checks whether an existing file at the destination lacks this sentinel, if so, it refuses to overwrite and returns a "refused to overwrite non-pointer file" message. The user must pass `--force` to replace hand-written siblings. This protects users who happen to have named their own skill `recall` or `plugly-memory`.
 
 ### Hook parity
 
-All three harnesses now have lifecycle hook systems, and each adapter wires plugly-reflect-memory into its own:
+All three harnesses now have lifecycle hook systems, and each adapter wires plugly-memory into its own:
 
 - **Claude Code**, plugin runtime autowires the full manifest from `.claude-plugin/plugin.json`.
 - **Codex CLI**, `codex_adapter.py` deploys full skill content into `~/.codex/skills/` and merges reflect-managed hooks into `~/.codex/hooks.json`: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PreCompact`, `PostCompact`, `SubagentStart`, `SubagentStop`, and `Stop`.
-- **GitHub Copilot CLI**, `copilot_adapter.py` deploys full skill content into `~/.copilot/skills/` and writes ONE copilot-native drop-in `~/.copilot/hooks/plugly-reflect-memory.json` (`version:1`, flat per-event arrays, camelCase events, `timeoutSec`). It wires `sessionStart`, `userPromptSubmitted`, `preToolUse`, `permissionRequest`, `postToolUse`, `postToolUseFailure`, `notification`, `preCompact`, `subagentStart`, `subagentStop`, `agentStop`, `sessionEnd`, and `errorOccurred`.
+- **GitHub Copilot CLI**, `copilot_adapter.py` deploys full skill content into `~/.copilot/skills/` and writes ONE copilot-native drop-in `~/.copilot/hooks/plugly-memory.json` (`version:1`, flat per-event arrays, camelCase events, `timeoutSec`). It wires `sessionStart`, `userPromptSubmitted`, `preToolUse`, `permissionRequest`, `postToolUse`, `postToolUseFailure`, `notification`, `preCompact`, `subagentStart`, `subagentStop`, `agentStop`, `sessionEnd`, and `errorOccurred`.
 
-Divergences worth knowing: Copilot per-prompt auto-recall works on current CLI builds; `userPromptSubmitted` hook `additionalContext` is surfaced into model-visible prompt context (validated on GitHub Copilot CLI 1.0.66). Older builds may still need manual `/plugly-reflect-memory:recall` as a fallback. Codex has **no command-driven status line** (only the built-in `/statusline` item picker), so the rich status line ports to Copilot (same `statusLine.command` shape as Claude) but not to Codex.
+Divergences worth knowing: Copilot per-prompt auto-recall works on current CLI builds; `userPromptSubmitted` hook `additionalContext` is surfaced into model-visible prompt context (validated on GitHub Copilot CLI 1.0.66). Older builds may still need manual `/plugly-memory:recall` as a fallback. Codex has **no command-driven status line** (only the built-in `/statusline` item picker), so the rich status line ports to Copilot (same `statusLine.command` shape as Claude) but not to Codex.
 
-Reflect keeps `/plugly-reflect-memory` execution centralized: lookup hooks inject context only before model/tool action, queue hooks append deduped work only, and `PostCompact` is bookkeeping only. The detached `SessionStart` drain remains the sole hook path that runs `/plugly-reflect-memory`.
+Reflect keeps `/plugly-memory` execution centralized: lookup hooks inject context only before model/tool action, queue hooks append deduped work only, and `PostCompact` is bookkeeping only. The detached `SessionStart` drain remains the sole hook path that runs `/plugly-memory`.
 
 ### Upgrading pointer content
 
@@ -780,7 +780,7 @@ When the canonical `SKILL.md` in the toolkit plugin changes, no reinstall is nee
 
 ## 9. Confidence Routing Detail
 
-Every learning captured via `/plugly-reflect-memory` or `learnings share` is classified by the `confidence` field in its YAML frontmatter. The routing decision is made by `write_flow.classify_confidence()`.
+Every learning captured via `/plugly-memory` or `learnings share` is classified by the `confidence` field in its YAML frontmatter. The routing decision is made by `write_flow.classify_confidence()`.
 
 | Confidence | Aliases accepted | Route | Git action | PR | Review queue |
 |------------|-----------------|-------|------------|----|----|
@@ -805,9 +805,9 @@ tags:
 title: React hydration mismatch tricky case
 ```
 
-**Graceful fallback**: If `team_root` is `None` (no team KB configured), HIGH and MED routes fall back silently to the review queue with a note: "no team KB configured (run `plugly-reflect-memory team clone <url>`); queued for review". No content is dropped.
+**Graceful fallback**: If `team_root` is `None` (no team KB configured), HIGH and MED routes fall back silently to the review queue with a note: "no team KB configured (run `plugly-memory team clone <url>`); queued for review". No content is dropped.
 
-**To promote from queue**: Users run `learnings share <source_path>` or manually run `plugly-reflect-memory team push` once a team KB is configured.
+**To promote from queue**: Users run `learnings share <source_path>` or manually run `plugly-memory team push` once a team KB is configured.
 
 ---
 
@@ -849,7 +849,7 @@ Other ops: `"search"`, `"share"`, `"add"`. The harness field is auto-detected fr
 ### Stats CLI output
 
 ```bash
-plugly-reflect-memory metrics stats
+plugly-memory metrics stats
 # table output (rich):
 #
 #    last-7d
@@ -866,7 +866,7 @@ plugly-reflect-memory metrics stats
 #    all-time
 #  ... (same shape, all records)
 
-plugly-reflect-memory metrics stats --format json   # machine-parseable
+plugly-memory metrics stats --format json   # machine-parseable
 ```
 
 ### Dashboard POST payload contract
@@ -906,11 +906,11 @@ The system is designed to degrade silently rather than block the user's session.
 
 | Failure | Detection | Graceful degrade |
 |---------|-----------|-----------------|
-| `plugly-reflect-memory` CLI not installed | `find_learnings_cli()` returns `None` (neither `shutil.which("plugly-reflect-memory")` nor the legacy `~/.learnings/cli/learnings` resolves) | `recall()` returns `RecallResult([], error="plugly-reflect-memory CLI not found on $PATH (install with \`uv tool install plugly-reflect-memory\`)")`. Session starts with empty context. If `REFLECT_RECALL_DEBUG` is set, the error prints to stderr. |
+| `plugly-memory` CLI not installed | `find_learnings_cli()` returns `None` (neither `shutil.which("plugly-memory")` nor the legacy `~/.learnings/cli/learnings` resolves) | `recall()` returns `RecallResult([], error="plugly-memory CLI not found on $PATH (install with \`uv tool install plugly-memory\`)")`. Session starts with empty context. If `REFLECT_RECALL_DEBUG` is set, the error prints to stderr. |
 | `qmd` not installed | `shutil.which("qmd")` returns `None` | `fetch_qmd()` returns `[]`. RRF proceeds with only the GraphRAG leg. Hybrid recall degrades to vector-only recall. |
 | `qmd` times out (> 10s) | `subprocess.TimeoutExpired` | Caught; returns `[]`. Same as not installed. |
-| GraphRAG cache stale / corrupted | `graph_engine.search()` raises `GraphEngineError` | `recall.py` returns `RecallResult([], error=...)`. User can run `plugly-reflect-memory reindex --force` to rebuild. |
-| nano-graphrag sequential-insert bug | Community reports dropped on N+1 `insert()` calls | `insert_documents_batch()` in `graph_engine.py` is the canonical API. `plugly-reflect-memory add` uses single-insert (safe for one doc); `reindex` uses batch. This is documented in `MEMORY.md`. Do not call `graph.insert()` sequentially in a loop. |
+| GraphRAG cache stale / corrupted | `graph_engine.search()` raises `GraphEngineError` | `recall.py` returns `RecallResult([], error=...)`. User can run `plugly-memory reindex --force` to rebuild. |
+| nano-graphrag sequential-insert bug | Community reports dropped on N+1 `insert()` calls | `insert_documents_batch()` in `graph_engine.py` is the canonical API. `plugly-memory add` uses single-insert (safe for one doc); `reindex` uses batch. This is documented in `MEMORY.md`. Do not call `graph.insert()` sequentially in a loop. |
 | `git` not on PATH | `OSError` in `session_start_recall.py:git_capture()` | Returns `""`. Query falls back to cwd basename only. Session starts with degraded query quality but no crash. |
 | SessionStart hook takes > 10s | `subprocess.TimeoutExpired` in `session_start_recall.py` | `emit("")` is called, session starts with empty context. The 10s cap is intentional ("SessionStart must feel instant"). The recall cache makes repeat sessions fast; the first cold miss is absorbed silently. |
 | `uv` not on PATH | `shutil.which("uv")` returns `None` in hook | `UV_BIN = None` → hook calls `emit("")`. Session starts empty. |
@@ -920,7 +920,7 @@ The system is designed to degrade silently rather than block the user's session.
 | Dashboard returns 4xx | `response.status_code >= 400` | No retry (4xx = client/config bug). `sync()` returns exit code 1 with HTTP status in the message. |
 | Team KB `gh` not installed | `shutil.which("gh")` returns `None` | `route_medium()` skips PR creation, appends "gh not available, branch pushed; open the PR manually" to `RouteResult.notes`. Branch is still committed and pushed. |
 | Team KB push fails (no remote, auth issue) | `subprocess.CalledProcessError` | `_safe_push()` appends the stderr to `RouteResult.notes` and returns `pushed=False`. The document remains in the local team-kb clone; user can push manually. |
-| Sidecar schema validation fails | `validate_sidecar.py --strict` exits non-zero | `/plugly-reflect-memory` skill prints "ERROR: sidecar validation failed" and halts ingest for that document. The `.md` is still written; only the index step is skipped. User fixes the sidecar and re-runs `plugly-reflect-memory add`. |
+| Sidecar schema validation fails | `validate_sidecar.py --strict` exits non-zero | `/plugly-memory` skill prints "ERROR: sidecar validation failed" and halts ingest for that document. The `.md` is still written; only the index step is skipped. User fixes the sidecar and re-runs `plugly-memory add`. |
 
 ---
 
@@ -930,11 +930,11 @@ The system is designed to degrade silently rather than block the user's session.
 
 **Not a team chat layer.** There is no real-time sharing, no notification system, no webhook. The "team KB" feature is a git-based async sharing model: learnings flow into a shared git repo via PRs. Synchronization is pull-based.
 
-**Not a long-term memory replacement.** The KB stores _explicit_ structured learnings, things you consciously reflect on and approve. It does not automatically record every session. The `~/.claude/projects/*/memory/MEMORY.md` files (written by Claude's own memory system) are inputs that `/plugly-reflect-memory:ingest` can harvest, but they are distinct from the plugly-reflect-memory KB itself.
+**Not a long-term memory replacement.** The KB stores _explicit_ structured learnings, things you consciously reflect on and approve. It does not automatically record every session. The `~/.claude/projects/*/memory/MEMORY.md` files (written by Claude's own memory system) are inputs that `/plugly-memory:ingest` can harvest, but they are distinct from the plugly-memory KB itself.
 
 **Not multi-tenant.** All paths are `~/<user>` rooted. There is no concept of workspace isolation, user namespacing, or per-project KB separation within a single machine. A team KB is a shared _git repo_ that multiple users each clone locally, there is no shared server.
 
-**Not a replacement for project documentation.** Knowledge notes live in `docs/solutions/<category>/` within each project repo. They are versioned alongside the code they describe and are part of the normal PR review flow. The plugly-reflect-memory system is a _discovery layer_ on top of these files, not a substitute for writing them.
+**Not a replacement for project documentation.** Knowledge notes live in `docs/solutions/<category>/` within each project repo. They are versioned alongside the code they describe and are part of the normal PR review flow. The plugly-memory system is a _discovery layer_ on top of these files, not a substitute for writing them.
 
 **Not AI-generated content.** The entity sidecars, confidence classifications, and write routing are the result of explicit human approval at each capture step. The agent _proposes_; the user _approves_. Nothing is committed to the KB or to git without a `Y` from the user.
 
@@ -1003,10 +1003,10 @@ Strength scale: 9–10 = direct/causal, 5–7 = moderate, 1–4 = weak.
 
 ## Appendix C, Pre-commit Schema Check (Team KB)
 
-Team KB repos provisioned by `plugly-reflect-memory team init` contain a `.pre-commit-config.yaml` that runs `validate_sidecar.py --strict` on staged `.entities.yaml` files. The same validator is run by `/plugly-reflect-memory` before calling `plugly-reflect-memory add`, so the pre-commit check is a belt-and-suspenders guard for directly-committed files.
+Team KB repos provisioned by `plugly-memory team init` contain a `.pre-commit-config.yaml` that runs `validate_sidecar.py --strict` on staged `.entities.yaml` files. The same validator is run by `/plugly-memory` before calling `plugly-memory add`, so the pre-commit check is a belt-and-suspenders guard for directly-committed files.
 
 ```yaml
-# .pre-commit-config.yaml (auto-generated by plugly-reflect-memory team init)
+# .pre-commit-config.yaml (auto-generated by plugly-memory team init)
 repos:
   - repo: local
     hooks:

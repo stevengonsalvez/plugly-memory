@@ -1,8 +1,8 @@
-# Rename migration: plugly-reflect-memory
+# Rename migration: plugly-memory
 
 The product, Python distribution, executable, native plugin and marketplace use
-`plugly-reflect-memory`. Existing `reflect` executable calls remain supported.
-Python imports stay `reflect_kb`; canonical imports use `plugly_reflect_memory`.
+`plugly-memory`. Existing `reflect` executable calls remain supported.
+Python imports stay `reflect_kb`; canonical imports use `plugly_memory`.
 
 ## Compatibility contracts
 
@@ -31,8 +31,8 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
 
    ```bash
    uv tool install --upgrade --torch-backend cpu \
-     'git+https://github.com/stevengonsalvez/plugly-reflect-memory.git[graph]'
-   plugly-reflect-memory --version
+     'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
+   plugly-memory --version
    reflect --version
    ```
 
@@ -41,8 +41,8 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
 
    ```bash
    claude plugin uninstall reflect@ainb-reflect-memory
-   claude plugin marketplace add stevengonsalvez/plugly-reflect-memory
-   claude plugin install plugly-reflect-memory@plugly-reflect-memory
+   claude plugin marketplace add stevengonsalvez/plugly-memory
+   claude plugin install plugly-memory@plugly-memory
    ```
 
    Account for other installed marketplace identities, such as ai-coder-rules,
@@ -50,14 +50,14 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
 6. Inspect the machine before changing adapter registration:
 
    ```bash
-   plugly-reflect-memory migrate inspect
+   plugly-memory migrate inspect
    ```
 
    The packaged `migrate apply` command supports Codex, Copilot and Hermes.
    For example, Codex users run:
 
    ```bash
-   plugly-reflect-memory migrate apply --harness codex
+   plugly-memory migrate apply --harness codex
    ```
 
    Snapshots and transaction journals live under `~/.reflect/rename-migrations`.
@@ -68,7 +68,7 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    Unrelated user hooks remain intact. Native Codex and APM
    users explicitly remove their previous package registration before installing
    the canonical identity. Do not combine adapter and native hooks for one harness.
-7. APM package output is `build/apm/plugly-reflect-memory`; the old build marker
+7. APM package output is `build/apm/plugly-memory`; the old build marker
    remains recognized when rebuilding an owned legacy output directory.
 8. Restart harness sessions and verify one SessionStart recall, one Stop enqueue,
    one drain, one ingest, and unchanged note counts. Check errors and statusline.
@@ -79,7 +79,7 @@ Code changes alone do not rename the GitHub repository or deploy its Pages site.
 Before publishing a migration release:
 
 1. Rename `stevengonsalvez/ainb-reflect-memory` to
-   `stevengonsalvez/plugly-reflect-memory`; update local remotes and repository
+   `stevengonsalvez/plugly-memory`; update local remotes and repository
    homepage. Confirm old clone URLs and new URLs resolve as intended.
 2. Release plugin `6.0.0` across all four plugin manifests and engine `0.4.0`
    after migration acceptance passes. These remain separate version streams.
@@ -87,7 +87,7 @@ Before publishing a migration release:
    accepts exactly one old or new plugin entry, updates its canonical name, source
    repository and tag, and records a `renames` mapping. Duplicate entries fail.
    It does not rewrite third-party installs or migrate already enabled hooks.
-4. Deploy docs at `/plugly-reflect-memory/`. Old GitHub Pages URLs require a
+4. Deploy docs at `/plugly-memory/`. Old GitHub Pages URLs require a
    separately verified redirect strategy; repository URL redirects alone do not
    establish Pages continuity. Keep old published links working until transition.
 5. Update agents-in-a-box bootstrap, external statusline/plugin lookup code,
@@ -109,6 +109,6 @@ links; build APM and run install tests; check every manifest and packaged asset.
 
 ## Canonical scheduler templates
 
-The five `plugin/launchd/com.plugly-reflect-memory.*.plist` templates provide canonical job labels. Legacy `com.reflect.*` templates remain compatibility inputs. On macOS, unload each exact old label before loading its rendered replacement; never enable both sets. The canonical maintenance template checks canonical drain and maintenance labels. Linux validation parses templates but does not establish launchd runtime behavior.
+The five `plugin/launchd/com.plugly-memory.*.plist` templates provide canonical job labels. Legacy `com.reflect.*` templates remain compatibility inputs. On macOS, unload each exact old label before loading its rendered replacement; never enable both sets. The canonical maintenance template checks canonical drain and maintenance labels. Linux validation parses templates but does not establish launchd runtime behavior.
 
 Rollback snapshots are integrity checked before any live path is replaced. Interrupted rollback remains journaled and can be retried with the same transaction ID. Close harness sessions before applying or restoring. Snapshots can contain private skill/configuration content and remain in a private directory; do not commit or upload them.

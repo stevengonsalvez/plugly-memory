@@ -1,4 +1,4 @@
-# Setup, plugly-reflect-memory
+# Setup, plugly-memory
 
 Operational guide: secrets, database setup, migration, seed, and tests. For the
 architecture and API, see the [README](../README.md).
@@ -22,7 +22,7 @@ cp .env.example .env   # .env is git-ignored; never commit it
 | `SUPABASE_URL`              | `https://<ref>.supabase.co`                  | direct client path (Phase 2+)       | safe to expose                                  |
 | `SUPABASE_ANON_KEY`         | public anon key                              | direct browser/PostgREST reads      | safe to expose (RLS still applies)              |
 | `SUPABASE_SERVICE_ROLE_KEY` | service-role key (**bypasses RLS**)          | migrations / trusted workers only   | **NEVER** to browser/client; NEVER commit       |
-| `REFLECT_PG_DSN`            | DSN that switches plugly-reflect-memory to the shared backend | enabling the backend (write path = service_role) | server/worker only |
+| `REFLECT_PG_DSN`            | DSN that switches plugly-memory to the shared backend | enabling the backend (write path = service_role) | server/worker only |
 | `REFLECT_WORKSPACE_ID`      | tenant UUID (hard isolation boundary)        | enabling the backend                | n/a (not a secret)                              |
 
 ### Bitwarden item
@@ -168,7 +168,7 @@ See [README → Shared memory across machines](../README.md#shared-memory-across
 
 ## 7. Shared nano-graphrag backend (Phase 2/3)
 
-Makes plugly-reflect-memory's nano-graphrag use this Postgres as its shared vector + graph +
+Makes plugly-memory's nano-graphrag use this Postgres as its shared vector + graph +
 community store, so the same memory is queryable from every machine. See
 [README → Shared memory across machines](../README.md#shared-memory-across-machines-postgres-backend).
 
@@ -205,7 +205,7 @@ worker, not PostgREST. The adapter sets the `app.current_workspace` GUC on
 connect so reads work under RLS for any role; the resolver treats a signed JWT
 claim as authoritative over that GUC.
 
-The `plugly-reflect-memory` client needs nano-graphrag + its embedding stack (the `[graph]`
+The `plugly-memory` client needs nano-graphrag + its embedding stack (the `[graph]`
 extra); the Postgres adapters add the `[postgres]` extra (psycopg). Install both:
 `pip install '.[graph,postgres]'`.
 

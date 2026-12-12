@@ -1,6 +1,6 @@
 # Reflect retrieval, by example
 
-> How plugly-reflect-memory decides **what prior knowledge to surface**, every retrieval feature with a concrete example, why it matters, and what would break without it.
+> How plugly-memory decides **what prior knowledge to surface**, every retrieval feature with a concrete example, why it matters, and what would break without it.
 
 Reflect's recall layer fuses a vector arm (nano-graphrag), a graph arm, and a BM25 arm (QMD) with reciprocal-rank fusion, then reranks and gates the result before injecting it. Each stage below is an independent, env-gated feature, this is the map of why each one exists.
 
@@ -120,7 +120,7 @@ Every feature here ships with a behavioral proof (`reflect-kb/tests/eval/behavio
 
 **Knob:** `RECALL_ARM_*_MIN_SCORE`
 
-**Example.** The vector arm's cosine scores and the BM25 arm's scores live on totally different scales. R12 gives each arm its own floor (calibrated by `plugly-reflect-memory calibrate-thresholds`), so a weak BM25 hit is dropped by the BM25 floor without also nuking a legitimately-strong graph hit.
+**Example.** The vector arm's cosine scores and the BM25 arm's scores live on totally different scales. R12 gives each arm its own floor (calibrated by `plugly-memory calibrate-thresholds`), so a weak BM25 hit is dropped by the BM25 floor without also nuking a legitimately-strong graph hit.
 
 **Why it matters.** One global relevance threshold mis-gates non-comparable arms, too loose for one, too strict for another. Per-arm floors tighten the OOD gate without collateral damage.
 

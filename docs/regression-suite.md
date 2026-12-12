@@ -1,6 +1,6 @@
 # Reflect regression suite, proving "nothing changed"
 
-Two things must stay provably stable as the Postgres backend lands and plugly-reflect-memory's
+Two things must stay provably stable as the Postgres backend lands and plugly-memory's
 4.1.0 "57 ports" evolve:
 
 1. **The backend swap changed nothing**, the shared-Postgres nano-graphrag arm
@@ -32,15 +32,15 @@ absolute ranking stability.
 | 13 | per-project sharding / global scope (R15/R16) | recall | no | plugin `recall.py` |
 
 **Backend-coupled lookups (1, 2, 3, 5, 9)** are the only ones the Postgres swap
-can affect. The rest invoke `plugly-reflect-memory search` as a subprocess and are
+can affect. The rest invoke `plugly-memory search` as a subprocess and are
 backend-agnostic, pinned by `tests/test_recall_backend_independence.py`.
 
 ---
 
-## The 57 ports (plugly-reflect-memory 4.1.0)
+## The 57 ports (plugly-memory 4.1.0)
 
 Source of truth: the companion gist (Hindsight · ByteRover · agentmemory ·
-claude-mem · plugly-reflect-memory, 57 ports) + GitHub Discussion #227. Each port ships an
+claude-mem · plugly-memory, 57 ports) + GitHub Discussion #227. Each port ships an
 **Acceptance** block, those are the regression cases.
 
 | Wave | Ports | Theme |
@@ -73,7 +73,7 @@ canned LLM), runs naive/local/global for fixed queries, and asserts the
 
 > Tie-break note: the two ANN engines (NanoVectorDB vs pgvector) may order
 > equal-scoring items differently. Parity is asserted at evidence-set level, not
-> byte level, plugly-reflect-memory re-ranks (RRF/MMR/cross-encoder) downstream, so tie order
+> byte level, plugly-memory re-ranks (RRF/MMR/cross-encoder) downstream, so tie order
 > doesn't reach the user. This is expected, not a regression.
 
 Plus `tests/test_recall_backend_independence.py` (no DB), proves the 56
@@ -83,7 +83,7 @@ recall-layer ports never reference the backend.
 
 Absolute ranking stability for all 13 lookups using the **real** stack
 (all-mpnet-base-v2 model + `qmd` binary + the plugin recall harness). Seeds a
-fixed corpus via the real save path (`plugly-reflect-memory add` + `plugly-reflect-memory reindex`), runs
+fixed corpus via the real save path (`plugly-memory add` + `plugly-memory reindex`), runs
 each lookup, snapshots top-k to a checked-in golden JSON, and fails on drift.
 Encodes each port's Acceptance block as a case.
 

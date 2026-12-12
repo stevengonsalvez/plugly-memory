@@ -8,17 +8,17 @@ versioning.
 
 ### Changed
 
-- Canonical plugin, marketplace and base skill name is `plugly-reflect-memory`.
-  Namespaced commands use `plugly-reflect-memory:recall` and sibling names.
+- Canonical plugin, marketplace and base skill name is `plugly-memory`.
+  Namespaced commands use `plugly-memory:recall` and sibling names.
   `/reflect` remains a compatibility skill without its own lifecycle hooks.
-- Adapters deploy shared runtime under `skills/plugly-reflect-memory` and
+- Adapters deploy shared runtime under `skills/plugly-memory` and
   recognize legacy `reflect-kb/adapters/*` ownership during upgrades.
   Codex replaces exact legacy hook commands; Copilot replaces recognized
-  `reflect.json` registrations with `plugly-reflect-memory.json`.
-- Hooks honor `PLUGLY_REFLECT_MEMORY_*` before legacy `REFLECT_*` settings.
+  `reflect.json` registrations with `plugly-memory.json`.
+- Hooks honor `PLUGLY_MEMORY_*` before legacy `REFLECT_*` settings.
   Existing state directories, database, queue and lock filenames stay shared.
 - Agentic capture invokes the canonical skill; recursion detection accepts
-  both skill identities. CLI lookup prefers `plugly-reflect-memory`, then `reflect`.
+  both skill identities. CLI lookup prefers `plugly-memory`, then `reflect`.
 
 ## [Unreleased]
 

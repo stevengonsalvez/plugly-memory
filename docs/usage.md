@@ -1,30 +1,30 @@
-# plugly-reflect-memory CLI, Per-Subcommand Reference
+# plugly-memory CLI, Per-Subcommand Reference
 
 reflect-kb v0.1.1. All subcommands write to stderr for diagnostic output and to stdout for machine-parseable
-results (`--format json`). Run `plugly-reflect-memory --version` to confirm your installed version.
+results (`--format json`). Run `plugly-memory --version` to confirm your installed version.
 
 **Table of contents**
 
-- [`plugly-reflect-memory init`](#reflect-init)
-- [`plugly-reflect-memory add`](#reflect-add)
-- [`plugly-reflect-memory search`](#reflect-search)
-- [`plugly-reflect-memory reindex`](#reflect-reindex)
-- [`plugly-reflect-memory stats`](#reflect-stats)
-- [`plugly-reflect-memory critical-patterns`](#reflect-critical-patterns)
-- [`plugly-reflect-memory generate-sidecars`](#reflect-generate-sidecars)
-- [`plugly-reflect-memory metrics stats`](#reflect-metrics-stats)
-- [`plugly-reflect-memory timeline`](#reflect-timeline)
+- [`plugly-memory init`](#reflect-init)
+- [`plugly-memory add`](#reflect-add)
+- [`plugly-memory search`](#reflect-search)
+- [`plugly-memory reindex`](#reflect-reindex)
+- [`plugly-memory stats`](#reflect-stats)
+- [`plugly-memory critical-patterns`](#reflect-critical-patterns)
+- [`plugly-memory generate-sidecars`](#reflect-generate-sidecars)
+- [`plugly-memory metrics stats`](#reflect-metrics-stats)
+- [`plugly-memory timeline`](#reflect-timeline)
 
 ---
 
-## `plugly-reflect-memory init`
+## `plugly-memory init`
 
 Initialise the knowledge base on a new machine.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory init
+plugly-memory init
 ```
 
 ### What it does
@@ -44,30 +44,30 @@ directory already exists the command is a no-op.
 
 ```bash
 # First-time setup on a new machine
-plugly-reflect-memory init
+plugly-memory init
 
 # With a custom KB path
-GLOBAL_LEARNINGS_PATH=~/team-kb plugly-reflect-memory init
+GLOBAL_LEARNINGS_PATH=~/team-kb plugly-memory init
 ```
 
 ### Notes
 
-- `plugly-reflect-memory init` must be run before any other subcommand on a fresh install.
+- `plugly-memory init` must be run before any other subcommand on a fresh install.
 - The KB path is resolved at runtime from `$GLOBAL_LEARNINGS_PATH`. If unset, the default
   `~/.claude/global-learnings/` is used by every subcommand.
 - The `.gitignore` excludes `nano_graphrag_cache/`, the graph index is rebuilt on demand
-  via `plugly-reflect-memory reindex` and does not need to be committed.
+  via `plugly-memory reindex` and does not need to be committed.
 
 ---
 
-## `plugly-reflect-memory add`
+## `plugly-memory add`
 
 Add a learning document to the knowledge base.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory add [OPTIONS] FILE_PATH
+plugly-memory add [OPTIONS] FILE_PATH
 ```
 
 ### Flags
@@ -150,37 +150,37 @@ tags:
 
 ```bash
 # Add a document, auto-generate entity sidecar
-plugly-reflect-memory add ./learning-2024-tokio-fix.md
+plugly-memory add ./learning-2024-tokio-fix.md
 
 # Add with a pre-extracted entity sidecar
-plugly-reflect-memory add ./learning.md --entities ./learning.entities.yaml
+plugly-memory add ./learning.md --entities ./learning.entities.yaml
 
 # Non-interactive overwrite (for scripts and ingest pipelines)
-plugly-reflect-memory add --force ./learning.md
+plugly-memory add --force ./learning.md
 
 # Add to a custom KB path
-GLOBAL_LEARNINGS_PATH=~/team-kb plugly-reflect-memory add ./shared-learning.md
+GLOBAL_LEARNINGS_PATH=~/team-kb plugly-memory add ./shared-learning.md
 ```
 
 ### Notes / gotchas
 
 - The command exits non-zero (code 1) if required frontmatter fields are missing.
 - Graph indexing failure (e.g. missing `[graph]` extra) is a warning, not a hard error, the document
-  is still saved. Run `plugly-reflect-memory reindex` afterwards.
+  is still saved. Run `plugly-memory reindex` afterwards.
 - QMD sync can take up to 2 minutes on large KBs, progress is printed to stderr.
 - Auto-generated sidecars use heuristic extraction (no LLM). If the document is very short or generic,
   no sidecar is written and the document contributes to vector search only.
 
 ---
 
-## `plugly-reflect-memory search`
+## `plugly-memory search`
 
 Search the knowledge base using hybrid GraphRAG + vector retrieval.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory search [OPTIONS] QUERY
+plugly-memory search [OPTIONS] QUERY
 ```
 
 ### Flags
@@ -205,46 +205,46 @@ plugly-reflect-memory search [OPTIONS] QUERY
 
 ```bash
 # Basic search (vector similarity, rich output)
-plugly-reflect-memory search "tokio runtime panic"
+plugly-memory search "tokio runtime panic"
 
 # Entity-neighbourhood search for related concepts
-plugly-reflect-memory search "async timeout" --mode local
+plugly-memory search "async timeout" --mode local
 
 # Filter by tags
-plugly-reflect-memory search "n+1 query" --tags rust,performance
+plugly-memory search "n+1 query" --tags rust,performance
 
 # Filter by category
-plugly-reflect-memory search "database migration" --category architecture-decisions
+plugly-memory search "database migration" --category architecture-decisions
 
 # Machine-readable output for scripting
-plugly-reflect-memory search "connection pool sizing" --format json
+plugly-memory search "connection pool sizing" --format json
 
 # Minimal text output (for piping)
-plugly-reflect-memory search "retry strategy" --format simple
+plugly-memory search "retry strategy" --format simple
 
 # Combine filters
-plugly-reflect-memory search "cache invalidation" --tags redis --limit 5
+plugly-memory search "cache invalidation" --tags redis --limit 5
 ```
 
 ### Notes / gotchas
 
 - If the graph index does not exist, `naive` mode falls back to scanning document frontmatter.
-  Run `plugly-reflect-memory reindex` first for full GraphRAG fidelity.
+  Run `plugly-memory reindex` first for full GraphRAG fidelity.
 - `--tags` and `--category` filters are appended to the query string, not applied as strict predicates ,
   they bias retrieval rather than restrict it.
-- Latency is written to the metrics JSONL log after each call. View aggregates with `plugly-reflect-memory metrics stats`.
+- Latency is written to the metrics JSONL log after each call. View aggregates with `plugly-memory metrics stats`.
 - `--format json` writes to stdout; `--format rich` and `--format simple` write to stderr.
 
 ---
 
-## `plugly-reflect-memory reindex`
+## `plugly-memory reindex`
 
 Rebuild the GraphRAG index from all documents.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory reindex [OPTIONS]
+plugly-memory reindex [OPTIONS]
 ```
 
 ### Flags
@@ -265,30 +265,30 @@ plugly-reflect-memory reindex [OPTIONS]
 
 ```bash
 # Incremental rebuild (add missing docs to existing index)
-plugly-reflect-memory reindex
+plugly-memory reindex
 
 # Full rebuild from scratch (clears cache first)
-plugly-reflect-memory reindex --force
+plugly-memory reindex --force
 ```
 
 ### Notes / gotchas
 
-- Batch indexing is preferred over sequential inserts. Calling `plugly-reflect-memory add` for every document
-  individually can produce an inconsistent graph; use `plugly-reflect-memory reindex` after a bulk import.
+- Batch indexing is preferred over sequential inserts. Calling `plugly-memory add` for every document
+  individually can produce an inconsistent graph; use `plugly-memory reindex` after a bulk import.
 - `--force` deletes the `nano_graphrag_cache/` directory before rebuilding. On a large KB this
   can take several minutes.
-- Run after `plugly-reflect-memory generate-sidecars` to incorporate newly generated entity data.
+- Run after `plugly-memory generate-sidecars` to incorporate newly generated entity data.
 
 ---
 
-## `plugly-reflect-memory stats`
+## `plugly-memory stats`
 
 Show statistics about the knowledge base.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory stats
+plugly-memory stats
 ```
 
 ### What it shows
@@ -303,24 +303,24 @@ Three Rich tables printed to stderr:
 ### Examples
 
 ```bash
-plugly-reflect-memory stats
+plugly-memory stats
 ```
 
 ### Notes
 
 - If the graph index has not been built, the graph entity and relationship counts show `Not initialized`.
-- `plugly-reflect-memory stats` is a read-only inspection command, it never modifies the KB.
+- `plugly-memory stats` is a read-only inspection command, it never modifies the KB.
 
 ---
 
-## `plugly-reflect-memory critical-patterns`
+## `plugly-memory critical-patterns`
 
 Surface high-confidence, widely-applicable patterns from the KB.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory critical-patterns [OPTIONS]
+plugly-memory critical-patterns [OPTIONS]
 ```
 
 ### Flags
@@ -339,16 +339,16 @@ or `patterns`. Renders each match as a Rich panel showing title and `key_insight
 
 ```bash
 # All critical patterns across all languages and domains
-plugly-reflect-memory critical-patterns
+plugly-memory critical-patterns
 
 # Rust-specific patterns
-plugly-reflect-memory critical-patterns --language rust
+plugly-memory critical-patterns --language rust
 
 # Backend patterns
-plugly-reflect-memory critical-patterns --domain backend
+plugly-memory critical-patterns --domain backend
 
 # Combined filters
-plugly-reflect-memory critical-patterns --language python --domain async
+plugly-memory critical-patterns --language python --domain async
 ```
 
 ### Notes / gotchas
@@ -360,14 +360,14 @@ plugly-reflect-memory critical-patterns --language python --domain async
 
 ---
 
-## `plugly-reflect-memory generate-sidecars`
+## `plugly-memory generate-sidecars`
 
 Backfill missing `.entities.yaml` sidecars using heuristic extraction.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory generate-sidecars [OPTIONS]
+plugly-memory generate-sidecars [OPTIONS]
 ```
 
 ### Flags
@@ -392,37 +392,37 @@ Results:
   Skipped:   3
 ```
 
-After running, call `plugly-reflect-memory reindex` to incorporate the new entity data into the graph.
+After running, call `plugly-memory reindex` to incorporate the new entity data into the graph.
 
 ### Examples
 
 ```bash
 # Generate sidecars for documents that don't have one yet
-plugly-reflect-memory generate-sidecars
+plugly-memory generate-sidecars
 
 # Regenerate all sidecars from scratch
-plugly-reflect-memory generate-sidecars --force
+plugly-memory generate-sidecars --force
 
 # Then rebuild the graph to use the new sidecars
-plugly-reflect-memory reindex
+plugly-memory reindex
 ```
 
 ### Notes / gotchas
 
 - Very short or generic documents may yield zero entities. These are skipped (counted as "Skipped").
 - Existing sidecars are preserved unless `--force` is passed.
-- This does not modify the graph index, run `plugly-reflect-memory reindex` afterwards.
+- This does not modify the graph index, run `plugly-memory reindex` afterwards.
 
 ---
 
-## `plugly-reflect-memory metrics stats`
+## `plugly-memory metrics stats`
 
 Aggregate the recall-metrics JSONL log.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory metrics stats [OPTIONS]
+plugly-memory metrics stats [OPTIONS]
 ```
 
 `metrics` is a subcommand group. `stats` is currently its only sub-subcommand.
@@ -447,21 +447,21 @@ Two tables (or a JSON object with `--format json`):
 
 ```bash
 # Default: last 7 days as Rich table
-plugly-reflect-memory metrics stats
+plugly-memory metrics stats
 
 # Custom rolling window
-plugly-reflect-memory metrics stats --window-days 30
+plugly-memory metrics stats --window-days 30
 
 # Machine-readable JSON
-plugly-reflect-memory metrics stats --format json
+plugly-memory metrics stats --format json
 
 # Custom metrics file (e.g. a team-shared log)
-plugly-reflect-memory metrics stats --metrics-path /shared/metrics.jsonl
+plugly-memory metrics stats --metrics-path /shared/metrics.jsonl
 ```
 
 ### Notes / gotchas
 
-- The metrics file is written by `plugly-reflect-memory search` and `plugly-reflect-memory add` after each operation.
+- The metrics file is written by `plugly-memory search` and `plugly-memory add` after each operation.
   If it does not exist yet, the command prints empty tables.
 - The file rotates automatically at 10 MB (handled by `reflect_kb.metrics`). Historical data before
   the last rotation is not included.
@@ -469,14 +469,14 @@ plugly-reflect-memory metrics stats --metrics-path /shared/metrics.jsonl
 
 ---
 
-## `plugly-reflect-memory timeline`
+## `plugly-memory timeline`
 
-Show or drill into the plugly-reflect-memory statusline dashboard.
+Show or drill into the plugly-memory statusline dashboard.
 
 ### Synopsis
 
 ```
-plugly-reflect-memory timeline [OPTIONS]
+plugly-memory timeline [OPTIONS]
 ```
 
 ### Flags
@@ -491,10 +491,10 @@ plugly-reflect-memory timeline [OPTIONS]
 
 ```
 Live dashboard renders on your Claude Code statusline.
-Run `plugly-reflect-memory timeline --explain <ROW>` for drill-down. ROW = REC|MEM|ING|DRN|TOK|ERR|COM|AGT|all
+Run `plugly-memory timeline --explain <ROW>` for drill-down. ROW = REC|MEM|ING|DRN|TOK|ERR|COM|AGT|all
 ```
 
-**With `--explain ROW`:** delegates to the plugly-reflect-memory plugin's `reflect_timeline.sh` helper script,
+**With `--explain ROW`:** delegates to the plugly-memory plugin's `reflect_timeline.sh` helper script,
 discovered in this order:
 
 1. `$CLAUDE_PLUGIN_ROOT/scripts/reflect_timeline.sh`
@@ -523,24 +523,24 @@ The helper renders a plain-text drill-down for the requested row over the last 2
 
 ```bash
 # Print usage hint (no plugin invocation)
-plugly-reflect-memory timeline
+plugly-memory timeline
 
 # Drill into token usage for the last 2 hours
-plugly-reflect-memory timeline --explain TOK
+plugly-memory timeline --explain TOK
 
 # Full drill-down across all signals
-plugly-reflect-memory timeline --explain all
+plugly-memory timeline --explain all
 
 # Drill into error events
-plugly-reflect-memory timeline --explain ERR
+plugly-memory timeline --explain ERR
 ```
 
 ### Notes / gotchas
 
-- `plugly-reflect-memory timeline --explain` requires the plugly-reflect-memory plugin to be installed:
-  `claude plugin install plugly-reflect-memory@plugly-reflect-memory`. If the plugin is not found, the command
+- `plugly-memory timeline --explain` requires the plugly-memory plugin to be installed:
+  `claude plugin install plugly-memory@plugly-memory`. If the plugin is not found, the command
   prints an install hint and exits with a non-zero code.
 - The live dashboard itself is rendered by the plugin's statusline hook, not by this command.
-  `plugly-reflect-memory timeline` is the *drill-down* companion, it expands a single row.
+  `plugly-memory timeline` is the *drill-down* companion, it expands a single row.
 - `$CLAUDE_PLUGIN_ROOT` can be set to point at a development checkout of the plugin, which is
   useful when iterating on the timeline script itself.
