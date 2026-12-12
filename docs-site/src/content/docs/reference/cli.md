@@ -245,7 +245,7 @@ Show or drill into the statusline dashboard.
 |---|---|---|
 | `--explain ROW` | none | Drill-down for one row: `REC`, `MEM`, `ING`, `DRN`, `TOK`, `ERR`, `COM`, `AGT`, or `all`. |
 
-With no flag it prints a usage hint and exits 0. With `--explain` it shells out to the plugin's `reflect_timeline.sh`, found via `$CLAUDE_PLUGIN_ROOT/scripts/`, else the newest match under `~/.claude/plugins/cache/*/reflect/*/plugin/scripts/` (or the older `.../scripts/`). If none is found it prints `error: plugly-reflect-memory plugin not found.` and exits 1; otherwise it exits with the helper's code.
+With no flag it prints a usage hint and exits 0. With `--explain` it shells out to the plugin's `reflect_timeline.sh`, found via `$CLAUDE_PLUGIN_ROOT/scripts/`, else the newest match under `~/.claude/plugins/cache/*/*/*/plugin/scripts/` (or the older `.../scripts/`). If none is found it prints `error: plugly-reflect-memory plugin not found.` and exits 1; otherwise it exits with the helper's code.
 
 ## Integration commands
 

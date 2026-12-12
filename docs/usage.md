@@ -498,8 +498,10 @@ Run `plugly-reflect-memory timeline --explain <ROW>` for drill-down. ROW = REC|M
 discovered in this order:
 
 1. `$CLAUDE_PLUGIN_ROOT/scripts/reflect_timeline.sh`
-2. Highest-versioned path matching
-   `~/.claude/plugins/cache/*/reflect/*/plugin/scripts/reflect_timeline.sh`
+2. Newest path matching
+   `~/.claude/plugins/cache/*/*/*/plugin/scripts/reflect_timeline.sh`
+   (or `.../scripts/reflect_timeline.sh` in older caches), for both the legacy
+   `reflect` and the canonical plugin directory
 
 The helper renders a plain-text drill-down for the requested row over the last 2 hours.
 
