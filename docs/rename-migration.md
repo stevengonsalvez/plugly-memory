@@ -60,22 +60,34 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    ```
 
 5. Native Claude users install the replacement first, so a failed install
-   leaves the legacy plugin working, then retire the legacy registration:
+   leaves the legacy plugin working, then retire the legacy registration in
+   two blocks. Only one identity may own capture hooks.
+
+   Block A: install the replacement and disable every active legacy id.
+   Run each disable only if that id is installed
+   (`claude plugin list` shows it).
 
    ```bash
    claude plugin marketplace add stevengonsalvez/plugly-memory
    claude plugin install plugly-memory@plugly-memory
-   claude plugin disable reflect@ainb-reflect-memory   # only one identity owns capture hooks
-   # after a session confirms the new plugin works:
-   claude plugin uninstall reflect@ainb-reflect-memory
-   claude plugin uninstall plugly-memory@ainb-reflect-memory   # only if installed under the old marketplace name
+   claude plugin disable reflect@ainb-reflect-memory        # if installed
+   claude plugin disable plugly-memory@ainb-reflect-memory  # if installed
+   ```
+
+   Block B: after a fresh session confirms the new plugin works, uninstall
+   the legacy ids you disabled, then remove their marketplace.
+
+   ```bash
+   claude plugin uninstall reflect@ainb-reflect-memory        # if installed
+   claude plugin uninstall plugly-memory@ainb-reflect-memory  # if installed
    claude plugin marketplace remove ainb-reflect-memory
    ```
 
-   Roll back before the uninstall with
-   `claude plugin disable plugly-memory@plugly-memory && claude plugin enable reflect@ainb-reflect-memory`.
-   Once the legacy id is uninstalled it cannot be reinstalled from this repo
-   (the marketplace is now named `plugly-memory`), so verify first.
+   Roll back before block B: disable `plugly-memory@plugly-memory`, then
+   re-enable whichever legacy id you disabled in block A
+   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`, or both).
+   After block B the `@ainb-reflect-memory` ids cannot be reinstalled from this
+   repo (its marketplace is now named `plugly-memory`), so verify first.
    Account for other installed marketplace identities, such as ai-coder-rules,
    before enabling the replacement.
 6. Inspect the machine before changing adapter registration:
