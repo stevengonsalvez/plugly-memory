@@ -158,3 +158,29 @@ def test_skill_tier_threshold_defaults_and_alias_precedence(monkeypatch, legacy,
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
     assert hook.skill_tier_min_score() == expected
+
+
+def _stub(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("name", ["plugly-reflect-memory", "reflect"])
+def test_find_cli_falls_back_to_off_path_uv_tool_dir(resolver, monkeypatch, tmp_path, name):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert resolver.find_cli() is None
+    _stub(tmp_path / ".local/bin" / name)
+    assert resolver.find_cli() == str(tmp_path / ".local/bin" / name)
+
+
+def test_find_cli_prefers_path_then_canonical_name(resolver, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    on_path = tmp_path / "onpath"
+    _stub(on_path / "reflect")
+    _stub(tmp_path / ".local/bin/plugly-reflect-memory")
+    monkeypatch.setenv("PATH", str(on_path))
+    assert resolver.find_cli() == str(on_path / "reflect")
+    _stub(on_path / "plugly-reflect-memory")
+    assert resolver.find_cli() == str(on_path / "plugly-reflect-memory")

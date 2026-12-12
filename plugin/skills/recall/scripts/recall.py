@@ -59,9 +59,12 @@ if not _SHARED_SCRIPTS.is_dir():
     _SHARED_SCRIPTS = Path(__file__).resolve().parents[2] / "plugly-reflect-memory" / "scripts"
 sys.path.insert(0, str(_SHARED_SCRIPTS))
 try:
-    from identity_env import getenv
+    from identity_env import find_cli, getenv
 except ImportError:  # Broken legacy installs keep silent-fail behavior.
     getenv = os.environ.get
+
+    def find_cli():
+        return shutil.which("plugly-reflect-memory") or shutil.which("reflect")
 
 from temporal_extraction import (  # noqa: E402
     TemporalRange,
@@ -975,7 +978,7 @@ def find_learnings_cli() -> Path | None:
 
     Returns None if neither is found. Caller surfaces a graceful empty result.
     """
-    cli_on_path = shutil.which("plugly-reflect-memory") or shutil.which(REFLECT_CLI_NAME)
+    cli_on_path = find_cli()
     if cli_on_path:
         return Path(cli_on_path)
     if LEGACY_LEARNINGS_CLI.exists() and os.access(LEGACY_LEARNINGS_CLI, os.X_OK):

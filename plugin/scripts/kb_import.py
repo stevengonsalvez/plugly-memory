@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -160,7 +159,10 @@ def _validate_archive(tar: tarfile.TarFile, manifest: dict) -> None:
 
 def _reindex(learnings_home: Path) -> bool:
     """Rebuild GraphRAG/vector index via the reflect CLI. Best-effort."""
-    cli = shutil.which("plugly-reflect-memory") or shutil.which("reflect")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from identity_env import find_cli
+
+    cli = find_cli()
     if not cli:
         print("reindex skipped: 'reflect' CLI not on PATH", file=sys.stderr)
         return False

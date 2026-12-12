@@ -7,11 +7,14 @@ Keep this stdlib-only file identical to the standalone plugin copy.
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TypeVar
 
 LEGACY_PREFIX = "REFLECT_"
 CANONICAL_PREFIX = "PLUGLY_REFLECT_MEMORY_"
+CLI_NAMES = ("plugly-reflect-memory", "reflect")  # canonical first, then legacy
 _Default = TypeVar("_Default")
 
 
@@ -29,6 +32,23 @@ def getenv(name: str, default: _Default = None, *, environ: Mapping[str, str] | 
     if canonical in source:
         return source[canonical]
     return source.get(name, default)
+
+
+def find_cli() -> str | None:
+    """Locate the engine executable: PATH first, then the off-PATH uv tool dir.
+
+    Hooks run with a minimal PATH, so an install in ~/.local/bin (canonical or
+    legacy name) is invisible to shutil.which alone.
+    """
+    for name in CLI_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in CLI_NAMES:
+        candidate = Path.home() / ".local" / "bin" / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:

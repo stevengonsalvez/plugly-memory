@@ -99,7 +99,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
-from identity_env import getenv
+from identity_env import find_cli, getenv
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -457,10 +457,9 @@ def dedup_threshold() -> float:
 
 
 def _find_reflect_cli() -> Optional[str]:
-    """C1: locate the reflect-kb CLI on $PATH (canonical `uv tool install`).
+    """C1: locate the engine CLI (PATH, then ~/.local/bin; canonical or legacy name).
     None when absent — the probe fail-opens and the CREATE proceeds."""
-    import shutil
-    return shutil.which("plugly-reflect-memory") or shutil.which("reflect")
+    return find_cli()
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
