@@ -283,3 +283,17 @@ def test_invalid_model_json_from_main_reports_error(tmp_path):
         timeout=30, claude_bin=_claude_stub(tmp_path, bad),
         reflect_bin=_reflect_stub(tmp_path, tmp_path / "l"), cwd=str(tmp_path))
     assert summary["retryable_failure"] > 0
+
+
+def test_default_reflect_bin_finds_a_legacy_install_off_path(tmp_path, monkeypatch):
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    legacy = bin_dir / "reflect"
+    legacy.write_text("#!/bin/sh\nexit 0\n")
+    legacy.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/nonexistent")
+    args = drain_extract._build_parser().parse_args(["--slice", "s.json"])
+    assert args.reflect_bin == str(legacy)
+    explicit = drain_extract._build_parser().parse_args(["--slice", "s.json", "--reflect-bin", "/opt/custom"])
+    assert explicit.reflect_bin == "/opt/custom"      # the override still wins

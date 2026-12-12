@@ -1,0 +1,198 @@
+"""Resolve product environment aliases without mutating process state.
+
+Explicit PLUGLY_MEMORY_* values win, including empty strings. Legacy
+REFLECT_* settings remain readable, and storage paths retain existing defaults.
+Keep this stdlib-only file identical to the standalone plugin copy.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TypeVar
+
+LEGACY_PREFIX = "REFLECT_"
+CANONICAL_PREFIX = "PLUGLY_MEMORY_"
+CLI_NAMES = ("plugly-memory", "reflect")  # canonical first, then legacy
+INSTALL_SOURCE = "git+https://github.com/stevengonsalvez/plugly-memory.git"  # not on PyPI
+PLUGIN_NAMES = CLI_NAMES                    # the plugin carries the same two identities
+_Default = TypeVar("_Default")
+
+
+def canonical_name(name: str) -> str:
+    """Return canonical alias, leaving unrelated environment names unchanged."""
+    if name.startswith(LEGACY_PREFIX):
+        return CANONICAL_PREFIX + name[len(LEGACY_PREFIX):]
+    return name
+
+
+def getenv(name: str, default: _Default = None, *, environ: Mapping[str, str] | None = None) -> str | _Default:
+    """Read current environment on every call; canonical presence wins."""
+    source = os.environ if environ is None else environ
+    canonical = canonical_name(name)
+    if canonical in source:
+        return source[canonical]
+    return source.get(name, default)
+
+
+def find_cli() -> str | None:
+    """Locate the engine executable: PATH first, then the off-PATH uv tool dir.
+
+    Hooks run with a minimal PATH, so an install in ~/.local/bin (canonical or
+    legacy name) is invisible to shutil.which alone.
+    """
+    for name in CLI_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in CLI_NAMES:
+        candidate = Path.home() / ".local" / "bin" / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    # Not found: if an in-place upgrade left reflect-kb and plugly-memory fighting over
+    # the same files, say how to repair it instead of failing silently.
+    hint = launcher_failure_hint()
+    if hint:
+        import sys
+
+        print(f"plugly-memory: {hint}", file=sys.stderr)
+    return None
+
+
+def _enabled(plugin_id: str, config: Path, projects: list[Path]) -> bool:
+    """Effective enablement: user settings, then project, then local; the last explicit bool wins.
+
+    ``projects`` holds every project directory that applies (the install's own
+    project and the current workspace), so a project or local ``false`` overrides
+    a user ``true``.
+    """
+    files = [config / "settings.json"]
+    files += [project / ".claude" / "settings.json" for project in projects]
+    files += [project / ".claude" / "settings.local.json" for project in projects]
+    state = None
+    for settings in files:
+        try:
+            value = json.loads(settings.read_text(encoding="utf-8")).get("enabledPlugins", {}).get(plugin_id)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(value, bool):
+            state = value
+    return state is True
+
+
+def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLike | None = None) -> list[str]:
+    """Install directories of an enabled, in-scope plugly-memory or legacy reflect plugin.
+
+    Resolved from Claude's plugin registry, so any marketplace and either identity
+    counts, but a disabled install, an install scoped to another project, or a
+    different plugin that ships the same file never does. Only when NO registry
+    file exists at all (nothing can be verified) do cache directories named after
+    one of the two identities (``cache/<marketplace>/<plugin>/<version>``) count.
+    A registry that exists but cannot be read yields nothing.
+    """
+    source = os.environ if environ is None else environ
+    config = Path(source.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    here = Path(cwd if cwd is not None else os.getcwd()).resolve()
+    workspace = Path(source.get("CLAUDE_PROJECT_DIR") or here).resolve()
+    registry = config / "plugins" / "installed_plugins.json"
+    if not registry.exists():
+        cache = config / "plugins" / "cache"
+        return [str(path) for name in PLUGIN_NAMES for path in sorted(cache.glob(f"*/{name}/*")) if path.is_dir()]
+    roots: list[str] = []
+    try:
+        plugins = json.loads(registry.read_text(encoding="utf-8"))["plugins"]
+        for plugin_id, entries in plugins.items():
+            if plugin_id.split("@")[0] not in PLUGIN_NAMES:
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) or not entry.get("installPath"):
+                    continue
+                projects = [workspace]
+                if entry.get("scope") in ("project", "local"):
+                    project = Path(entry.get("projectPath") or "/nonexistent").resolve()
+                    if project != here and project not in here.parents:
+                        continue                      # installed for another project
+                    if project != workspace:
+                        projects.insert(0, project)
+                if _enabled(plugin_id, config, projects):
+                    roots.append(str(entry["installPath"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return roots
+
+
+def distribution_conflict(path: list[str] | None = None, package_importable: bool | None = None) -> str | None:
+    """A repair command when the old reflect-kb wheel and plugly-memory both claim reflect_kb.
+
+    pip can install plugly-memory and then remove the old reflect-kb 0.3 by its own
+    file list, deleting files the engine just wrote. The bridge (which ships no
+    files) is not a conflict. Returns None when the install is healthy.
+    """
+    import importlib.util
+    from importlib import metadata
+
+    repair = (f"in the affected environment run pip uninstall reflect-kb, then "
+              f"pip install --force-reinstall '{INSTALL_SOURCE}' "
+              f"(uv tool users: uv tool uninstall reflect-kb, then uv tool install --force '{INSTALL_SOURCE}')")
+    engine = reflect = None
+    # path=None would search nothing; omit it to scan the interpreter's own sys.path.
+    for dist in metadata.distributions(**({} if path is None else {"path": path})):
+        name = (dist.metadata["Name"] or "").lower().replace("_", "-")
+        if name == "plugly-memory":
+            engine = dist
+        elif name == "reflect-kb":
+            reflect = dist
+    if engine is None:
+        return None
+    if package_importable is None:
+        package_importable = path is not None or importlib.util.find_spec("reflect_kb") is not None
+    if not package_importable:
+        return f"plugly-memory is installed but 'import reflect_kb' fails: {repair}"
+    if reflect is not None and any(str(f).replace("\\", "/").startswith("reflect_kb/") for f in (reflect.files or [])):
+        return f"reflect-kb and plugly-memory both claim reflect_kb: {repair}"
+    return None
+
+
+def launcher_failure_hint() -> str | None:
+    """Repair hint to print when the selected launcher exits non-zero, else None."""
+    try:
+        return distribution_conflict()
+    except Exception:  # noqa: BLE001  never let a diagnostic break a hook
+        return None
+
+
+def subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy environment and expose both spellings to older child processes."""
+    source = os.environ if environ is None else environ
+    resolved = dict(source)
+    for name, value in source.items():
+        if name.startswith(LEGACY_PREFIX):
+            resolved.setdefault(canonical_name(name), value)
+    for name, value in tuple(resolved.items()):
+        if name.startswith(CANONICAL_PREFIX):
+            resolved[LEGACY_PREFIX + name[len(CANONICAL_PREFIX):]] = value
+    return resolved
+
+
+if __name__ == "__main__":
+    import argparse
+    import re
+    import shlex
+
+    parser = argparse.ArgumentParser(description="Export compatible product environment names")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--shell", action="store_true")
+    group.add_argument("--plugin-roots", action="store_true", help="print active plugin install directories")
+    group.add_argument("--distribution-conflict", action="store_true", help="print the repair hint, if any")
+    args = parser.parse_args()
+    if args.plugin_roots:
+        print("\n".join(plugin_roots()))
+        raise SystemExit(0)
+    if args.distribution_conflict:
+        print(launcher_failure_hint() or "")
+        raise SystemExit(0)
+    for key, value in sorted(subprocess_env().items()):
+        if key.startswith((LEGACY_PREFIX, CANONICAL_PREFIX)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            print(f"export {key}={shlex.quote(value)}")

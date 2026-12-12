@@ -1,5 +1,5 @@
 ---
-name: reflect:cost
+name: plugly-memory:cost
 description: |
   Report reflect drain spend over a time window — tokens split by cached
   (cache_read), uncached writes (cache_creation), and io (input+output), with a
@@ -12,7 +12,7 @@ description: |
 version: "4.1.0"
 user-invocable: true
 triggers:
-  - reflect:cost
+  - plugly-memory:cost
   - reflect cost
   - reflection cost
   - cost of reflection
@@ -23,7 +23,7 @@ allowed-tools:
   - Bash
 ---
 
-# /reflect:cost — Drain spend report
+# /plugly-memory:cost : Drain spend report
 
 Shows what the reflect background drainer is spending: token volume split into
 **cached** (cheap reuse), **uncached writes** (expensive cache_creation), and
@@ -67,7 +67,7 @@ WINDOW="1d"   # ← substitute from the table above
 COST_PY=""
 for cand in \
   "${CLAUDE_PLUGIN_ROOT:-}/plugin/scripts/reflect_cost.py" \
-  $(ls -t "$HOME"/.claude/plugins/cache/*/reflect/*/plugin/scripts/reflect_cost.py "$HOME"/.claude/plugins/cache/*/reflect/*/scripts/reflect_cost.py 2>/dev/null); do
+  $(ls -t "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/plugin/scripts/reflect_cost.py "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/scripts/reflect_cost.py 2>/dev/null); do
   if [ -n "$cand" ] && [ -f "$cand" ]; then COST_PY="$cand"; break; fi
 done
 if [ -z "$COST_PY" ]; then

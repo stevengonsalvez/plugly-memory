@@ -433,7 +433,17 @@ def run(*, slice_path: str, transcript: str, session_id: str, model: str,
     return summary
 
 
-def main() -> int:
+def _default_reflect_bin() -> str:
+    """The installed engine CLI under either name, on PATH or in ~/.local/bin."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from identity_env import find_cli
+    except ImportError:
+        return "plugly-memory"
+    return find_cli() or "plugly-memory"
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="single-shot extraction drain writer")
     ap.add_argument("--slice", required=True, help="prepared slice path")
     ap.add_argument("--transcript", default="", help="source transcript path")
@@ -441,9 +451,13 @@ def main() -> int:
     ap.add_argument("--model", default=_DEFAULT_MODEL)
     ap.add_argument("--timeout", type=int, default=_DEFAULT_TIMEOUT)
     ap.add_argument("--claude-bin", default="claude")
-    ap.add_argument("--reflect-bin", default="reflect")
+    ap.add_argument("--reflect-bin", default=_default_reflect_bin())
     ap.add_argument("--cwd", default=str(Path.home()))
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
     try:
         summary = run(slice_path=args.slice, transcript=args.transcript,
                       session_id=args.session_id, model=args.model,

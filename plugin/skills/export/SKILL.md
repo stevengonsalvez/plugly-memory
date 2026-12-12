@@ -1,5 +1,5 @@
 ---
-name: reflect:export
+name: plugly-memory:export
 description: |
   Export or import the reflect knowledge base as a deterministic,
   git-friendly tarball — the learnings markdown corpus plus the reflect.db
@@ -10,7 +10,7 @@ description: |
 version: "1.0.0"
 user-invocable: true
 triggers:
-  - reflect:export
+  - plugly-memory:export
   - reflect export
   - reflect import
   - export knowledge base
@@ -22,7 +22,7 @@ allowed-tools:
   - Bash
 ---
 
-# /reflect:export — Knowledge-base snapshot (export / import)
+# /plugly-memory:export : Knowledge-base snapshot (export / import)
 
 Snapshots the reflect knowledge base — the `~/.learnings` markdown corpus plus
 the `reflect.db` rows — into a single deterministic, git-friendly tarball, and
@@ -46,7 +46,7 @@ running plugin, else the newest cached version):
 EXPORT_PY=""
 for cand in \
   "${CLAUDE_PLUGIN_ROOT:-}/plugin/scripts/kb_export.py" \
-  $(ls -t "$HOME"/.claude/plugins/cache/*/reflect/*/plugin/scripts/kb_export.py "$HOME"/.claude/plugins/cache/*/reflect/*/scripts/kb_export.py 2>/dev/null); do
+  $(ls -t "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/plugin/scripts/kb_export.py "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/scripts/kb_export.py 2>/dev/null); do
   if [ -n "$cand" ] && [ -f "$cand" ]; then EXPORT_PY="$cand"; break; fi
 done
 if [ -z "$EXPORT_PY" ]; then
