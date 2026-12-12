@@ -448,6 +448,48 @@ def test_windows_falls_back_to_taskkill_when_the_job_cannot_be_assigned(monkeypa
     assert ["taskkill", "/F", "/T", "/PID", "4244"] in seen
 
 
+def _windows_lock(monkeypatch, error):
+    from reflect_kb import _filelock
+
+    class FakeMsvcrt:
+        LK_LOCK, LK_NBLCK, LK_UNLCK = 1, 2, 0
+        attempts = 0
+
+        @classmethod
+        def locking(cls, fd, mode, nbytes):
+            cls.attempts += 1
+            if error is not None:
+                raise OSError(error, "simulated")
+
+    class Handle:
+        def seek(self, n): pass
+        def fileno(self): return 3
+
+    monkeypatch.setattr(_filelock, "fcntl", None)
+    monkeypatch.setattr(_filelock, "msvcrt", FakeMsvcrt)
+    monkeypatch.setattr(_filelock.time, "sleep", lambda s: None)
+    return _filelock, FakeMsvcrt, Handle()
+
+
+def test_windows_lock_treats_only_contention_as_held(monkeypatch):
+    import errno
+
+    filelock, _, handle = _windows_lock(monkeypatch, errno.EACCES)
+    with pytest.raises(BlockingIOError):
+        filelock.lock(handle, blocking=False)                       # held: the caller can report it
+
+
+def test_windows_lock_raises_every_other_error_instead_of_spinning(monkeypatch):
+    import errno
+
+    filelock, fake, handle = _windows_lock(monkeypatch, errno.EBADF)
+    for blocking in (False, True):
+        with pytest.raises(OSError) as raised:
+            filelock.lock(handle, blocking=blocking)
+        assert raised.value.errno == errno.EBADF and not isinstance(raised.value, BlockingIOError)
+    assert fake.attempts == 2                                       # no retry loop on a bug
+
+
 def _record_dir_syncs(monkeypatch):
     events = []
     real = migration._fsync_dir
