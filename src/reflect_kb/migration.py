@@ -225,7 +225,7 @@ def _kernel32():
 
 
 def _resume_process(process: subprocess.Popen) -> None:
-    """Resume the suspended adapter (every thread) through ntdll; raise if that fails."""
+    """Resume the suspended adapter; Popen exposes no thread handle, so use NtResumeProcess on the process handle."""
     import ctypes
     from ctypes import wintypes
 

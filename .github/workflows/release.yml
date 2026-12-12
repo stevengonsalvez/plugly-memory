@@ -179,10 +179,7 @@ jobs:
           jq --arg name "$NAME" --arg old "$LEGACY_PLUGIN_NAME" \
              --arg repo "$PLUGIN_SOURCE_REPO" --arg ref "$TAG" --argjson force "$FORCE_PIN" '
             ([.plugins[] | select(.name == $name or .name == $old)]) as $managed |
-            # SemVer 2.0 precedence: build metadata ignored, a prerelease sorts below its release,
-            # numeric identifiers below alphanumeric ones, a shorter prefix below a longer one.
-            # Numbers compare as [digit count, digits] (no float conversion: jq numbers are binary64
-            # and lose precision past 2^53); leading zeros are dropped first.
+            # SemVer 2.0 precedence; numbers compare as [digit count, digits] (jq binary64 loses precision past 2^53).
             def num: if test("^[0-9]+$") then sub("^0+(?=[0-9])"; "") | [length, .] else [1, "0"] end;
             def v: ltrimstr("v") | split("+")[0] | split("-") as $p
                    | (($p[0] | split(".") | map(num)) + [[1, "0"], [1, "0"], [1, "0"]] | .[:3])
