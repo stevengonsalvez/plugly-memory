@@ -1,8 +1,8 @@
 """Release-time marketplace pinning, exercised without touching a remote marketplace."""
-from pathlib import Path
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
