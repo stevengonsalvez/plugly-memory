@@ -295,6 +295,11 @@ def _exec_line(python):
     return "'''exec' \"" + str(python) + "\" \"$0\" \"$@\""
 
 
+def _expected(reply, python, resolver):
+    """What the fake interpreter prints when run as `<python> -I <identity script> --distribution-conflict`."""
+    return f"{reply} {python} -I {Path(resolver.__file__).resolve()} --distribution-conflict"
+
+
 @pytest.fixture
 def own_view(resolver, monkeypatch):
     monkeypatch.setattr(resolver, "distribution_conflict", lambda *a, **k: "this interpreter's view")
@@ -305,8 +310,7 @@ def test_the_hint_inspects_the_launchers_own_environment(resolver, own_view, tmp
     python = _fake_python(tmp_path / "tool" / "bin" / "python3", "tool")
     launcher = _launcher(tmp_path / "plugly-memory", f"#!{python}", "print('x')")
     hint = resolver.launcher_failure_hint(launcher)
-    assert hint.startswith(f"tool {python} -I ")                        # isolated, by the launcher's own path
-    assert hint.endswith("--distribution-conflict")
+    assert hint == _expected("tool", python, resolver)                  # isolated, by the launcher's own path
     assert resolver.launcher_failure_hint() == "this interpreter's view"       # no launcher: this environment
     binary = tmp_path / "native"
     binary.write_bytes(b"\x7fELF")
@@ -316,23 +320,28 @@ def test_the_hint_inspects_the_launchers_own_environment(resolver, own_view, tmp
 
 
 @posix_only
-@pytest.mark.parametrize("shebang, flags", [
-    ("#!/usr/bin/env python3", ""),
-    ("#!/usr/bin/env -S python3 -X utf8", "-X utf8 "),
-])
-def test_an_env_shebang_finds_the_interpreter_on_path_and_keeps_its_flags(
-        resolver, own_view, monkeypatch, tmp_path, shebang, flags):
+def test_an_env_shebang_with_one_python_name_finds_it_on_path(resolver, own_view, monkeypatch, tmp_path):
     python = _fake_python(tmp_path / "bin" / "python3", "env")
     monkeypatch.setenv("PATH", f"{python.parent}{os.pathsep}{os.environ['PATH']}")
-    launcher = _launcher(tmp_path / "plugly-memory", shebang, "print('x')")
-    assert resolver.launcher_failure_hint(launcher).startswith(f"env {python} {flags}-I ")
+    launcher = _launcher(tmp_path / "plugly-memory", "#!/usr/bin/env python3", "print('x')")
+    assert resolver.launcher_failure_hint(launcher) == _expected("env", python, resolver)
+
+
+@posix_only
+def test_launcher_interpreter_arguments_are_never_used(resolver, own_view, tmp_path):
+    python = _fake_python(tmp_path / "tool" / "python3", "tool")
+    launcher = _launcher(tmp_path / "plugly-memory", f"#!{python} -X utf8 -E", "print('x')")
+    assert resolver.launcher_failure_hint(launcher) == _expected("tool", python, resolver)
 
 
 @posix_only
 def test_a_pip_or_uv_shell_launcher_is_read_from_its_exec_line(resolver, own_view, tmp_path):
     python = _fake_python(tmp_path / "venv" / "bin" / "python3.12", "venv")
     launcher = _launcher(tmp_path / "plugly-memory", "#!/bin/sh", _exec_line(python), "' '''", "import sys")
-    assert resolver.launcher_failure_hint(launcher).startswith(f"venv {python} -I ")
+    assert resolver.launcher_failure_hint(launcher) == _expected("venv", python, resolver)
+
+
+UV_RELOCATABLE = "'''exec' \"$(dirname -- \"$(realpath -- \"$0\")\")\"/'python3' \"$0\" \"$@\""
 
 
 @posix_only
@@ -340,9 +349,18 @@ def test_a_pip_or_uv_shell_launcher_is_read_from_its_exec_line(resolver, own_vie
     ("#!/bin/sh", "exec something-else"),                      # a plain shell script: no interpreter to find
     ("#!/bin/bash", "echo hi"),
     ("#!/usr/bin/env node", "console.log(1)"),                 # not python
-    ("#!/bin/sh", _exec_line("/nonexistent/python3")),         # points nowhere
+    ("#!/usr/bin/env -S python3 -X utf8", "x"),                # anything but one python name after env
+    ("#!/usr/bin/env PYTHONPATH=/x python3", "x"),
+    ("#!/usr/bin/env -S python3", "x"),
+    ("#!/bin/sh", "EXEC:/nonexistent/python3"),                # points nowhere
+    ("#!/bin/bash", "EXEC"),                                   # the exec line only counts under /bin/sh
+    ("#!/bin/sh", "# comment", "EXEC"),                        # and only on line 2
+    ("#!/bin/sh", UV_RELOCATABLE),                             # uv's relocatable form
 ])
-def test_a_launcher_without_a_python_interpreter_falls_back_to_this_environment(resolver, own_view, tmp_path, lines):
+def test_a_launcher_without_a_plain_python_interpreter_falls_back_to_this_environment(
+        resolver, own_view, tmp_path, lines):
+    python = _fake_python(tmp_path / "venv" / "bin" / "python3", "venv")
+    lines = tuple(_exec_line(line[5:] or python) if line.startswith("EXEC") else line for line in lines)
     assert resolver.launcher_failure_hint(_launcher(tmp_path / "launcher", *lines)) == "this interpreter's view"
 
 
