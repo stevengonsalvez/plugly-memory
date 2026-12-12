@@ -66,7 +66,7 @@ fi
 # Refresh owned wrappers after plugin relocation without chaining ourselves.
 CHAIN_CALL=""
 if [ -f "$TARGET" ] && grep -qF "$MARKER" "$TARGET" 2>/dev/null; then
-  echo "plugly-reflect-memory SG2: refreshing managed wrapper in $HOOKS_DIR"
+  echo "plugly-memory SG2: refreshing managed wrapper in $HOOKS_DIR"
 elif [ -e "$TARGET" ]; then
   # Preserve a developer's existing hook only on first installation.
   if [ -e "$CHAINED" ]; then
@@ -75,7 +75,7 @@ elif [ -e "$TARGET" ]; then
   fi
   mv "$TARGET" "$CHAINED"
   chmod +x "$CHAINED" 2>/dev/null || true
-  echo "plugly-reflect-memory SG2: chained existing post-commit hook"
+  echo "plugly-memory SG2: chained existing post-commit hook"
 fi
 if [ -f "$CHAINED" ]; then
   CHAIN_CALL='[ -x "$(dirname "$0")/post-commit.reflect-chained" ] && "$(dirname "$0")/post-commit.reflect-chained" "$@"'
@@ -87,7 +87,7 @@ $MARKER
 # Managed by reflect install_post_commit.sh , edits will be overwritten on
 # re-install. To remove: $HOOK_DIR/install_post_commit.sh --uninstall
 $CHAIN_CALL
-PLUGLY_REFLECT_MEMORY_SCRIPTS_DIR="$SCRIPTS_DIR" REFLECT_SCRIPTS_DIR="$SCRIPTS_DIR" "$REAL_HOOK" "\$@" || true
+PLUGLY_MEMORY_SCRIPTS_DIR="$SCRIPTS_DIR" REFLECT_SCRIPTS_DIR="$SCRIPTS_DIR" "$REAL_HOOK" "\$@" || true
 $END_MARKER
 EOF
 chmod +x "$TARGET"

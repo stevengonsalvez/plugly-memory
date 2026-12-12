@@ -10,8 +10,8 @@ deploy the reflect skill content plus a pair of ``shim/`` scripts into
 Deployed layout::
 
     plugin/skills/<name>/{hooks,scripts,...}/  → ~/.hermes/skills/<name>/...
-    plugin/reflect.toml                        → ~/.hermes/skills/plugly-reflect-memory/reflect.toml
-    plugin/adapters/hermes/shim/               → ~/.hermes/skills/plugly-reflect-memory/shim/
+    plugin/reflect.toml                        → ~/.hermes/skills/plugly-memory/reflect.toml
+    plugin/adapters/hermes/shim/               → ~/.hermes/skills/plugly-memory/shim/
 
 The shims call the deployed ``recall.py`` (shadow recall / capture enqueue);
 the fleet-lambda side switches modes via ``FLEET_MEMORY_BACKEND``. Unlike
@@ -48,7 +48,7 @@ from base import (  # noqa: E402
     run_cli,
 )
 
-POINTER_MANAGED_BY = "plugly-reflect-memory/adapters/hermes"
+POINTER_MANAGED_BY = "plugly-memory/adapters/hermes"
 HARNESS_DIR = ".hermes"
 
 # Skill subdirectories synced verbatim alongside each SKILL.md so the shim's
@@ -95,8 +95,8 @@ class HermesAdapter(AdapterBase):
         text = _inject_managed_by(text, self.POINTER_MANAGED_BY)
         if dst is not None:
             text = text.replace(
-                "${CLAUDE_PLUGIN_ROOT}/plugin/skills/plugly-reflect-memory/SKILL.md",
-                str(dst.parents[1] / "plugly-reflect-memory" / "SKILL.md"),
+                "${CLAUDE_PLUGIN_ROOT}/plugin/skills/plugly-memory/SKILL.md",
+                str(dst.parents[1] / "plugly-memory" / "SKILL.md"),
             )
         return text
 
@@ -119,7 +119,7 @@ class HermesAdapter(AdapterBase):
                 if src_sub.is_dir():
                     subdir_syncs.append((src_sub, dst_skill_dir / subdir))
 
-        reflect_umbrella = plan.target_harness_dir / "skills" / "plugly-reflect-memory"
+        reflect_umbrella = plan.target_harness_dir / "skills" / "plugly-memory"
 
         # Plugin-root single files (reflect.toml) land under the reflect skill.
         root_file_copies: list[tuple[Path, Path]] = []
@@ -186,7 +186,7 @@ class HermesAdapter(AdapterBase):
         wholly adapter-owned, so it is safe to remove them outright.
         """
         actions: list[str] = []
-        reflect_umbrella = home / self.HARNESS_DIR / "skills" / "plugly-reflect-memory"
+        reflect_umbrella = home / self.HARNESS_DIR / "skills" / "plugly-memory"
 
         shim_dir = reflect_umbrella / "shim"
         if shim_dir.is_dir():

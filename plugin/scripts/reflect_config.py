@@ -177,10 +177,10 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     },
     "indexers": {
         "graphrag": {
-            # Canonical CLI is `plugly-reflect-memory`. Bare name is resolved
-            # through $PATH so any install location (`uv tool install plugly-reflect-memory`,
+            # Canonical CLI is `plugly-memory`. Bare name is resolved
+            # through $PATH so any install location (`uv tool install plugly-memory`,
             # homebrew, etc.) works without per-machine overrides.
-            "cli_path": "plugly-reflect-memory",
+            "cli_path": "plugly-memory",
             "auto_sidecar": True,
         },
     },

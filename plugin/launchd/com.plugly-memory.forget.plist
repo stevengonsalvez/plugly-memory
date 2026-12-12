@@ -9,15 +9,15 @@
 
   INSTALL (replace {{PLUGIN_ROOT}}):
     sed "s|{{PLUGIN_ROOT}}|$HOME/.claude/.../reflect|g" \
-      com.plugly-reflect-memory.forget.plist > ~/Library/LaunchAgents/com.plugly-reflect-memory.forget.plist
-    launchctl load ~/Library/LaunchAgents/com.plugly-reflect-memory.forget.plist
+      com.plugly-memory.forget.plist > ~/Library/LaunchAgents/com.plugly-memory.forget.plist
+    launchctl load ~/Library/LaunchAgents/com.plugly-memory.forget.plist
   UNINSTALL:
-    launchctl unload ~/Library/LaunchAgents/com.plugly-reflect-memory.forget.plist
+    launchctl unload ~/Library/LaunchAgents/com.plugly-memory.forget.plist
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.plugly-reflect-memory.forget</string>
+    <string>com.plugly-memory.forget</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/env</string>
@@ -29,8 +29,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>/tmp/plugly-reflect-memory-forget-launchd.out</string>
+    <string>/tmp/plugly-memory-forget-launchd.out</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/plugly-reflect-memory-forget-launchd.err</string>
+    <string>/tmp/plugly-memory-forget-launchd.err</string>
 </dict>
 </plist>

@@ -12,7 +12,7 @@ sys.path.insert(0, str(PLUGIN / "scripts"))
 import reflect_gate
 
 
-@pytest.mark.parametrize("name", ["reflect", "plugly-reflect-memory"])
+@pytest.mark.parametrize("name", ["reflect", "plugly-memory"])
 def test_both_skill_identities_suppress_recursive_capture(tmp_path, name):
     transcript = tmp_path / "session.jsonl"
     transcript.write_text(json.dumps({"message": {
@@ -25,9 +25,9 @@ def test_both_skill_identities_suppress_recursive_capture(tmp_path, name):
 def test_canonical_kill_switch_precedes_legacy(tmp_path, hook):
     state = tmp_path / "state"
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("REFLECT_", "PLUGLY_REFLECT_MEMORY_"))}
+           if not k.startswith(("REFLECT_", "PLUGLY_MEMORY_"))}
     env.update(HOME=str(tmp_path), REFLECT_DISABLED="0",
-               PLUGLY_REFLECT_MEMORY_DISABLED="1", PLUGLY_REFLECT_MEMORY_STATE_DIR=str(state))
+               PLUGLY_MEMORY_DISABLED="1", PLUGLY_MEMORY_STATE_DIR=str(state))
     result = subprocess.run(["bash", str(PLUGIN / "hooks" / hook)], env=env,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
@@ -40,9 +40,9 @@ def test_canonical_state_overrides_legacy_for_python_producer(tmp_path):
     transcript = tmp_path / "session.jsonl"
     transcript.write_text(json.dumps({"message": {"role": "user", "content": "No, never use var here. The root cause was a missing index."}}) + "\n")
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("REFLECT_", "PLUGLY_REFLECT_MEMORY_"))}
+           if not k.startswith(("REFLECT_", "PLUGLY_MEMORY_"))}
     env.update(HOME=str(tmp_path), REFLECT_STATE_DIR=str(old),
-               PLUGLY_REFLECT_MEMORY_STATE_DIR=str(state), PLUGLY_REFLECT_MEMORY_AUTO_REFLECT="1")
+               PLUGLY_MEMORY_STATE_DIR=str(state), PLUGLY_MEMORY_AUTO_REFLECT="1")
     result = subprocess.run([sys.executable, str(PLUGIN / "hooks" / "stop_reflect.py")],
         input=json.dumps({"session_id": "rename-proof", "transcript_path": str(transcript), "cwd": str(tmp_path)}),
         env=env, capture_output=True, text=True, timeout=15)
@@ -54,11 +54,11 @@ def test_canonical_state_overrides_legacy_for_python_producer(tmp_path):
 
 def test_legacy_skill_alias_resolves_sibling_under_both_plugin_roots():
     alias = (PLUGIN / "skills" / "reflect" / "SKILL.md").read_text()
-    assert "../plugly-reflect-memory/SKILL.md" in alias
+    assert "../plugly-memory/SKILL.md" in alias
     assert "${CLAUDE_PLUGIN_ROOT}/plugin" not in alias
     for root in (PLUGIN, PLUGIN.parent):
         skill_root = root / "skills" if (root / "skills").is_dir() else root / "plugin" / "skills"
-        assert (skill_root / "reflect" / ".." / "plugly-reflect-memory" / "SKILL.md").is_file()
+        assert (skill_root / "reflect" / ".." / "plugly-memory" / "SKILL.md").is_file()
 
 
 def test_git_wrapper_refreshes_owned_paths_without_rechaining(tmp_path):
@@ -82,7 +82,7 @@ def test_git_wrapper_refreshes_owned_paths_without_rechaining(tmp_path):
     assert str(tmp_path / "new-plugin" / "hooks" / "post_commit.sh") in wrapper
     assert str(tmp_path / "old-plugin") not in wrapper
     assert (hooks / "post-commit.reflect-chained").read_text() == original
-    assert "PLUGLY_REFLECT_MEMORY_SCRIPTS_DIR=" in wrapper
+    assert "PLUGLY_MEMORY_SCRIPTS_DIR=" in wrapper
 
 
 def test_drain_finds_legacy_cli_installed_off_path(tmp_path):

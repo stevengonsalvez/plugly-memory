@@ -1,6 +1,6 @@
 """Resolve product environment aliases without mutating process state.
 
-Explicit PLUGLY_REFLECT_MEMORY_* values win, including empty strings. Legacy
+Explicit PLUGLY_MEMORY_* values win, including empty strings. Legacy
 REFLECT_* settings remain readable, and storage paths retain existing defaults.
 Keep this stdlib-only file identical to the standalone plugin copy.
 """
@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import TypeVar
 
 LEGACY_PREFIX = "REFLECT_"
-CANONICAL_PREFIX = "PLUGLY_REFLECT_MEMORY_"
-CLI_NAMES = ("plugly-reflect-memory", "reflect")  # canonical first, then legacy
+CANONICAL_PREFIX = "PLUGLY_MEMORY_"
+CLI_NAMES = ("plugly-memory", "reflect")  # canonical first, then legacy
 _Default = TypeVar("_Default")
 
 

@@ -1,5 +1,5 @@
 ---
-name: plugly-reflect-memory
+name: plugly-memory
 description: |
   Full conversation scan for self-improvement. Detects behavioral corrections and
   knowledge signals, classifies them, proposes agent updates and knowledge notes
@@ -31,15 +31,15 @@ becomes a permanent improvement that persists across all future sessions.
 
 ## Backwards Compatibility
 
-This skill handles the base `/plugly-reflect-memory` command. If invoked with sub-command flags,
+This skill handles the base `/plugly-memory` command. If invoked with sub-command flags,
 redirect the user to the appropriate sub-skill:
 
 | Flag | Redirect |
 |------|----------|
-| `--consolidate` | "Use `/plugly-reflect-memory:consolidate` instead." |
-| `--ingest-memories` | "Use `/plugly-reflect-memory:ingest` instead." |
-| `--status` | "Use `/plugly-reflect-memory:status` instead." |
-| `--review` | "Use `/plugly-reflect-memory:status` instead (status includes review)." |
+| `--consolidate` | "Use `/plugly-memory:consolidate` instead." |
+| `--ingest-memories` | "Use `/plugly-memory:ingest` instead." |
+| `--status` | "Use `/plugly-memory:status` instead." |
+| `--review` | "Use `/plugly-memory:status` instead (status includes review)." |
 | `--behavioral` | Proceed normally -- behavioral-only scan (skip knowledge extraction). |
 | `--knowledge` | Proceed normally -- knowledge-only scan (skip behavioral). |
 
@@ -50,15 +50,15 @@ For `reflect [agent-name]`, run behavioral scan scoped to that agent file only.
 
 | Command | Action |
 |---------|--------|
-| `/plugly-reflect-memory` | Full conversation scan: behavioral + knowledge extraction |
-| `/plugly-reflect-memory --behavioral` | Behavioral corrections only → agent file diffs |
-| `/plugly-reflect-memory --knowledge` | Knowledge capture only → learning notes + sidecars |
-| `/plugly-reflect-memory [agent]` | Focus behavioral scan on a specific agent file |
-| `/plugly-reflect-memory on` | Enable auto-reflection (PreCompact hook) |
-| `/plugly-reflect-memory off` | Disable auto-reflection |
-| `/plugly-reflect-memory:consolidate` | Merge orphaned worktree memories → .agents/MEMORY.md |
-| `/plugly-reflect-memory:ingest` | Global indexer: sweep ALL sources → GraphRAG + QMD |
-| `/plugly-reflect-memory:status` | Dashboard: metrics, pending reviews, coverage, health |
+| `/plugly-memory` | Full conversation scan: behavioral + knowledge extraction |
+| `/plugly-memory --behavioral` | Behavioral corrections only → agent file diffs |
+| `/plugly-memory --knowledge` | Knowledge capture only → learning notes + sidecars |
+| `/plugly-memory [agent]` | Focus behavioral scan on a specific agent file |
+| `/plugly-memory on` | Enable auto-reflection (PreCompact hook) |
+| `/plugly-memory off` | Disable auto-reflection |
+| `/plugly-memory:consolidate` | Merge orphaned worktree memories → .agents/MEMORY.md |
+| `/plugly-memory:ingest` | Global indexer: sweep ALL sources → GraphRAG + QMD |
+| `/plugly-memory:status` | Dashboard: metrics, pending reviews, coverage, health |
 
 ## When to Use
 
@@ -118,7 +118,7 @@ be Yes when Firebase is a dep") frequently belong in an existing skill (`publish
 `shot-testing`, `stripe-webhook-debug`) rather than `.agents/MEMORY.md`. Without
 this step, signals default to memory files and skills go stale.
 
-**Build skill index** (cached for 24h, refreshed on `/plugly-reflect-memory:status`):
+**Build skill index** (cached for 24h, refreshed on `/plugly-memory:status`):
 
 ```bash
 # Walk skill directories and extract searchable metadata
@@ -319,7 +319,7 @@ relationships:
    ```bash
    SIDECAR="docs/solutions/{category}/{filename}.entities.yaml"
    DOC="docs/solutions/{category}/{filename}.md"
-   VALIDATE="{{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/validate_sidecar.py"
+   VALIDATE="{{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/validate_sidecar.py"
 
    if command -v reflect >/dev/null 2>&1; then
        # Validate before ingest , malformed sidecars fail loudly here, not
@@ -339,13 +339,13 @@ relationships:
 5. Create episode note (auto, no approval needed)
 6. Update metrics:
    ```bash
-   python {{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/metrics_updater.py \
+   python {{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/metrics_updater.py \
        --accepted N --rejected M --confidence high:X,medium:Y,low:Z \
        --agents "agent1,agent2" --skills S
    ```
 7. Update state:
    ```bash
-   python {{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/state_manager.py status
+   python {{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/state_manager.py status
    ```
 8. Commit with descriptive message
 
@@ -376,7 +376,7 @@ Use template at `${CLAUDE_PLUGIN_ROOT}/plugin/assets/episode_template.md`.
 
 ## Belief Revision on Ingest (Drain)
 
-When `/plugly-reflect-memory` runs headlessly from the drain, the cascade slice may carry a
+When `/plugly-memory` runs headlessly from the drain, the cascade slice may carry a
 `## Related existing learnings (belief revision)` section: existing learnings
 whose titles overlap this session's signals, plus the exact `revise` command
 to execute against them. When that section is present, every finding maps to
@@ -415,12 +415,12 @@ exactly ONE structured action instead of unconditionally creating a new note:
 Execute via the cascade (stdlib-only, no engine deps):
 
 ```bash
-python3 {{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/reflect_cascade.py revise \
+python3 {{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/reflect_cascade.py revise \
     --source "<transcript-path>" \
     --actions '[{"action":"UPDATE","target_id":"<id>","reason":"..."}]'
 ```
 
-The interactive `/plugly-reflect-memory` flow is unchanged , this section only applies when
+The interactive `/plugly-memory` flow is unchanged , this section only applies when
 the input explicitly carries the related-learnings block.
 
 ### Auto Skill Refresh (R13)
@@ -475,7 +475,7 @@ against the listed existing observations:
 Execute via the cascade (stdlib-only, no engine deps):
 
 ```bash
-python3 {{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/reflect_cascade.py observe \
+python3 {{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/reflect_cascade.py observe \
     --actions '[{"action":"UPDATE","target_id":"<id>","source_correction_ids":["<lrn-id>"],"reason":"..."}]'
 ```
 
@@ -505,15 +505,15 @@ I fix X?") skip the tier entirely.
 ## Toggle Auto-Reflect
 
 ```
-reflect on   -> python {{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/state_manager.py on
-reflect off  -> python {{HOME_TOOL_DIR}}/skills/plugly-reflect-memory/scripts/state_manager.py off
+reflect on   -> python {{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/state_manager.py on
+reflect off  -> python {{HOME_TOOL_DIR}}/skills/plugly-memory/scripts/state_manager.py off
 ```
 
 ## State Management
 
 Reflect persists state in `~/.reflect/` SQLite via `reflect_db.py` (toggle, pending
 low-confidence queue, drained reflections, errors). Inspect or operate via the
-`plugly-reflect-memory:status` skill or the `reflect metrics` / `reflect stats` CLI
+`plugly-memory:status` skill or the `reflect metrics` / `reflect stats` CLI
 subcommands (from `reflect-kb`).
 
 ## Safety Guardrails
@@ -557,7 +557,7 @@ Reflect signals land in one of four v3 homes depending on scope.
   specific project, go straight here , no project-scoped intermediate step
   required.
 
-**In-repo solution notes (versioned with code, harvested by `/plugly-reflect-memory:ingest`):**
+**In-repo solution notes (versioned with code, harvested by `/plugly-memory:ingest`):**
 - `docs/solutions/{category}/{name}.md` + `{name}.entities.yaml`
 
 Legacy paths (`~/.reflect/learnings.yaml`, `~/.claude/session/learnings.yaml`,

@@ -135,9 +135,9 @@ def _run_hook(event: str, payload: Mapping[str, Any]) -> None:
         env = {
             **subprocess_env(),
             "REFLECT_EVENT": event,
-            "PLUGLY_REFLECT_MEMORY_EVENT": event,
+            "PLUGLY_MEMORY_EVENT": event,
             "REFLECT_EVENT_PAYLOAD": json.dumps(payload, sort_keys=True, default=str),
-            "PLUGLY_REFLECT_MEMORY_EVENT_PAYLOAD": json.dumps(payload, sort_keys=True, default=str),
+            "PLUGLY_MEMORY_EVENT_PAYLOAD": json.dumps(payload, sort_keys=True, default=str),
         }
         subprocess.run(cmd, shell=True, env=env, check=False)
     except Exception:

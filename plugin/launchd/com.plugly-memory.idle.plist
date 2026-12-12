@@ -12,15 +12,15 @@
   INSTALL (replace {{PLUGIN_ROOT}} with the absolute reflect plugin path, e.g.
   ~/.claude/plugins/cache/<marketplace>/reflect/<ver>/plugin or the toolkit source):
     sed "s|{{PLUGIN_ROOT}}|$HOME/.claude/.../reflect|g" \
-      com.plugly-reflect-memory.idle.plist > ~/Library/LaunchAgents/com.plugly-reflect-memory.idle.plist
-    launchctl load ~/Library/LaunchAgents/com.plugly-reflect-memory.idle.plist
+      com.plugly-memory.idle.plist > ~/Library/LaunchAgents/com.plugly-memory.idle.plist
+    launchctl load ~/Library/LaunchAgents/com.plugly-memory.idle.plist
   UNINSTALL:
-    launchctl unload ~/Library/LaunchAgents/com.plugly-reflect-memory.idle.plist
+    launchctl unload ~/Library/LaunchAgents/com.plugly-memory.idle.plist
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.plugly-reflect-memory.idle</string>
+    <string>com.plugly-memory.idle</string>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
@@ -31,8 +31,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>/tmp/plugly-reflect-memory-idle-launchd.out</string>
+    <string>/tmp/plugly-memory-idle-launchd.out</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/plugly-reflect-memory-idle-launchd.err</string>
+    <string>/tmp/plugly-memory-idle-launchd.err</string>
 </dict>
 </plist>

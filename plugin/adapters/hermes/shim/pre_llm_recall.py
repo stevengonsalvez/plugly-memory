@@ -193,7 +193,7 @@ def _run_recall(prompt: str, domain_hint: str, timeout: float) -> str:
     # --max-tokens here (a second cap would trim below the intended 5 items).
     cmd.extend(["--", prompt])
 
-    child_env = {**subprocess_env(), "REFLECT_HARNESS": "hermes", "PLUGLY_REFLECT_MEMORY_HARNESS": "hermes"}
+    child_env = {**subprocess_env(), "REFLECT_HARNESS": "hermes", "PLUGLY_MEMORY_HARNESS": "hermes"}
     proc = subprocess.run(
         cmd,
         input="",
@@ -254,7 +254,7 @@ def _main_body() -> None:
     )
 
     # Only reflect mode surfaces the block to the LLM turn; shadow logs silently.
-    if mode in ("reflect", "plugly-reflect-memory") and block.strip():
+    if mode in ("reflect", "plugly-memory") and block.strip():
         sys.stdout.write(block if block.endswith("\n") else block + "\n")
 
 

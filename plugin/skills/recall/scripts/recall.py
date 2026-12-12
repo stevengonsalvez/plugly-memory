@@ -56,7 +56,7 @@ import yaml  # declared in PEP 723 header; uv run --script always installs
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 _SHARED_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 if not _SHARED_SCRIPTS.is_dir():
-    _SHARED_SCRIPTS = Path(__file__).resolve().parents[2] / "plugly-reflect-memory" / "scripts"
+    _SHARED_SCRIPTS = Path(__file__).resolve().parents[2] / "plugly-memory" / "scripts"
 sys.path.insert(0, str(_SHARED_SCRIPTS))
 try:
     from identity_env import find_cli, getenv
@@ -64,7 +64,7 @@ except ImportError:  # Broken legacy installs keep silent-fail behavior.
     getenv = os.environ.get
 
     def find_cli():
-        return shutil.which("plugly-reflect-memory") or shutil.which("reflect")
+        return shutil.which("plugly-memory") or shutil.which("reflect")
 
 from temporal_extraction import (  # noqa: E402
     TemporalRange,

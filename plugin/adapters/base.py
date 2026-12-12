@@ -43,7 +43,7 @@ import yaml
 # Skills exposed by the reflect plugin that adapters install. Each entry
 # is a directory name under ``plugins/reflect/skills/``.
 PLUGIN_SKILLS: tuple[str, ...] = (
-    "plugly-reflect-memory",
+    "plugly-memory",
     "reflect",
     "recall",
     "status",
@@ -414,7 +414,7 @@ class AdapterBase:
     def _owns_skill(self, text: str) -> bool:
         """Recognize current and legacy adapter ownership without claiming foreign files."""
         owner = parse_skill_frontmatter(text).get("managed_by")
-        legacy = self.POINTER_MANAGED_BY.replace("plugly-reflect-memory/", "reflect-kb/")
+        legacy = self.POINTER_MANAGED_BY.replace("plugly-memory/", "reflect-kb/")
         return owner in (self.POINTER_MANAGED_BY, legacy)
 
     def _write_pointer(

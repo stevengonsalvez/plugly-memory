@@ -23,10 +23,10 @@ def test_upgrade_owned_skills_and_canonical_umbrella(tmp_path, harness):
     recall.parent.mkdir(parents=True)
     recall.write_text(f"---\nname: reflect:recall\nmanaged_by: reflect-kb/adapters/{harness}\n---\nlegacy")
     install(harness, tmp_path)
-    assert "name: plugly-reflect-memory:recall" in recall.read_text()
-    canonical = recall.parents[1] / "plugly-reflect-memory" / "SKILL.md"
+    assert "name: plugly-memory:recall" in recall.read_text()
+    canonical = recall.parents[1] / "plugly-memory" / "SKILL.md"
     assert canonical.exists()
-    assert f"managed_by: plugly-reflect-memory/adapters/{harness}" in canonical.read_text()
+    assert f"managed_by: plugly-memory/adapters/{harness}" in canonical.read_text()
     legacy = recall.parents[1] / "reflect" / "SKILL.md"
     assert "compatibility" in legacy.read_text().lower()
 
@@ -44,7 +44,7 @@ def test_codex_upgrade_replaces_legacy_commands_once(tmp_path):
     commands = [h["command"] for g in json.loads(first)["hooks"]["Stop"] for h in g["hooks"]]
     assert commands.count("echo unrelated") == 1
     assert command not in commands
-    assert sum("plugly-reflect-memory/hooks/stop_reflect.py" in c for c in commands) == 1
+    assert sum("plugly-memory/hooks/stop_reflect.py" in c for c in commands) == 1
     install("codex", tmp_path)
     assert hooks.read_text() == first
 
@@ -60,7 +60,7 @@ def test_copilot_upgrade_removes_only_owned_legacy_dropin(tmp_path):
     unrelated.write_text('{"version": 1, "hooks": {}}')
     install("copilot", tmp_path)
     assert not old.exists()
-    assert (hooks / "plugly-reflect-memory.json").exists()
+    assert (hooks / "plugly-memory.json").exists()
     assert unrelated.read_text() == '{"version": 1, "hooks": {}}'
 
 
@@ -87,13 +87,13 @@ def test_copilot_refuses_unknown_legacy_dropin(tmp_path):
                              "install", "--home", str(tmp_path)], capture_output=True, text=True)
     assert result.returncode != 0
     assert legacy.read_text() == content
-    assert not (hooks / "plugly-reflect-memory.json").exists()
+    assert not (hooks / "plugly-memory.json").exists()
 
 
 @pytest.mark.parametrize("harness", ["codex", "copilot", "hermes"])
 def test_foreign_canonical_skill_preflight_leaves_entire_install_untouched(tmp_path, harness):
     root = tmp_path / f".{harness}"
-    foreign = root / "skills" / "plugly-reflect-memory"
+    foreign = root / "skills" / "plugly-memory"
     foreign.mkdir(parents=True)
     (foreign / "SKILL.md").write_text("---\nname: private-memory\n---\nUser-owned skill.\n")
     (foreign / "scripts").mkdir()

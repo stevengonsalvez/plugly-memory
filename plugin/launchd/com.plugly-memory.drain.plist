@@ -9,15 +9,15 @@
   INSTALL (replace {{PLUGIN_ROOT}} with the absolute reflect plugin path, e.g.
   ~/.claude/plugins/cache/<marketplace>/reflect/<ver>/plugin or the toolkit source):
     sed "s|{{PLUGIN_ROOT}}|$HOME/.claude/.../reflect|g" \
-      com.plugly-reflect-memory.drain.plist > ~/Library/LaunchAgents/com.plugly-reflect-memory.drain.plist
-    launchctl load ~/Library/LaunchAgents/com.plugly-reflect-memory.drain.plist
+      com.plugly-memory.drain.plist > ~/Library/LaunchAgents/com.plugly-memory.drain.plist
+    launchctl load ~/Library/LaunchAgents/com.plugly-memory.drain.plist
   UNINSTALL:
-    launchctl unload ~/Library/LaunchAgents/com.plugly-reflect-memory.drain.plist
+    launchctl unload ~/Library/LaunchAgents/com.plugly-memory.drain.plist
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.plugly-reflect-memory.drain</string>
+    <string>com.plugly-memory.drain</string>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
@@ -28,9 +28,9 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>/tmp/plugly-reflect-memory-drain-launchd.out</string>
+    <string>/tmp/plugly-memory-drain-launchd.out</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/plugly-reflect-memory-drain-launchd.err</string>
+    <string>/tmp/plugly-memory-drain-launchd.err</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>REFLECT_DRAIN_DEBOUNCE_SEC</key>

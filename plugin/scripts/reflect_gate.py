@@ -149,7 +149,7 @@ def extract_dialogue(path: Path, max_chars: int = _MAX_SCAN_CHARS) -> str:
 # prefix match would skip the whole transcript and silently drop that signal.
 _REFLECT_RUN_MARKERS = (
     "<command-name>reflect</command-name>",
-    "<command-name>plugly-reflect-memory</command-name>",
+    "<command-name>plugly-memory</command-name>",
     "process the transcript at:",
 )
 

@@ -8,20 +8,20 @@
 
   INSTALL (replace {{PLUGIN_ROOT}} with the absolute reflect plugin path):
     sed "s|{{PLUGIN_ROOT}}|$PLUGIN_ROOT|g" \
-      com.plugly-reflect-memory.maintenance.plist > ~/Library/LaunchAgents/com.plugly-reflect-memory.maintenance.plist
-    launchctl load ~/Library/LaunchAgents/com.plugly-reflect-memory.maintenance.plist
+      com.plugly-memory.maintenance.plist > ~/Library/LaunchAgents/com.plugly-memory.maintenance.plist
+    launchctl load ~/Library/LaunchAgents/com.plugly-memory.maintenance.plist
 -->
 <plist version="1.0">
 <dict>
     <key>EnvironmentVariables</key>
     <dict>
-      <key>PLUGLY_REFLECT_MEMORY_WATCH_DRAIN_LABEL</key>
-      <string>com.plugly-reflect-memory.drain</string>
-      <key>PLUGLY_REFLECT_MEMORY_WATCH_MAINTENANCE_LABEL</key>
-      <string>com.plugly-reflect-memory.maintenance</string>
+      <key>PLUGLY_MEMORY_WATCH_DRAIN_LABEL</key>
+      <string>com.plugly-memory.drain</string>
+      <key>PLUGLY_MEMORY_WATCH_MAINTENANCE_LABEL</key>
+      <string>com.plugly-memory.maintenance</string>
     </dict>
     <key>Label</key>
-    <string>com.plugly-reflect-memory.maintenance</string>
+    <string>com.plugly-memory.maintenance</string>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
@@ -32,8 +32,8 @@
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/plugly-reflect-memory-maintenance-launchd.out</string>
+    <string>/tmp/plugly-memory-maintenance-launchd.out</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/plugly-reflect-memory-maintenance-launchd.err</string>
+    <string>/tmp/plugly-memory-maintenance-launchd.err</string>
 </dict>
 </plist>

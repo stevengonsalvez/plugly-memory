@@ -15,13 +15,13 @@
 
   INSTALL (replace {{PLUGIN_ROOT}}):
     sed "s|{{PLUGIN_ROOT}}|$HOME/.claude/.../reflect|g" \
-      com.plugly-reflect-memory.synthesis.plist > ~/Library/LaunchAgents/com.plugly-reflect-memory.synthesis.plist
-    launchctl load ~/Library/LaunchAgents/com.plugly-reflect-memory.synthesis.plist
+      com.plugly-memory.synthesis.plist > ~/Library/LaunchAgents/com.plugly-memory.synthesis.plist
+    launchctl load ~/Library/LaunchAgents/com.plugly-memory.synthesis.plist
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.plugly-reflect-memory.synthesis</string>
+    <string>com.plugly-memory.synthesis</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/env</string>
@@ -38,8 +38,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>/tmp/plugly-reflect-memory-synthesis-launchd.out</string>
+    <string>/tmp/plugly-memory-synthesis-launchd.out</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/plugly-reflect-memory-synthesis-launchd.err</string>
+    <string>/tmp/plugly-memory-synthesis-launchd.err</string>
 </dict>
 </plist>

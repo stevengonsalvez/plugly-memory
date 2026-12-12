@@ -99,6 +99,6 @@ def test_skill_name_is_namespaced(skill_dir: Path):
             name = line.split(":", 1)[1].strip()
             break
     assert name, f"{skill_dir.name}/SKILL.md has no 'name:' frontmatter"
-    expected = (skill_dir.name if skill_dir.name in ("reflect", "plugly-reflect-memory")
-                else f"plugly-reflect-memory:{skill_dir.name}")
+    expected = (skill_dir.name if skill_dir.name in ("reflect", "plugly-memory")
+                else f"plugly-memory:{skill_dir.name}")
     assert name == expected, f"{skill_dir.name}/SKILL.md declares name '{name}', expected '{expected}'"

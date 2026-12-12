@@ -83,7 +83,7 @@ def isolated_cascade_db(tmp_path, monkeypatch):
     import reflect_config
     import reflect_db
 
-    for prefix in ("REFLECT_", "PLUGLY_REFLECT_MEMORY_"):
+    for prefix in ("REFLECT_", "PLUGLY_MEMORY_"):
         monkeypatch.setenv(prefix + "DB_PATH", str(tmp_path / "reflect.db"))
         monkeypatch.setenv(prefix + "STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(reflect_config, "_CONFIG_CACHE", None)

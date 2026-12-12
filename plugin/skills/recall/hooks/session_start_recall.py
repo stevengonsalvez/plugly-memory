@@ -71,7 +71,7 @@ _HOOK_NAME = "session_start_recall"
 _PLUGIN_ROOT = Path(__file__).resolve().parents[3]  # skills/recall/hooks/<this> → plugins/reflect/
 _SHARED_SCRIPTS = _PLUGIN_ROOT / "scripts"
 if not _SHARED_SCRIPTS.is_dir():
-    _SHARED_SCRIPTS = Path(__file__).resolve().parents[2] / "plugly-reflect-memory" / "scripts"
+    _SHARED_SCRIPTS = Path(__file__).resolve().parents[2] / "plugly-memory" / "scripts"
 sys.path.insert(0, str(_SHARED_SCRIPTS))
 try:
     from identity_env import getenv

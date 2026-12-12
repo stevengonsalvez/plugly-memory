@@ -1,8 +1,8 @@
-# Pre-commit hook manifest published by plugly-reflect-memory.
+# Pre-commit hook manifest published by plugly-memory.
 # Consumers add this repository as a `repo:` entry in their own
 # .pre-commit-config.yaml to pull the frontmatter validator.
-- id: plugly-reflect-memory-frontmatter
-  name: plugly-reflect-memory frontmatter schema
+- id: plugly-memory-frontmatter
+  name: plugly-memory frontmatter schema
   description: >-
     Validate YAML frontmatter on team-kb learning documents against the v4
     JSON Schema (schemas/frontmatter.schema.json). Rejects commits with

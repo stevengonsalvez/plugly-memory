@@ -1,5 +1,5 @@
 ---
-name: plugly-reflect-memory:export
+name: plugly-memory:export
 description: |
   Export or import the reflect knowledge base as a deterministic,
   git-friendly tarball — the learnings markdown corpus plus the reflect.db
@@ -10,7 +10,7 @@ description: |
 version: "1.0.0"
 user-invocable: true
 triggers:
-  - plugly-reflect-memory:export
+  - plugly-memory:export
   - reflect export
   - reflect import
   - export knowledge base
@@ -22,7 +22,7 @@ allowed-tools:
   - Bash
 ---
 
-# /plugly-reflect-memory:export : Knowledge-base snapshot (export / import)
+# /plugly-memory:export : Knowledge-base snapshot (export / import)
 
 Snapshots the reflect knowledge base — the `~/.learnings` markdown corpus plus
 the `reflect.db` rows — into a single deterministic, git-friendly tarball, and
