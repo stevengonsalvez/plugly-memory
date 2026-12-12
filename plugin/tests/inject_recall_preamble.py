@@ -21,16 +21,17 @@ ROOT = Path(__file__).resolve().parents[2]  # repo root
 # this against the canonical source; otherwise look for a sibling checkout.
 # The legacy AINB_TOOLKIT_SKILLS_DIR variable and `ainb-toolkit` checkout name
 # still work.
-_SIBLING = next(
-    (ROOT.parent / name / "skills" for name in ("plugly-toolkit", "ainb-toolkit")
-     if (ROOT.parent / name / "skills").is_dir()),
-    ROOT.parent / "plugly-toolkit" / "skills",
-)
-SKILLS = Path(
-    os.environ.get("PLUGLY_TOOLKIT_SKILLS_DIR")
-    or os.environ.get("AINB_TOOLKIT_SKILLS_DIR")
-    or _SIBLING
-)
+def _skills_dir() -> Path:
+    for var in ("PLUGLY_TOOLKIT_SKILLS_DIR", "AINB_TOOLKIT_SKILLS_DIR"):
+        if os.environ.get(var):
+            return Path(os.environ[var])
+    for name in ("plugly-toolkit", "ainb-toolkit"):
+        if (ROOT.parent / name / "skills").is_dir():
+            return ROOT.parent / name / "skills"
+    return ROOT.parent / "plugly-toolkit" / "skills"
+
+
+SKILLS = _skills_dir()
 
 # (skill_name, tier, query_hint) — query_hint is skill-specific guidance
 # on how to build the recall query from user input / context.
