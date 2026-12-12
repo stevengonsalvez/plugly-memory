@@ -456,3 +456,39 @@ def test_install_force_replaces_non_pointer_skill_marker(tmp_path):
     assert "replaced non-pointer file" in result.stdout
     body = target.read_text(encoding="utf-8")
     assert copilot_adapter.POINTER_MANAGED_BY in body
+
+
+# --- legacy drop-in ownership compares whole records ---------------------------
+
+def _legacy_drop_in(tmp_path):
+    copilot_dir = tmp_path / ".copilot"
+    config = copilot_adapter._build_hooks_config(copilot_dir, with_bg_drain=True)
+    for entries in config["hooks"].values():
+        for entry in entries:
+            entry["command"] = entry["command"].replace("/skills/plugly-memory/", "/skills/reflect/")
+    path = copilot_dir / "hooks" / "reflect.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(config))
+    return path, copilot_dir, config
+
+
+def test_unmodified_legacy_drop_in_is_owned(tmp_path):
+    path, copilot_dir, _ = _legacy_drop_in(tmp_path)
+    assert copilot_adapter._owns_legacy_hooks(path, copilot_dir)
+
+
+@pytest.mark.parametrize("change", [
+    lambda e: e.update(timeoutSec=1),          # a user-tuned timeout
+    lambda e: e.update(env={"X": "1"}),        # an extra field the adapter never writes
+    lambda e: e.update(type="prompt"),         # a different record type
+])
+def test_customized_legacy_record_is_not_owned_and_install_refuses(tmp_path, change):
+    path, copilot_dir, config = _legacy_drop_in(tmp_path)
+    first_event = next(iter(config["hooks"]))
+    change(config["hooks"][first_event][0])
+    path.write_text(json.dumps(config))
+    assert not copilot_adapter._owns_legacy_hooks(path, copilot_dir)
+    with pytest.raises(RuntimeError, match="not a recognized legacy drop-in"):
+        copilot_adapter.CopilotAdapter(script_file=ADAPTER)._write_hooks(
+            copilot_dir / "hooks" / "plugly-memory.json", with_bg_drain=True)
+    assert json.loads(path.read_text()) == config   # the user's file is untouched

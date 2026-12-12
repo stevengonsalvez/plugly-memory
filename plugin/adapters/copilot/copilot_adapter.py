@@ -347,19 +347,25 @@ def _build_hooks_config(copilot_dir: Path, *, with_bg_drain: bool) -> dict:
 
 
 def _owns_legacy_hooks(legacy_path: Path, copilot_dir: Path) -> bool:
-    """Recognize exact legacy adapter commands, preserving unknown drop-ins."""
+    """Recognize exact legacy adapter records, preserving customized or unknown drop-ins."""
     try:
         legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
         expected = _build_hooks_config(copilot_dir, with_bg_drain=True)["hooks"]
-        known = {event: {variant for entry in entries
-                         for variant in (entry["command"].replace("/skills/plugly-memory/", "/skills/reflect/"),
-                             entry["command"].replace("/skills/plugly-memory/", "/skills/reflect/").replace(" PLUGLY_MEMORY_HARNESS=copilot", ""))} for event, entries in expected.items()}
+        def variants(entry: dict) -> set[str]:
+            legacy_command = entry["command"].replace("/skills/plugly-memory/", "/skills/reflect/")
+            return {json.dumps({**entry, "command": command}, sort_keys=True)
+                    for command in (legacy_command, legacy_command.replace(" PLUGLY_MEMORY_HARNESS=copilot", ""))}
+
+        # Whole records, not just commands: a tuned timeout or an extra field means the
+        # user edited the entry, so it is not ours to delete.
+        known = {event: {record for entry in entries for record in variants(entry)}
+                 for event, entries in expected.items()}
         legacy_hooks = legacy.get("hooks", {})
         remove_legacy = (
             legacy.get("version") == 1 and isinstance(legacy_hooks, dict)
             and bool(legacy_hooks)
             and all(isinstance(entries, list) and entries and all(
-                isinstance(entry, dict) and entry.get("command") in known.get(event, set())
+                isinstance(entry, dict) and json.dumps(entry, sort_keys=True) in known.get(event, set())
                 for entry in entries) for event, entries in legacy_hooks.items())
         )
     except (ValueError, OSError, AttributeError, TypeError):
