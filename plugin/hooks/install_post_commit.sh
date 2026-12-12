@@ -81,7 +81,11 @@ if [ -f "$CHAINED" ]; then
   CHAIN_CALL='[ -x "$(dirname "$0")/post-commit.reflect-chained" ] && "$(dirname "$0")/post-commit.reflect-chained" "$@"'
 fi
 
-cat > "$TARGET" <<EOF
+# Write a sibling file, validate it, then rename over the live wrapper: an
+# interrupted or failed write can never leave a truncated hook behind.
+TMP_TARGET="$(mktemp "$TARGET.XXXXXX")" || { echo "error: cannot write beside $TARGET; wrapper left unchanged" >&2; exit 1; }
+trap 'rm -f "$TMP_TARGET"' EXIT
+cat > "$TMP_TARGET" <<EOF
 #!/usr/bin/env bash
 $MARKER
 # Managed by reflect install_post_commit.sh , edits will be overwritten on
@@ -90,6 +94,9 @@ $CHAIN_CALL
 PLUGLY_MEMORY_SCRIPTS_DIR="$SCRIPTS_DIR" REFLECT_SCRIPTS_DIR="$SCRIPTS_DIR" "$REAL_HOOK" "\$@" || true
 $END_MARKER
 EOF
-chmod +x "$TARGET"
+bash -n "$TMP_TARGET" || { echo "error: generated wrapper failed validation; $TARGET left unchanged" >&2; exit 1; }
+chmod +x "$TMP_TARGET"
+mv -f "$TMP_TARGET" "$TARGET"
+trap - EXIT
 echo "reflect SG2: installed post-commit capture into $HOOKS_DIR"
 echo "  commits in this repo now append to \$REFLECT_STATE_DIR/commits.jsonl and link to the active session."

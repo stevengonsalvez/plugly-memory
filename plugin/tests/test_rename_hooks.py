@@ -97,3 +97,34 @@ def test_drain_finds_legacy_cli_installed_off_path(tmp_path):
                             capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
     assert result.returncode == 0, result.stderr
     assert "CLI not found" not in result.stderr
+
+
+def test_git_wrapper_refresh_replaces_the_file_atomically(tmp_path):
+    import shutil
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    hooks = repo / ".git" / "hooks"
+    source = tmp_path / "plugin" / "hooks"
+    source.mkdir(parents=True)
+    shutil.copy2(PLUGIN / "hooks" / "install_post_commit.sh", source)
+    (source / "post_commit.sh").write_text("#!/bin/sh\nexit 0\n")
+    install = ["bash", str(source / "install_post_commit.sh"), str(repo)]
+    subprocess.run(install, check=True, capture_output=True, text=True)
+    wrapper = hooks / "post-commit"
+    first_inode, first_text = wrapper.stat().st_ino, wrapper.read_text()
+    # A refresh writes a sibling file and renames it over the live wrapper: a new inode,
+    # identical content, and no temporary file left behind.
+    subprocess.run(install, check=True, capture_output=True, text=True)
+    assert wrapper.stat().st_ino != first_inode
+    assert wrapper.read_text() == first_text
+    assert sorted(p.name for p in hooks.iterdir() if p.name.startswith("post-commit")) == ["post-commit"]
+    # If the sibling cannot be written the live wrapper must be left exactly as it was.
+    hooks.chmod(0o555)
+    try:
+        failed = subprocess.run(install, capture_output=True, text=True)
+    finally:
+        hooks.chmod(0o755)
+    assert failed.returncode != 0
+    assert wrapper.read_text() == first_text
