@@ -279,7 +279,7 @@ def _warn(message: str, *args) -> None:
     """Log a warning; a failing log handler must never change how the adapter is cleaned up."""
     try:
         _log.warning(message, *args)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
