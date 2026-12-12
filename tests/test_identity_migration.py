@@ -497,15 +497,27 @@ def test_windows_still_closes_the_job_when_termination_raises(monkeypatch, caplo
     assert len(_warned_about(caplog, 4243)) == 1
 
 
-def test_a_failing_log_handler_cannot_trigger_the_taskkill_fallback(monkeypatch):
+@pytest.mark.parametrize("handler_error", [RuntimeError, OSError])
+def test_a_failing_log_handler_cannot_trigger_the_taskkill_fallback(monkeypatch, handler_error):
     def boom(*args, **kwargs):
-        raise RuntimeError("handler failed")
+        raise handler_error("handler failed")
 
     _, events = _windows(monkeypatch, fail={"terminate"})
     monkeypatch.setattr(migration._log, "warning", boom)
     migration._run_adapter(["adapter"], timeout=5)                          # no error out of the cleanup either
     assert "close:77" in events
     assert "taskkill /F /T /PID 4243" not in events and "kill" in events    # the job closed; the process was still killed
+
+
+@pytest.mark.parametrize("handler_error", [RuntimeError, OSError])
+def test_a_failing_log_handler_does_not_stop_the_taskkill_branch_either(monkeypatch, handler_error):
+    def boom(*args, **kwargs):
+        raise handler_error("handler failed")
+
+    _, events = _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
+    monkeypatch.setattr(migration._log, "warning", boom)
+    migration._run_adapter(["adapter"], timeout=5)
+    assert "taskkill /F /T /PID 4243" in events and "kill" in events        # the walk ran and the process was killed
 
 
 def test_the_taskkill_fallback_runs_even_when_an_unexpected_error_propagates(monkeypatch):
