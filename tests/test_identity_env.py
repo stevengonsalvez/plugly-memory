@@ -246,6 +246,21 @@ def test_project_scope_applies_only_inside_its_project_and_follows_project_setti
     assert resolver.plugin_roots(cwd=project) == []                             # local settings override project
 
 
+def test_a_workspace_false_beats_a_user_true_for_a_user_scope_install(resolver, home):
+    root, work = home / "install", home / "work"
+    root.mkdir(); work.mkdir()
+    _registry(home, {"plugly-memory@plugly-memory": [{"scope": "user", "installPath": str(root)}]})
+    _settings(home / ".claude/settings.json", {"plugly-memory@plugly-memory": True})
+    assert resolver.plugin_roots(cwd=work) == [str(root)]
+    _settings(work / ".claude/settings.json", {"plugly-memory@plugly-memory": False})
+    assert resolver.plugin_roots(cwd=work) == []                               # project false wins over user true
+    _settings(work / ".claude/settings.json", {"plugly-memory@plugly-memory": True})
+    _settings(work / ".claude/settings.local.json", {"plugly-memory@plugly-memory": False})
+    assert resolver.plugin_roots(cwd=work) == []                               # local false wins too
+    assert resolver.plugin_roots(cwd=home / "elsewhere") == [str(root)]        # other workspaces keep the user setting
+    assert resolver.plugin_roots(environ={"CLAUDE_PROJECT_DIR": str(home / "elsewhere")}, cwd=work) == [str(root)]
+
+
 def test_the_cache_fallback_runs_only_when_no_registry_exists(resolver, home):
     cache = home / ".claude/plugins/cache"
     wanted = [cache / "m1/plugly-memory/6.0.0", cache / "m2/reflect/5.9.0"]

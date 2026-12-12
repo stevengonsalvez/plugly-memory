@@ -63,11 +63,16 @@ def find_cli() -> str | None:
     return None
 
 
-def _enabled(plugin_id: str, config: Path, project: Path | None) -> bool:
-    """Explicitly enabled for the current scope: user, then project, then local settings win in order."""
+def _enabled(plugin_id: str, config: Path, projects: list[Path]) -> bool:
+    """Effective enablement: user settings, then project, then local; the last explicit bool wins.
+
+    ``projects`` holds every project directory that applies (the install's own
+    project and the current workspace), so a project or local ``false`` overrides
+    a user ``true``.
+    """
     files = [config / "settings.json"]
-    if project is not None:
-        files += [project / ".claude" / "settings.json", project / ".claude" / "settings.local.json"]
+    files += [project / ".claude" / "settings.json" for project in projects]
+    files += [project / ".claude" / "settings.local.json" for project in projects]
     state = None
     for settings in files:
         try:
@@ -92,6 +97,7 @@ def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLik
     source = os.environ if environ is None else environ
     config = Path(source.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     here = Path(cwd if cwd is not None else os.getcwd()).resolve()
+    workspace = Path(source.get("CLAUDE_PROJECT_DIR") or here).resolve()
     registry = config / "plugins" / "installed_plugins.json"
     if not registry.exists():
         cache = config / "plugins" / "cache"
@@ -105,12 +111,14 @@ def plugin_roots(environ: Mapping[str, str] | None = None, cwd: str | os.PathLik
             for entry in entries:
                 if not isinstance(entry, dict) or not entry.get("installPath"):
                     continue
-                project = None
+                projects = [workspace]
                 if entry.get("scope") in ("project", "local"):
                     project = Path(entry.get("projectPath") or "/nonexistent").resolve()
                     if project != here and project not in here.parents:
                         continue                      # installed for another project
-                if _enabled(plugin_id, config, project):
+                    if project != workspace:
+                        projects.insert(0, project)
+                if _enabled(plugin_id, config, projects):
                     roots.append(str(entry["installPath"]))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return []
