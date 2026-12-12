@@ -73,13 +73,9 @@ done
 if [ -z "$COST_PY" ]; then
   echo "reflect_cost.py not found — install/update the reflect plugin (v4+):"
   echo "  already on plugly-memory:  claude plugin update plugly-memory@plugly-memory"
-  echo "  legacy reflect@ainb-reflect-memory, install the replacement first:"
-  echo "    claude plugin marketplace add stevengonsalvez/plugly-memory"
-  echo "    claude plugin install plugly-memory@plugly-memory"
-  echo "    claude plugin disable reflect@ainb-reflect-memory   (only one id may own capture hooks)"
-  echo "  once it works: claude plugin uninstall reflect@ainb-reflect-memory"
-  echo "    (and plugly-memory@ainb-reflect-memory if installed), then: claude plugin marketplace remove ainb-reflect-memory"
-  echo "  rollback before the uninstall: claude plugin disable plugly-memory@plugly-memory && claude plugin enable reflect@ainb-reflect-memory"
+  echo "  legacy install: claude plugin marketplace add stevengonsalvez/plugly-memory"
+  echo "                  claude plugin install plugly-memory@plugly-memory"
+  echo "  then follow docs/rename-migration.md, step 5, to retire the legacy id"
   exit 1
 fi
 
@@ -175,14 +171,9 @@ uncached split, the model, the $est, and call out any outlier transcript.
 - **"reflect_cost.py not found"** — the installed plugin predates v4. Run
   `claude plugin update plugly-memory@plugly-memory` and restart. A legacy
   `reflect@ainb-reflect-memory` install cannot update to the new id. Install the
-  replacement first (`claude plugin marketplace add stevengonsalvez/plugly-memory`,
-  `claude plugin install plugly-memory@plugly-memory`), then
-  `claude plugin disable reflect@ainb-reflect-memory`: only one id may own the
-  capture hooks. Once it works, `claude plugin uninstall reflect@ainb-reflect-memory`
-  (and `plugly-memory@ainb-reflect-memory` if present), then
-  `claude plugin marketplace remove ainb-reflect-memory`. Roll back before the
-  uninstall with `claude plugin disable plugly-memory@plugly-memory && claude plugin enable reflect@ainb-reflect-memory`.
-  Restart afterwards.
+  replacement (`claude plugin marketplace add stevengonsalvez/plugly-memory`,
+  `claude plugin install plugly-memory@plugly-memory`), then follow step 5 of
+  `docs/rename-migration.md` to retire the legacy id. Restart afterwards.
 - **All rows show model `?` and 0 tokens** — pre-v4 events only; run the
   backfill above.
 - **No events at all** — the drain hasn't run in the window, or
