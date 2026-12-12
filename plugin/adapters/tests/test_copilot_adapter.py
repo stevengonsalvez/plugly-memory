@@ -512,21 +512,35 @@ def test_a_refused_legacy_file_survives_and_renaming_it_unblocks_the_install(tmp
     assert kept.read_bytes() == original and target.exists()                # preserved byte for byte, install succeeded
 
 
-REFLECT_HOOKS = [                      # (event, script) pairs the install must leave exactly once
-    ("sessionStart", "session_start_recall.py"), ("sessionStart", "reflect-drain-bg.sh"),
-    ("preCompact", "precompact_reflect.py"), ("postToolUse", "posttooluse_minilearning.py"),
-    ("agentStop", "stop_reflect.py"), ("userPromptSubmitted", "user_prompt_submit_recall.py"),
-    ("notification", "notification_reflect.py"), ("preToolUse", "pretooluse_context.py"),
-    ("permissionRequest", "permission_request_reflect.py"),
-    ("postToolUseFailure", "posttoolusefailure_minilearning.py"),
-    ("subagentStart", "subagent_start_recall.py"), ("subagentStop", "subagent_stop_reflect.py"),
-    ("sessionEnd", "session_end_reflect.py"), ("errorOccurred", "error_occurred_reflect.py"),
-]
+_ENV = "REFLECT_HARNESS=copilot PLUGLY_MEMORY_HARNESS=copilot uv run"
+
+
+def _expected_reflect_commands(copilot_dir):
+    """The exact (event, command) pairs the install must leave, written out rather than derived."""
+    d = str(copilot_dir)
+    return [
+        ("sessionStart", f"{_ENV} {d}/skills/recall/hooks/session_start_recall.py"),
+        ("sessionStart", f"(nohup {d}/skills/plugly-memory/hooks/reflect-drain-bg.sh >/dev/null 2>&1 &) >/dev/null 2>&1"),
+        ("preCompact", f"{_ENV} {d}/skills/plugly-memory/hooks/precompact_reflect.py --auto --verbose"),
+        ("postToolUse", f"{_ENV} {d}/skills/plugly-memory/hooks/posttooluse_minilearning.py"),
+        ("agentStop", f"{_ENV} {d}/skills/plugly-memory/hooks/stop_reflect.py"),
+        ("userPromptSubmitted", f"{_ENV} {d}/skills/recall/hooks/user_prompt_submit_recall.py"),
+        ("notification", f"{_ENV} {d}/skills/plugly-memory/hooks/notification_reflect.py"),
+        ("preToolUse", f"{_ENV} {d}/skills/plugly-memory/hooks/pretooluse_context.py"),
+        ("permissionRequest", f"{_ENV} {d}/skills/plugly-memory/hooks/permission_request_reflect.py"),
+        ("postToolUseFailure", f"{_ENV} {d}/skills/plugly-memory/hooks/posttoolusefailure_minilearning.py"),
+        ("subagentStart", f"{_ENV} {d}/skills/plugly-memory/hooks/subagent_start_recall.py"),
+        ("subagentStop", f"{_ENV} {d}/skills/plugly-memory/hooks/subagent_stop_reflect.py"),
+        ("sessionEnd", f"{_ENV} {d}/skills/plugly-memory/hooks/session_end_reflect.py"),
+        ("errorOccurred", f"{_ENV} {d}/skills/plugly-memory/hooks/error_occurred_reflect.py"),
+    ]
 
 
 def test_a_renamed_custom_file_with_old_entries_removed_leaves_each_hook_once(tmp_path):
+    from collections import Counter
+
     path, copilot_dir, config = _legacy_drop_in(tmp_path)
-    custom = {"type": "command", "bash": "echo mine", "timeoutSec": 5}
+    custom = {"type": "prompt", "prompt": "mine", "timeoutSec": 5}               # no "command" field: not a reflect hook
     config["hooks"]["sessionStart"].append(custom)
     path.write_text(json.dumps(config))
     adapter = copilot_adapter.CopilotAdapter(script_file=ADAPTER)
@@ -537,16 +551,14 @@ def test_a_renamed_custom_file_with_old_entries_removed_leaves_each_hook_once(tm
     path.rename(kept)
     mine = json.loads(kept.read_text())
     for entries in mine["hooks"].values():                                  # the user removes the old reflect entries
-        entries[:] = [e for e in entries if not any(f"/{script}" in json.dumps(e) for _, script in REFLECT_HOOKS)]
+        entries[:] = [e for e in entries if "command" not in e]
     kept.write_text(json.dumps(mine))
     adapter._write_hooks(target, with_bg_drain=True)
-    loaded = [(event, json.dumps(entry)) for file in sorted(target.parent.glob("*.json"))   # Copilot loads every file
+    loaded = [(event, entry) for file in sorted(target.parent.glob("*.json"))   # Copilot loads every file there
               for event, entries in json.loads(file.read_text())["hooks"].items() for entry in entries]
-    for event, script in REFLECT_HOOKS:
-        assert sum(1 for e, text in loaded if e == event and f"/{script}" in text) == 1, (event, script)
-    assert len(loaded) == len(REFLECT_HOOKS) + 1                            # nothing else besides the custom hook
-    assert [text for e, text in loaded if "echo mine" in text] == [json.dumps(custom)]
-    assert ("sessionStart", json.dumps(custom)) in loaded
+    pairs = Counter((event, entry["command"]) for event, entry in loaded if "command" in entry)
+    assert pairs == Counter(_expected_reflect_commands(copilot_dir))        # each exactly once, nothing extra
+    assert [(event, entry) for event, entry in loaded if "command" not in entry] == [("sessionStart", custom)]
 
 
 def test_extra_top_level_fields_or_duplicated_records_make_the_legacy_drop_in_the_users(tmp_path):
