@@ -46,7 +46,7 @@ running plugin, else the newest cached version):
 EXPORT_PY=""
 for cand in \
   "${CLAUDE_PLUGIN_ROOT:-}/plugin/scripts/kb_export.py" \
-  $(ls -t "$HOME"/.claude/plugins/cache/*/*/*/plugin/scripts/kb_export.py "$HOME"/.claude/plugins/cache/*/*/*/scripts/kb_export.py 2>/dev/null); do
+  $(ls -t "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/plugin/scripts/kb_export.py "$HOME"/.claude/plugins/cache/*/{reflect,plugly-memory}/*/scripts/kb_export.py 2>/dev/null); do
   if [ -n "$cand" ] && [ -f "$cand" ]; then EXPORT_PY="$cand"; break; fi
 done
 if [ -z "$EXPORT_PY" ]; then

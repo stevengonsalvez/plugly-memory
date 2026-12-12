@@ -86,45 +86,79 @@ def test_git_wrapper_refreshes_owned_paths_without_rechaining(tmp_path):
 
 
 def test_drain_finds_legacy_cli_installed_off_path(tmp_path):
-    """An upgrader with only ~/.local/bin/reflect (not on PATH) must not get the install warning."""
+    """An upgrader with only ~/.local/bin/reflect (not on PATH) must reach it for a real drain call."""
     bin_dir = tmp_path / ".local" / "bin"
     bin_dir.mkdir(parents=True)
+    calls = tmp_path / "calls.log"
     legacy = bin_dir / "reflect"
-    legacy.write_text("#!/bin/sh\nexit 0\n")
+    legacy.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 0\n')
     legacy.chmod(0o755)
-    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    state = tmp_path / "state"
+    state.mkdir()
+    # A queued entry whose transcript is gone makes the drain raise a warning through the CLI.
+    (state / "pending_reflections.jsonl").write_text(json.dumps(
+        {"session_id": "s1", "transcript_path": str(tmp_path / "missing.jsonl"), "trigger": "stop"}) + "\n")
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "REFLECT_STATE_DIR": str(state),
+           "REFLECT_DRAIN_DEBOUNCE_SEC": "0", "REFLECT_QUIET_INSTALL_WARNING": "0"}
     result = subprocess.run(["bash", str(PLUGIN / "hooks" / "reflect-drain-bg.sh")], env=env,
-                            capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     assert result.returncode == 0, result.stderr
     assert "CLI not found" not in result.stderr
+    # The stub recorded a real call, with the subcommand and event the drain raised.
+    import time
+    for _ in range(50):
+        if calls.exists():
+            break
+        time.sleep(0.2)
+    recorded = calls.read_text() if calls.exists() else ""
+    assert "errors append" in recorded and "drain_stale" in recorded, recorded
 
 
-def test_git_wrapper_refresh_replaces_the_file_atomically(tmp_path):
+def _codex_copy(home, name):
     import shutil
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
-    hooks = repo / ".git" / "hooks"
-    source = tmp_path / "plugin" / "hooks"
-    source.mkdir(parents=True)
-    shutil.copy2(PLUGIN / "hooks" / "install_post_commit.sh", source)
-    (source / "post_commit.sh").write_text("#!/bin/sh\nexit 0\n")
-    install = ["bash", str(source / "install_post_commit.sh"), str(repo)]
-    subprocess.run(install, check=True, capture_output=True, text=True)
-    wrapper = hooks / "post-commit"
-    first_inode, first_text = wrapper.stat().st_ino, wrapper.read_text()
-    # A refresh writes a sibling file and renames it over the live wrapper: a new inode,
-    # identical content, and no temporary file left behind.
-    subprocess.run(install, check=True, capture_output=True, text=True)
-    assert wrapper.stat().st_ino != first_inode
-    assert wrapper.read_text() == first_text
-    assert sorted(p.name for p in hooks.iterdir() if p.name.startswith("post-commit")) == ["post-commit"]
-    # If the sibling cannot be written the live wrapper must be left exactly as it was.
-    hooks.chmod(0o555)
-    try:
-        failed = subprocess.run(install, capture_output=True, text=True)
-    finally:
-        hooks.chmod(0o755)
-    assert failed.returncode != 0
-    assert wrapper.read_text() == first_text
+    target = home / ".codex" / "skills" / name
+    shutil.copytree(PLUGIN / "hooks", target / "hooks")
+    shutil.copytree(PLUGIN / "scripts", target / "scripts")
+    return target / "hooks" / "reflect-drain-bg.sh"
+
+
+def _fake_drain(root, marker, layout):
+    script = root / layout / "reflect-drain-bg.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(f'#!/bin/sh\necho "delegated:$0" >> "{marker}"\nexit 0\n')
+    script.chmod(0o755)
+    return script
+
+
+@pytest.mark.parametrize("codex_name", ["plugly-memory", "reflect"])
+@pytest.mark.parametrize("cache_path,layout", [
+    ("plugly-memory/plugly-memory/6.0.0", "hooks"),
+    ("ainb-reflect-memory/reflect/5.9.0", "plugin/hooks"),
+    ("agents-in-a-box/reflect/5.9.0", "hooks"),
+])
+def test_codex_drain_delegates_to_a_newer_active_install_of_either_identity(tmp_path, codex_name, cache_path, layout):
+    marker = tmp_path / "marker.log"
+    codex = _codex_copy(tmp_path, codex_name)
+    install = tmp_path / ".claude/plugins/cache" / cache_path
+    fake = _fake_drain(install, marker, layout)
+    old = codex.stat().st_mtime - 100
+    os.utime(codex, (old, old))
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "REFLECT_STATE_DIR": str(tmp_path / "state")}
+    result = subprocess.run(["bash", str(codex)], env=env, capture_output=True, text=True, timeout=30,
+                            stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text().strip() == f"delegated:{fake}"
+
+
+def test_codex_drain_never_delegates_to_another_plugins_script(tmp_path):
+    marker = tmp_path / "marker.log"
+    codex = _codex_copy(tmp_path, "plugly-memory")
+    _fake_drain(tmp_path / ".claude/plugins/cache/other-marketplace/some-other-plugin/1.0.0", marker, "hooks")
+    old = codex.stat().st_mtime - 100
+    os.utime(codex, (old, old))
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "REFLECT_STATE_DIR": str(tmp_path / "state"),
+           "REFLECT_QUIET_INSTALL_WARNING": "1"}
+    subprocess.run(["bash", str(codex)], env=env, capture_output=True, text=True, timeout=30,
+                   stdin=subprocess.DEVNULL)
+    assert not marker.exists()

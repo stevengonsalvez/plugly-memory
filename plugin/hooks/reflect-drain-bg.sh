@@ -91,8 +91,21 @@ fi
 # itself run in place.
 SELF_REAL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 CODEX_COPY="${HOME}/.codex/skills/plugly-memory/hooks/reflect-drain-bg.sh"
-if [[ "${REFLECT_DRAIN_NO_DELEGATE:-0}" != "1" && "$SELF_REAL" == "$CODEX_COPY" ]]; then
-    LATEST_PLUGIN_DRAIN=$(ls -1dt "$HOME/.claude/plugins/cache/plugly-memory/plugly-memory"/*/hooks/reflect-drain-bg.sh "$HOME/.claude/plugins/cache/plugly-memory/plugly-memory"/*/plugin/hooks/reflect-drain-bg.sh 2>/dev/null | head -1 || true)
+CODEX_COPY_LEGACY="${HOME}/.codex/skills/reflect/hooks/reflect-drain-bg.sh"
+if [[ "${REFLECT_DRAIN_NO_DELEGATE:-0}" != "1" && ( "$SELF_REAL" == "$CODEX_COPY" || "$SELF_REAL" == "$CODEX_COPY_LEGACY" ) ]]; then
+    # Only an active install of plugly-memory or the legacy reflect plugin, in any
+    # marketplace (identity_env reads Claude's plugin registry), never another
+    # plugin that happens to ship a script of the same name.
+    LATEST_PLUGIN_DRAIN=""
+    while IFS= read -r _root; do
+        [[ -n "$_root" ]] || continue
+        for _cand in "$_root/hooks/reflect-drain-bg.sh" "$_root/plugin/hooks/reflect-drain-bg.sh"; do
+            [[ -x "$_cand" ]] || continue
+            if [[ -z "$LATEST_PLUGIN_DRAIN" || "$_cand" -nt "$LATEST_PLUGIN_DRAIN" ]]; then
+                LATEST_PLUGIN_DRAIN="$_cand"
+            fi
+        done
+    done < <(python3 "$_IDENTITY_ENV" --plugin-roots 2>/dev/null)
     if [[ -n "$LATEST_PLUGIN_DRAIN" && -x "$LATEST_PLUGIN_DRAIN" ]]; then
         LATEST_REAL="$(cd "$(dirname "$LATEST_PLUGIN_DRAIN")" && pwd -P)/$(basename "$LATEST_PLUGIN_DRAIN")"
         if [[ "$LATEST_REAL" != "$SELF_REAL" && "$LATEST_REAL" -nt "$SELF_REAL" ]]; then
