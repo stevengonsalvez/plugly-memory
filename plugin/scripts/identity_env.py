@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypeVar
@@ -55,8 +56,6 @@ def find_cli() -> str | None:
     # the same files, say how to repair it instead of failing silently.
     hint = launcher_failure_hint()
     if hint:
-        import sys
-
         print(f"plugly-memory: {hint}", file=sys.stderr)
     return None
 
@@ -155,9 +154,36 @@ def distribution_conflict(path: list[str] | None = None, package_importable: boo
     return None
 
 
-def launcher_failure_hint() -> str | None:
-    """Repair hint to print when the selected launcher exits non-zero, else None."""
+def _launcher_python(cli: str) -> str | None:
+    """The interpreter a console-script launcher runs under (its shebang), if it has one."""
     try:
+        with open(cli, "rb") as handle:
+            first = handle.readline(512).decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not first.startswith("#!"):
+        return None
+    parts = first[2:].split()
+    if parts and Path(parts[0]).name == "env" and len(parts) > 1:
+        return shutil.which(parts[1])
+    return parts[0] if parts and Path(parts[0]).is_file() else None
+
+
+def launcher_failure_hint(cli: str | None = None) -> str | None:
+    """Repair hint to print when the selected launcher exits non-zero, else None.
+
+    The package lives in the launcher's own environment (a uv tool venv, say), not
+    in the interpreter running this code, so inspect that environment when the
+    launcher's interpreter can be found; otherwise inspect this one.
+    """
+    try:
+        python = _launcher_python(cli) if cli else None
+        if python and os.path.realpath(python) != os.path.realpath(sys.executable):
+            import subprocess
+
+            done = subprocess.run([python, str(Path(__file__).resolve()), "--distribution-conflict"],
+                                  capture_output=True, text=True, timeout=20, check=False)
+            return done.stdout.strip() or None
         return distribution_conflict()
     except Exception:  # noqa: BLE001  never let a diagnostic break a hook
         return None
@@ -186,12 +212,13 @@ if __name__ == "__main__":
     group.add_argument("--shell", action="store_true")
     group.add_argument("--plugin-roots", action="store_true", help="print active plugin install directories")
     group.add_argument("--distribution-conflict", action="store_true", help="print the repair hint, if any")
+    parser.add_argument("--launcher", help="with --distribution-conflict: inspect this launcher's environment")
     args = parser.parse_args()
     if args.plugin_roots:
         print("\n".join(plugin_roots()))
         raise SystemExit(0)
     if args.distribution_conflict:
-        print(launcher_failure_hint() or "")
+        print((launcher_failure_hint(args.launcher) if args.launcher else distribution_conflict()) or "")
         raise SystemExit(0)
     for key, value in sorted(subprocess_env().items()):
         if key.startswith((LEGACY_PREFIX, CANONICAL_PREFIX)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):

@@ -274,6 +274,24 @@ def test_one_workspace_root_decides_both_settings_and_project_scope(resolver, ho
     assert resolver.plugin_roots(environ=env, cwd=proj) == []                  # and the other way round
 
 
+def test_the_hint_inspects_the_launchers_own_environment(resolver, monkeypatch, tmp_path):
+    fake_python = tmp_path / "tool-python"
+    fake_python.write_text("#!/bin/sh\necho 'conflict in the launcher environment'\n")
+    fake_python.chmod(0o755)
+    launcher = tmp_path / "plugly-memory"
+    launcher.write_text(f"#!{fake_python}\nprint('x')\n")
+    launcher.chmod(0o755)
+    monkeypatch.setattr(resolver, "distribution_conflict", lambda *a, **k: "this interpreter's view")
+    assert resolver.launcher_failure_hint(str(launcher)) == "conflict in the launcher environment"
+    assert resolver.launcher_failure_hint() == "this interpreter's view"       # no launcher: this environment
+    binary = tmp_path / "native"
+    binary.write_bytes(b"\x7fELF")
+    assert resolver.launcher_failure_hint(str(binary)) == "this interpreter's view"
+    same = tmp_path / "same"
+    same.write_text(f"#!{__import__('sys').executable}\n")
+    assert resolver.launcher_failure_hint(str(same)) == "this interpreter's view"
+
+
 def test_the_cache_fallback_runs_only_when_no_registry_exists(resolver, home):
     cache = home / ".claude/plugins/cache"
     wanted = [cache / "m1/plugly-memory/6.0.0", cache / "m2/reflect/5.9.0"]

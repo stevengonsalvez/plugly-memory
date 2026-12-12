@@ -1198,7 +1198,7 @@ main() {
                 log "reindex OK"
             else
                 log "reindex returned non-zero (continuing; not fatal)"
-                _hint="$(python3 "$_IDENTITY_ENV" --distribution-conflict 2>/dev/null || true)"
+                _hint="$(python3 "$_IDENTITY_ENV" --distribution-conflict --launcher "$REFLECT_BIN" 2>/dev/null || true)"
                 [[ -n "$_hint" ]] && log "repair: $_hint"
                 emit_error error reindex_fail "reflect reindex non-zero exit" ""
             fi
