@@ -777,8 +777,8 @@ def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
     real_read_text = Path.read_text
 
     # The serve loader reads with the locale codec, so a cp1252 note loads on Windows.
-    def cp1252_locale(self, encoding=None, errors=None, newline=None):
-        return real_read_text(self, encoding or "cp1252", errors, newline)
+    def cp1252_locale(self, encoding=None, errors=None):  # no `newline` before Python 3.13
+        return real_read_text(self, encoding or "cp1252", errors)
 
     monkeypatch.setattr(Path, "read_text", cp1252_locale)
     kb_root = tmp_path / "kb"
