@@ -409,6 +409,10 @@ class _FakeKernel32:
 
     def TerminateJobObject(self, job, code):
         self.calls.append(f"terminate:{job}")
+        if "terminate-raises" in self.fail:
+            raise OSError("terminate blew up")
+        if "terminate-unexpected" in self.fail:
+            raise RuntimeError("an error type the cleanup does not expect")
         return 0 if "terminate" in self.fail else 1
 
     def CloseHandle(self, handle):
@@ -485,11 +489,50 @@ def test_windows_logs_a_failed_termination_and_still_closes_the_job(monkeypatch,
     assert "taskkill /F /T /PID 4243" not in events                         # and the close succeeded, so no fallback
 
 
+def test_windows_still_closes_the_job_when_termination_raises(monkeypatch, caplog):
+    _, events = _windows(monkeypatch, fail={"terminate-raises"})
+    migration._run_adapter(["adapter"], timeout=5)
+    assert "close:77" in events                                             # the handle is released in a finally
+    assert "taskkill /F /T /PID 4243" not in events                         # the close succeeded, so no fallback
+    assert len(_warned_about(caplog, 4243)) == 1
+
+
+@pytest.mark.parametrize("handler_error", [RuntimeError, OSError])
+def test_a_failing_log_handler_cannot_trigger_the_taskkill_fallback(monkeypatch, handler_error):
+    def boom(*args, **kwargs):
+        raise handler_error("handler failed")
+
+    _, events = _windows(monkeypatch, fail={"terminate"})
+    monkeypatch.setattr(migration._log, "warning", boom)
+    migration._run_adapter(["adapter"], timeout=5)                          # no error out of the cleanup either
+    assert "close:77" in events
+    assert "taskkill /F /T /PID 4243" not in events and "kill" in events    # the job closed; the process was still killed
+
+
+@pytest.mark.parametrize("handler_error", [RuntimeError, OSError])
+def test_a_failing_log_handler_does_not_stop_the_taskkill_branch_either(monkeypatch, handler_error):
+    def boom(*args, **kwargs):
+        raise handler_error("handler failed")
+
+    _, events = _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
+    monkeypatch.setattr(migration._log, "warning", boom)
+    migration._run_adapter(["adapter"], timeout=5)
+    assert "taskkill /F /T /PID 4243" in events and "kill" in events        # the walk ran and the process was killed
+
+
+def test_the_taskkill_fallback_runs_even_when_an_unexpected_error_propagates(monkeypatch):
+    _, events = _windows(monkeypatch, fail={"terminate-unexpected", "close"})
+    with pytest.raises(RuntimeError, match="does not expect"):
+        migration._run_adapter(["adapter"], timeout=5)
+    assert events.index("close:77") < events.index("taskkill /F /T /PID 4243")   # CloseHandle failed, so the tree is walked
+    assert "kill" in events                                                 # and the process itself is killed
+
+
 def test_windows_logs_a_taskkill_that_fails(monkeypatch, caplog):
     _windows(monkeypatch, fail={"close"}, taskkill_exit=128)
     migration._run_adapter(["adapter"], timeout=5)
     (record,) = _warned_about(caplog, 4243)
-    assert 128 in record.args                                               # the pid and the exit code, not the wording
+    assert record.args == (4243, 128)                                       # the pid and the exit code, not the wording
 
 
 def test_windows_job_is_closed_before_the_migration_lock_is_released(tmp_path, monkeypatch):
