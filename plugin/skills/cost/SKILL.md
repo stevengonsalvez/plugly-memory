@@ -72,7 +72,9 @@ for cand in \
 done
 if [ -z "$COST_PY" ]; then
   echo "reflect_cost.py not found — install/update the reflect plugin (v4+):"
-  echo "  claude plugin update plugly-memory@plugly-memory"
+  echo "  already on plugly-memory:  claude plugin update plugly-memory@plugly-memory"
+  echo "  legacy reflect@ainb-reflect-memory: claude plugin uninstall reflect@ainb-reflect-memory"
+  echo "  then: claude plugin marketplace add stevengonsalvez/plugly-memory && claude plugin install plugly-memory@plugly-memory"
   exit 1
 fi
 
@@ -166,7 +168,11 @@ uncached split, the model, the $est, and call out any outlier transcript.
 ## Troubleshooting
 
 - **"reflect_cost.py not found"** — the installed plugin predates v4. Run
-  `claude plugin update plugly-memory@plugly-memory` and restart.
+  `claude plugin update plugly-memory@plugly-memory` and restart. A legacy
+  `reflect@ainb-reflect-memory` install cannot update to the new id: run
+  `claude plugin uninstall reflect@ainb-reflect-memory`, then
+  `claude plugin marketplace add stevengonsalvez/plugly-memory` and
+  `claude plugin install plugly-memory@plugly-memory`, and restart.
 - **All rows show model `?` and 0 tokens** — pre-v4 events only; run the
   backfill above.
 - **No events at all** — the drain hasn't run in the window, or
