@@ -95,7 +95,7 @@ PLUGLY_MEMORY_SCRIPTS_DIR="$SCRIPTS_DIR" REFLECT_SCRIPTS_DIR="$SCRIPTS_DIR" "$RE
 $END_MARKER
 EOF
 bash -n "$TMP_TARGET" || { echo "error: generated wrapper failed validation; $TARGET left unchanged" >&2; exit 1; }
-chmod +x "$TMP_TARGET"
+chmod 755 "$TMP_TARGET"      # mktemp starts at 0600; the wrapper must stay readable and runnable for everyone
 mv -f "$TMP_TARGET" "$TARGET"
 trap - EXIT
 echo "reflect SG2: installed post-commit capture into $HOOKS_DIR"

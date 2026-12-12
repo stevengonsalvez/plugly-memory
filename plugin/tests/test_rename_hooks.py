@@ -162,3 +162,47 @@ def test_codex_drain_never_delegates_to_another_plugins_script(tmp_path):
     subprocess.run(["bash", str(codex)], env=env, capture_output=True, text=True, timeout=30,
                    stdin=subprocess.DEVNULL)
     assert not marker.exists()
+
+
+def test_git_wrapper_refresh_leaves_it_readable_and_executable_for_everyone(tmp_path):
+    import shutil
+    import stat
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    source = tmp_path / "plugin" / "hooks"
+    source.mkdir(parents=True)
+    shutil.copy2(PLUGIN / "hooks" / "install_post_commit.sh", source)
+    (source / "post_commit.sh").write_text("#!/bin/sh\nexit 0\n")
+    install = ["bash", str(source / "install_post_commit.sh"), str(repo)]
+    old_umask = os.umask(0o077)               # a restrictive umask must not leak into the shared wrapper
+    try:
+        subprocess.run(install, check=True, capture_output=True, text=True)
+        subprocess.run(install, check=True, capture_output=True, text=True)
+    finally:
+        os.umask(old_umask)
+    mode = stat.S_IMODE((repo / ".git" / "hooks" / "post-commit").stat().st_mode)
+    assert mode == 0o755, oct(mode)
+
+
+def test_registered_install_wins_over_a_newer_stale_cache_for_codex_delegation(tmp_path):
+    marker = tmp_path / "marker.log"
+    codex = _codex_copy(tmp_path, "plugly-memory")
+    registered = tmp_path / ".claude/plugins/cache/plugly-memory/plugly-memory/6.0.0"
+    stale = tmp_path / ".claude/plugins/cache/plugly-memory/plugly-memory/5.0.0"
+    good = _fake_drain(registered, marker, "hooks")
+    _fake_drain(stale, marker, "hooks")
+    base = codex.stat().st_mtime
+    os.utime(codex, (base - 200, base - 200))
+    os.utime(good, (base - 100, base - 100))
+    os.utime(stale.joinpath("hooks/reflect-drain-bg.sh"), (base + 100, base + 100))   # newest, not registered
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.write_text(json.dumps({"enabledPlugins": {"plugly-memory@plugly-memory": True}}))
+    (tmp_path / ".claude/plugins/installed_plugins.json").write_text(json.dumps(
+        {"version": 2, "plugins": {"plugly-memory@plugly-memory": [{"scope": "user", "installPath": str(registered)}]}}))
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "REFLECT_STATE_DIR": str(tmp_path / "state")}
+    result = subprocess.run(["bash", str(codex)], env=env, capture_output=True, text=True, timeout=30,
+                            stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text().strip() == f"delegated:{good}"
