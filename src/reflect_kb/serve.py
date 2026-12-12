@@ -444,45 +444,39 @@ class KnowledgeBase:
         return archive_dir / f"{stem}.okf-prior-status"
 
     @classmethod
-    def _stamp_archived(cls, md: Path, marker: Path, *, archived: bool) -> None:
-        """Mirror archive state into OKF `status` via the Rule S9 carve-out.
+    def _stamp_archived(cls, md: Path, marker: Path) -> None:
+        """Mirror an archive into OKF `status` via the Rule S9 carve-out.
 
-        Archive sets `status: deprecated` and records the prior value in
-        `marker`; restore puts that prior value back and drops the marker. A
-        note that was already deprecated, or carries a status outside OKF's
-        vocabulary (observations use `active|retired`), is left untouched and
-        gets no marker, so restore leaves it untouched too.
+        Sets `status: deprecated` and records the prior value in `marker` so
+        restore undoes exactly this. A note that was already deprecated, or
+        carries a status outside OKF's vocabulary (observations use
+        `active|retired`), is left untouched and gets no marker.
 
         Runs AFTER the move, so nothing may escape: the move is the archive,
         and a stamp failure is logged to the reflect error sink instead.
         """
         try:
             text = md.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
-            if archived:
-                status = okf.parse_note(text)[0].get("status")
-                if status is not None and status not in okf.STATUSES:
-                    return
-                if status == "deprecated":
-                    return
-                updated = okf.set_lifecycle_fields(text, status="deprecated")
-                # Marker before the note: if the note write fails, restore
-                # still resets to the prior value (a no-op on disk).
-                marker.write_text(status or "")
-                cls._atomic_write(md, updated)
+            status = okf.parse_note(text)[0].get("status")
+            if status == "deprecated" or (status is not None and status not in okf.STATUSES):
+                # A stale marker would make restore rewrite this status.
+                marker.unlink(missing_ok=True)
                 return
-            if not marker.exists():
-                return
-            prior = marker.read_text().strip() or None
-            updated = okf.set_lifecycle_fields(text, status=prior)
-            if updated != text:
-                cls._atomic_write(md, updated)
-            marker.unlink()
+            updated = okf.set_lifecycle_fields(text, status="deprecated")
+            # Marker before the note: if the note write fails, restore
+            # still resets to the prior value (a no-op on disk).
+            marker.write_text(status or "")
+            cls._atomic_write(md, updated)
         except Exception as exc:  # noqa: BLE001 (post-move: must not fail the mutation)
-            try:
-                _err.append("warn", "serve", "okf_status_stamp_failed",
-                            f"{md.name}: {exc}", {"archived": archived})
-            except Exception:  # noqa: BLE001, S110 (the error sink is best-effort)
-                pass
+            cls._log_stamp_failure(md, exc, archived=True)
+
+    @staticmethod
+    def _log_stamp_failure(md: Path, exc: Exception, *, archived: bool) -> None:
+        try:
+            _err.append("warn", "serve", "okf_status_stamp_failed",
+                        f"{md.name}: {exc}", {"archived": archived})
+        except Exception:  # noqa: BLE001, S110 (the error sink is best-effort)
+            pass
 
     def archive(self, doc_id: str) -> Dict[str, Any]:
         """Soft-archive: move note + sidecar out of documents/ into archived/.
@@ -505,8 +499,7 @@ class KnowledgeBase:
                 raise MutationError(f"archive already contains {md.name}")
             self._move_pair(md, dest_dir / md.name,
                             sidecar, dest_dir / (md.stem + ".entities.yaml"))
-            self._stamp_archived(dest_dir / md.name,
-                                 self._status_marker(dest_dir, md.stem), archived=True)
+            self._stamp_archived(dest_dir / md.name, self._status_marker(dest_dir, md.stem))
             self._dequeue_from_compress(doc_id)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": True, "graph_index_stale": True}
@@ -531,10 +524,26 @@ class KnowledgeBase:
             if (docs_dir / src.name).exists():
                 raise MutationError(f"a live note already occupies {src.name}")
             sidecar = adir / (src.stem + ".entities.yaml")
-            self._move_pair(src, docs_dir / src.name,
-                            sidecar, docs_dir / (src.stem + ".entities.yaml"))
-            self._stamp_archived(docs_dir / src.name,
-                                 self._status_marker(adir, src.stem), archived=False)
+            marker = self._status_marker(adir, src.stem)
+            archived_text = src.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
+            restored_text = archived_text
+            if marker.exists():
+                prior = marker.read_text().strip() or None
+                restored_text = okf.set_lifecycle_fields(archived_text, status=prior)
+            # Status first, marker last: a failure before the move lands leaves the archived state.
+            if restored_text != archived_text:
+                self._atomic_write(src, restored_text)
+            try:
+                self._move_pair(src, docs_dir / src.name,
+                                sidecar, docs_dir / (src.stem + ".entities.yaml"))
+            except BaseException:
+                if restored_text != archived_text and src.exists():
+                    self._atomic_write(src, archived_text)
+                raise
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:  # restored already; archive drops a stale marker
+                self._log_stamp_failure(src, exc, archived=False)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": False, "graph_index_stale": True}
 

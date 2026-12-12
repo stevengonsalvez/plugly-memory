@@ -652,3 +652,35 @@ def test_serve_restore_puts_back_the_prior_status(tmp_path, prior):
     archived, restored = _archive_round_trip(tmp_path, original)
     assert okf.parse_note(archived)[0]["status"] == "deprecated"
     assert restored == original
+
+
+@pytest.mark.parametrize("failing_step", ["_atomic_write", "_move_pair"])
+def test_serve_restore_failure_leaves_the_archived_state(tmp_path, monkeypatch, failing_step):
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    original = okf.normalize_note(LEGACY_NOTE, actor="a/1")
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    live.write_text(original)
+    kb = KnowledgeBase(kb_root)
+    kb.archive("lrn-legacy-abc123")
+    archived = kb_root / "archived" / live.name
+    marker = kb_root / "archived" / "lrn-legacy-abc123.okf-prior-status"
+    archived_text = archived.read_text()
+
+    real = getattr(KnowledgeBase, failing_step)
+    calls = []
+
+    def fail_once(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return real(*args)
+
+    monkeypatch.setattr(KnowledgeBase, failing_step, staticmethod(fail_once))
+    with pytest.raises(OSError, match="disk full"):
+        kb.restore("lrn-legacy-abc123")
+    assert not live.exists()
+    assert archived.read_text() == archived_text and marker.exists()
+
+    kb.restore("lrn-legacy-abc123")
+    assert live.read_text() == original and not marker.exists()
