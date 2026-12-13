@@ -42,18 +42,20 @@ The `reflect` command remains a compatibility alias; existing memory paths and `
 The engine lives at the repo root, install it with `uv` and the `[graph]` extra (pulls the full GraphRAG + vector stack). plugly-memory embeds on the CPU, so pin the CPU torch build with `--torch-backend cpu`, it skips ~4GB of CUDA wheels the GPU build would drag in:
 
 ```bash
-uv tool install --upgrade --torch-backend cpu \
+uv tool install --upgrade --python 3.13 --torch-backend cpu \
   'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
 ```
 
 Verify with `plugly-memory --version`.
+
+> **Platform notes.** `--python 3.13` is needed: uv's default Python 3.14 has no `gensim` wheel. On macOS drop `--torch-backend cpu` (Apple Silicon PyPI torch is fine). Intel macOS needs Python 3.12 plus version constraints. See the [platform install notes](docs/rename-migration.md#platform-install-notes) for the exact commands.
 
 > **On a GPU box that wants CUDA torch?** Drop `--torch-backend cpu` (or set it to `auto`). Everything else is identical.
 
 > **`error: unexpected argument '--torch-backend'` (or a bare `Usage:` line)?** Your `uv` predates the flag (needs ≥ 0.6). Either `uv self update`, or use the env-var form, same effect:
 >
 > ```bash
-> UV_TORCH_BACKEND=cpu uv tool install --upgrade \
+> UV_TORCH_BACKEND=cpu uv tool install --upgrade --python 3.13 \
 >   'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
 > ```
 
