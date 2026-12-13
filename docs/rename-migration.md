@@ -242,14 +242,17 @@ latest=$(for d in "$cache"/*/; do [ -d "$d" ] && basename "$d"; done | sort -t. 
 
 What it guarantees:
 
-- **One run at a time.** A lock is held for the whole run, rollback included. A second
-  run refuses while it is held; a lock left by a dead process is reclaimed.
+- **One run at a time.** A kernel lock (`flock` through `perl`, both on stock macOS) is
+  keyed to your launchd user domain, not to any directory option, and is held for the
+  whole run, rollback included. It dies with the process, so there is no stale lock.
 - **Validates first.** The version directory needs `hooks/` and all five
-  `launchd/com.plugly-memory.*.plist` templates, and `launchctl print-disabled` must
-  succeed (an unreadable disabled state aborts). A legacy job that is loaded but has no
-  plist in `~/Library/LaunchAgents`, a legacy plist that is a symlink, or a canonical
-  label that is already loaded also stop the run. All path options are made absolute.
-  Nothing is changed in any of these cases.
+  `launchd/com.plugly-memory.*.plist` templates; `launchctl print-disabled` must
+  succeed; and the loaded state of every involved label must be known (a failed
+  `launchctl print` is not read as "not loaded"). A legacy job that is loaded but has
+  no plist in `~/Library/LaunchAgents`, a legacy plist that is a symlink, a canonical
+  label that is already loaded, a backup directory that is or sits inside
+  `LaunchAgents` (aliases included), and paths containing control characters all stop
+  the run with nothing changed. Path options are made absolute.
 - **Renders safely.** Each replacement is rendered with XML escaping (no `sed`, so `&`,
   `\` and `|` in a path are safe) and checked with `plutil -lint` before any job or
   file is touched.
@@ -257,27 +260,33 @@ What it guarantees:
   `LaunchAgents` or it is loaded. A canonical job is never started for a legacy twin
   you did not run (`synthesis`, `idle`, `forget` stay off unless they were in use).
 - **Keeps each job's state.** Per label it snapshots whether the legacy job was loaded
-  and whether its launchd override was disabled. A disabled legacy job stays disabled
-  and its replacement is installed disabled and never started. A job that was stopped is
-  not started.
-- **Confirms before it moves anything.** A job is booted out and confirmed unloaded
-  before its plist is touched. If it will not unload, its plist is left alone and the
-  run stops.
+  and its launchd override (unset, disabled or enabled). A disabled legacy job stays
+  disabled and its replacement is installed disabled and never started; a stopped job
+  is not started. Overrides are written only when needed and restored from the
+  snapshot. launchd has no way to unset an override, so a replacement disabled to mirror
+  a disabled legacy job stays disabled after rollback (its plist is moved out anyway).
+- **Confirms before it moves anything.** Immediately before a job's plist is removed
+  or moved, the job is confirmed absent from launchd. If it will not unload, or its
+  state cannot be read, the plist is left alone and the run stops.
 - **Restorable.** Legacy plists are copied to `~/.plugly-memory/launchd-legacy` (a
-  private directory) with a SHA-256 digest recorded in a manifest that journals each
-  label as `pending`, `cutover` or `done`. If a replacement fails to bootstrap, that
-  label is restored and verified (plist, override, loaded state) and the run stops,
-  naming any labels already migrated. If that recovery itself fails the run exits 3,
-  keeps the manifest, and `--rollback` finishes the job once the cause is fixed.
+  private directory). A versioned, strictly validated manifest records the SHA-256 of
+  each backup, the user domain, the plugin link's previous target and a per-label
+  journal (`pending`, `cutover`, `done`, `restored`). Backups and the journal are
+  flushed with `sync` before a live plist is removed (best effort on macOS). If a
+  replacement fails to bootstrap, that label is restored and verified and the run
+  stops, naming any labels already migrated. If that recovery itself fails the run
+  exits 3 and keeps the manifest; `--rollback` finishes the job once the cause is fixed.
 
-To undo, run the same script with `--rollback`. For each label it cut over, it
-checks the legacy plist (live file or backup) against the recorded digest and stops on a
-mismatch before changing anything. It then boots out the canonical job (confirming it
-is unloaded), moves its plist out of `LaunchAgents` into
-`~/.plugly-memory/launchd-legacy/canonical`, restores the legacy plist, restores both
-labels' launchd overrides, and restarts the legacy job only if it was running before.
-Labels it never reached are left alone. It also restores the plugin link to its
-previous target. A completed migration blocks a second run until you roll back.
+To undo, run the same script with `--rollback`. It refuses (exit 3, manifest and
+files untouched) if the manifest is malformed, from an older version of the script, or
+written for a different `LaunchAgents` directory or user id, or if a backup or live
+legacy plist no longer matches its recorded digest. Otherwise, for each label it cut
+over, it boots out the canonical job (confirming it is gone), moves its plist out of
+`LaunchAgents` into `~/.plugly-memory/launchd-legacy/canonical`, restores the legacy
+plist and the canonical label's override, and restarts the legacy job only if it was
+running before. Labels it never reached, or already restored, are skipped. It points
+the plugin link back to its previous target, unless someone has repointed it since. A
+completed migration blocks a second run until you roll back.
 
 ```bash
 cache=~/.claude/plugins/cache/plugly-memory/plugly-memory
