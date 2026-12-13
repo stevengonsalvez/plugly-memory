@@ -251,15 +251,27 @@ plugly-memory reindex [OPTIONS]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--force` | false | Clear the graph cache before rebuilding |
+| `--force` | false | Rebuild every document from scratch (the live index stays in place until the rebuild completes) |
+| `--batch-size N` | 50 | Documents held in memory and committed per batch |
+| `--max-seconds N` | none | Stop after the current batch once N seconds have passed (exit code 75); the next run continues |
 
 ### What it does
 
 1. Reads all `.md` files in `documents/`.
 2. Auto-generates missing `.entities.yaml` sidecars (heuristic extraction, no LLM).
 3. Builds a batch of `(text, entities)` tuples.
-4. Calls `engine.insert_documents_batch(batch)`, batch mode avoids nano-graphrag state issues
-   with sequential inserts (community reports dropped, KV persistence skipped).
+4. Calls `engine.insert_documents_batch(batch)` once per `--batch-size` documents, batch mode avoids
+   nano-graphrag state issues with sequential inserts (community reports dropped, KV persistence skipped).
+
+The build happens in a stage directory (`nano_graphrag_cache.build/`) and replaces the live
+`nano_graphrag_cache/` only when it is complete, so a killed, OOM'd or timed-out run never leaves
+recall without an index. A run killed between batches resumes where it stopped; a run killed in
+the middle of a batch is discarded and restarts from the live index. Only one reindex runs at a time.
+`plugly-memory add` waits up to 10 seconds for a running reindex, then saves the document and leaves
+indexing to that run or the next one.
+
+**Disk:** the stage is a full copy of the live cache, so a reindex needs roughly twice the cache
+size on disk until it publishes.
 
 ### Examples
 
@@ -275,8 +287,10 @@ plugly-memory reindex --force
 
 - Batch indexing is preferred over sequential inserts. Calling `plugly-memory add` for every document
   individually can produce an inconsistent graph; use `plugly-memory reindex` after a bulk import.
-- `--force` deletes the `nano_graphrag_cache/` directory before rebuilding. On a large KB this
+- `--force` rebuilds into the stage directory and swaps it in at the end. On a large KB this
   can take several minutes.
+- This staged build applies to the file-based (nano-graphrag) cache only. The shared Postgres
+  backend does not benefit from it yet.
 - Run after `plugly-memory generate-sidecars` to incorporate newly generated entity data.
 
 ---
