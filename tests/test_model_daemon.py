@@ -18,6 +18,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -190,24 +191,6 @@ def serve_env(tmp_path, monkeypatch):
             p.wait(timeout=10)
 
 
-def test_second_daemon_exits_first_keeps_serving(serve_env):
-    """The per-key daemon lock makes serve() a singleton: a second start
-    exits at once and leaves the first one's socket and service intact."""
-    tmp_path, procs = serve_env
-    first = _spawn_serve(tmp_path, "120")
-    procs.append(first)
-    _wait_ping()
-    ino = os.stat(model_daemon.socket_path()).st_ino
-
-    second = _spawn_serve(tmp_path, "120")
-    procs.append(second)
-    assert second.wait(timeout=10) == 0
-
-    assert first.poll() is None
-    assert os.stat(model_daemon.socket_path()).st_ino == ino
-    assert model_daemon._request({"op": "ping"}, timeout=2.0)
-
-
 def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
     """A daemon that holds the lock but can't accept (backlog full: connect()
     times out) is busy, not dead: the client waits then falls back, without
@@ -253,65 +236,6 @@ def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
         lock.close()
 
 
-def test_parallel_cold_clients_spawn_one_daemon(serve_env, monkeypatch):
-    """N clients racing a cold start spawn exactly one daemon: the spawn lock
-    stays held until the child owns the daemon lock, so a late client sees a
-    running daemon instead of spawning its own."""
-    import threading
-
-    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
-    monkeypatch.setenv("REFLECT_IDLE_TIMEOUT", "120")
-    real_popen = subprocess.Popen
-    spawned: list = []
-
-    def spy(*a, **k):
-        spawned.append(a)
-        return real_popen(*a, **k)
-
-    monkeypatch.setattr(model_daemon.subprocess, "Popen", spy)
-
-    n = 16
-    barrier = threading.Barrier(n)
-    results: list = []
-
-    def client():
-        barrier.wait()
-        results.append(model_daemon._ensure_daemon())
-
-    threads = [threading.Thread(target=client) for _ in range(n)]
-    try:
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=60)
-        assert len(results) == n and all(results), results
-        assert len(spawned) == 1, f"{len(spawned)} daemons spawned for {n} clients"
-    finally:
-        model_daemon._request({"op": "shutdown"}, timeout=5.0)
-
-
-def test_idle_exit_waits_for_in_flight_request(serve_env):
-    """A request that outlasts the idle limit still gets its reply: the
-    watchdog skips idle exit while a handler is running."""
-    tmp_path, procs = serve_env
-    src = (
-        "import time\n"
-        "from reflect_kb import model_daemon as m\n"
-        "m._Server.handle = lambda self, req: (time.sleep(4), {'ok': True})[1]\n"
-        "m.serve()\n"
-    )
-    env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": "1"}
-    env.pop("REFLECT_NO_DAEMON", None)
-    d = subprocess.Popen([sys.executable, "-c", src], env=env)
-    procs.append(d)
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and not model_daemon._connectable():
-        time.sleep(0.1)
-    assert model_daemon._request({"op": "embed", "texts": []}, timeout=20.0), (
-        "daemon idled out mid-request"
-    )
-
-
 def test_orphaned_daemon_exits(serve_env):
     """A daemon whose socket path was unlinked (unreachable) exits on its
     own, even with idle-exit disabled."""
@@ -323,24 +247,374 @@ def test_orphaned_daemon_exits(serve_env):
     assert d.wait(timeout=15) == 0
 
 
-@pytest.mark.parametrize("stalled_client", [False, True])
-def test_idle_exit_fires_without_traffic(serve_env, stalled_client):
-    """Idle exit needs no accept() activity: it fires with no traffic, and
-    even while the serving thread is stuck on a client that sent nothing."""
+def test_idle_exit_fires_while_serving_thread_is_stalled(serve_env):
+    """Idle exit needs no accept()/handler progress: it fires even while the
+    serving thread is stuck on a client that connected and sent nothing."""
     tmp_path, procs = serve_env
     d = _spawn_serve(tmp_path, "2")
     procs.append(d)
     _wait_ping()
-    stall = None
-    if stalled_client:
-        stall = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        stall.connect(str(model_daemon.socket_path()))  # no request line sent
+    stall = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stall.connect(str(model_daemon.socket_path()))  # no request line sent
     try:
         assert d.wait(timeout=20) == 0
     finally:
-        if stall:
-            stall.close()
+        stall.close()
     assert not model_daemon.socket_path().exists()
+
+
+# ---------------------------------------------------------------------------
+# Forced-interleaving tests. Each pins one race with events/gates instead of
+# hoping the scheduler lands in the window; each fails on 8bc9a6f.
+# ---------------------------------------------------------------------------
+
+
+def _try_flock(path: Path, hold: bool = False):
+    """Non-blocking exclusive flock. Returns the open file when ``hold``
+    (caller closes it), True/False otherwise."""
+    import fcntl
+
+    fd = open(path, "a")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fd.close()
+        return False
+    if hold:
+        return fd
+    fd.close()
+    return True
+
+
+def _poll(cond, timeout: float) -> bool:
+    """Wait for a condition that is expected to BECOME true (bounded)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def _spawn_script(tmp_path, src: str, idle: str = "120") -> subprocess.Popen:
+    env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": idle}
+    env.pop("REFLECT_NO_DAEMON", None)
+    return subprocess.Popen(
+        [sys.executable, "-c", src],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
+class _FakeSpawner:
+    """Stands in for subprocess.Popen: a 'child' thread that starts only when
+    the test opens ``gate``, then takes the real daemon lock, binds the real
+    socket and acknowledges over the pass_fds pipe, as serve() does."""
+
+    def __init__(self):
+        self.popens: list = []
+        self.procs: list = []
+        self.popened = threading.Event()
+        self.gate = threading.Event()
+        self._held: list = []
+
+    def __call__(self, args, **kw):
+        self.popens.append(args)
+        fds = kw.get("pass_fds") or ()
+        ack = os.dup(fds[0]) if fds else None  # parent closes its own copy
+        proc = _FakeProc()
+        self.procs.append(proc)
+        threading.Thread(target=self._child, args=(proc, ack), daemon=True).start()
+        self.popened.set()
+        return proc
+
+    def _child(self, proc, ack):
+        self.gate.wait()
+        # The real lock call, with its retries: another client's momentary
+        # probe of .daemonlock must not make this child lose the lock.
+        if not proc.killed and model_daemon._take_daemon_lock():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(model_daemon.socket_path()))
+            srv.listen(4)
+            self._held.append(srv)
+            if ack is not None:
+                os.write(ack, b"1")
+        if ack is not None:
+            os.close(ack)  # no byte + EOF = "I do not own the lock"
+
+    def close(self):
+        self.gate.set()
+        for h in self._held:
+            h.close()
+        if model_daemon._DAEMON_LOCK_FD is not None:  # the fake child's lock
+            model_daemon._DAEMON_LOCK_FD.close()
+            model_daemon._DAEMON_LOCK_FD = None
+
+
+class _FakeProc:
+    returncode = 0
+
+    def __init__(self):
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return 0
+
+
+@pytest.fixture()
+def spawner(serve_env, monkeypatch):
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    fake = _FakeSpawner()
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", fake)
+    yield fake
+    fake.close()
+
+
+def test_probe_cannot_release_spawn_lock_before_child_owns_daemon_lock(spawner):
+    """Another client's liveness probe briefly holds .daemonlock while our
+    spawned child has not started yet. The spawn lock must stay held until
+    the child acknowledges: at 8bc9a6f the probe fooled the spawner into
+    releasing it, and the next client spawned a second daemon."""
+    results: list = []
+    clients = [
+        threading.Thread(target=lambda: results.append(model_daemon._ensure_daemon()))
+        for _ in range(2)
+    ]
+    clients[0].start()
+    assert spawner.popened.wait(5), "client never spawned"
+
+    probe = _try_flock(model_daemon._runtime_path(".daemonlock"), hold=True)
+    assert probe, "probe could not take the daemon lock"
+    try:
+        # Give the spawner every chance to (wrongly) hand off while the probe
+        # lock is held: success means the spawn lock was released early.
+        released_early = _poll(
+            lambda: _try_flock(model_daemon._runtime_path(".spawnlock")), 1.0
+        )
+    finally:
+        probe.close()
+    assert not released_early, "spawn lock released before the child owned the daemon lock"
+
+    clients[1].start()  # a late client, with no daemon visible yet
+    spawner.gate.set()  # now the child starts, takes the lock, acks
+    for t in clients:
+        t.join(timeout=30)
+    assert results == [True, True], results
+    assert len(spawner.popens) == 1, f"{len(spawner.popens)} daemons spawned"
+
+
+def test_silent_child_is_reaped_and_spawn_lock_released(spawner, monkeypatch):
+    """A child that never acknowledges is killed, the spawn lock is freed and
+    the client falls back in-proc (and backs off)."""
+    monkeypatch.setattr(model_daemon, "_SPAWN_HANDOFF_S", 0.3)
+    monkeypatch.setattr(model_daemon, "_SPAWN_WAIT_S", 1.0)
+    assert model_daemon._ensure_daemon() is False
+    assert len(spawner.procs) == 1 and spawner.procs[0].killed, "child not reaped"
+    assert _try_flock(model_daemon._runtime_path(".spawnlock")), "spawn lock leaked"
+    assert model_daemon._CLIENT_RETRY_AT > time.monotonic()
+
+
+def test_connect_wait_reenters_startup_when_daemon_lock_clears(spawner, monkeypatch):
+    """The lock owner exits while a client waits: the client must start a
+    replacement then, not wait out the deadline on a daemon that is gone."""
+    monkeypatch.setattr(model_daemon, "_SPAWN_WAIT_S", 2.0)
+    spawner.gate.set()  # a spawned child starts at once
+    dying = _try_flock(model_daemon._runtime_path(".daemonlock"), hold=True)
+    assert dying
+    seen_held = threading.Event()
+    real = model_daemon._daemon_running
+    client_thread: list = []
+
+    def spy():
+        r = real()
+        if r and threading.current_thread() is client_thread[0]:
+            seen_held.set()
+        return r
+
+    monkeypatch.setattr(model_daemon, "_daemon_running", spy)
+    results: list = []
+    t = threading.Thread(target=lambda: results.append(model_daemon._ensure_daemon()))
+    client_thread.append(t)
+    t.start()
+    try:
+        assert seen_held.wait(5), "client never saw the held lock"
+    finally:
+        dying.close()  # the daemon exits
+    assert spawner.popened.wait(4), "client kept waiting on a daemon that exited"
+    t.join(timeout=30)
+    assert results == [True]
+
+
+def test_idle_exit_refuses_requests_after_the_decision(serve_env):
+    """Idle/admission interleaving, forced: the watchdog has decided to exit
+    but the process is still alive and accepting (held at the unlink step).
+    A request arriving now must be refused, never started. At 8bc9a6f the
+    decision was not atomic with admission, so the handler started and the
+    process then died under it."""
+    tmp_path, procs = serve_env
+    g = {n: str(tmp_path / n) for n in ("decided", "go", "handling", "release")}
+    src = f"""
+import os, time
+from reflect_kb import model_daemon as m
+m._WATCH_INTERVAL_S = 0.05
+G = {g!r}
+def wait_for(name):
+    while not os.path.exists(G[name]):
+        time.sleep(0.01)
+real_unlink = m._unlink_if_owned
+def gated_unlink(sp, ino):
+    open(G["decided"], "w").close()
+    wait_for("go")
+    real_unlink(sp, ino)
+m._unlink_if_owned = gated_unlink
+def handle(self, req):
+    open(G["handling"], "w").close()
+    wait_for("release")
+    return {{"ok": True}}
+m._Server.handle = handle
+m.serve()
+"""
+    d = _spawn_script(tmp_path, src, idle="1")
+    procs.append(d)
+    result: list = []
+    client = None
+    try:
+        assert _poll(lambda: os.path.exists(g["decided"]), 20), "idle exit never decided"
+        client = threading.Thread(
+            target=lambda: result.append(model_daemon._request({"op": "ping"}, timeout=15))
+        )
+        client.start()
+        _poll(lambda: os.path.exists(g["handling"]) or bool(result), 10)
+        assert not os.path.exists(g["handling"]), "request admitted after idle exit was decided"
+        assert result == [None], "refused request should drop the connection"
+    finally:
+        for n in ("go", "release"):
+            open(g[n], "w").close()
+        if client:
+            client.join(timeout=15)
+    assert d.wait(timeout=15) == 0
+
+
+def test_busy_request_defers_idle_exit_only_up_to_the_cap():
+    st = model_daemon._Server()
+    t0 = st.last_used
+    assert st.begin()
+    assert not st.decide_exit(10, False, now=t0 + 50), "in-flight request must hold off idle exit"
+    assert st.decide_exit(10, False, now=t0 + 101), "a wedged request must not pin the daemon"
+    assert not st.begin(), "admission stays closed once the exit is decided"
+
+    idle = model_daemon._Server()
+    assert not idle.decide_exit(10, False, now=idle.last_used + 5)
+    assert idle.decide_exit(10, False, now=idle.last_used + 11)
+    assert not idle.begin()
+
+
+def _serve_return_script(mode: str) -> str:
+    return f"""
+import fcntl, threading, time
+from reflect_kb import model_daemon as m
+m._WATCH_INTERVAL_S = 0.05
+if {mode!r} == "bindfail":
+    m.socket_path().mkdir()  # bind cannot succeed
+m.serve()
+print("returned", flush=True)
+time.sleep(1.0)  # an unstopped watchdog would exit the process in here
+fd = open(m._runtime_path(".daemonlock"), "a")
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    free = True
+except BlockingIOError:
+    free = False
+print("alive", free, [t.name for t in threading.enumerate() if "watchdog" in t.name], flush=True)
+"""
+
+
+@pytest.mark.parametrize("mode", ["shutdown", "bindfail"])
+def test_serve_return_stops_watchdog_and_releases_lock(serve_env, mode):
+    """serve() returning in a surviving process (shutdown op, bind failure)
+    must leave no watchdog behind to exit the caller, and must free the
+    daemon lock."""
+    tmp_path, procs = serve_env
+    d = _spawn_script(tmp_path, _serve_return_script(mode))
+    procs.append(d)
+    if mode == "shutdown":
+        _wait_ping()
+        assert model_daemon._request({"op": "shutdown"}, timeout=5.0)
+    out, _ = d.communicate(timeout=30)
+    assert out.split() == ["returned", "alive", "True", "[]"], out
+    assert d.returncode == 0
+
+
+def test_flock_failure_means_no_daemon(serve_env, monkeypatch):
+    """No lockless fallback. A daemon whose flock fails refuses to start; a
+    client whose flock fails runs in-proc and spawns nothing."""
+    tmp_path, procs = serve_env
+    src = """
+import errno, fcntl
+def no_flock(*a, **k):
+    raise OSError(errno.ENOLCK, "no locks")
+fcntl.flock = no_flock
+from reflect_kb import model_daemon as m
+m.serve()
+"""
+    d = _spawn_script(tmp_path, src)
+    procs.append(d)
+    assert d.wait(timeout=10) == 0, "daemon kept serving without the singleton lock"
+    assert not model_daemon.socket_path().exists()
+
+    import errno
+    import fcntl
+
+    def no_flock(*a, **k):
+        raise OSError(errno.ENOLCK, "no locks")
+
+    spawned: list = []
+    monkeypatch.setattr(fcntl, "flock", no_flock)
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", lambda *a, **k: spawned.append(a))
+    assert model_daemon._ensure_daemon() is False
+    assert spawned == []
+
+
+def test_legacy_socket_path_is_fenced_off(serve_env):
+    """Pre-lock daemons and clients use the unversioned socket name. This
+    code must neither talk to such a daemon nor touch its socket."""
+    tmp_path, procs = serve_env
+    legacy = tmp_path / f"reflect-md-{model_daemon._key()}.sock"
+    assert legacy != model_daemon.socket_path()
+    old_daemon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_daemon.bind(str(legacy))
+    old_daemon.listen(4)
+
+    def answer():
+        while True:
+            try:
+                c, _ = old_daemon.accept()
+            except OSError:
+                return
+            with c:
+                c.makefile("rwb").readline()
+                c.sendall(b'{"ok": true}\n')
+
+    threading.Thread(target=answer, daemon=True).start()
+    ino = os.stat(legacy).st_ino
+    try:
+        assert model_daemon._request({"op": "ping"}, timeout=2.0) is None, (
+            "client talked to a legacy daemon's socket"
+        )
+        d = _spawn_serve(tmp_path, "120")
+        procs.append(d)
+        _wait_ping()
+        assert model_daemon._request({"op": "shutdown"}, timeout=5.0)
+        assert d.wait(timeout=10) == 0
+        assert os.stat(legacy).st_ino == ino, "new daemon replaced a legacy socket"
+    finally:
+        old_daemon.close()
 
 
 def test_singleflight_serializes(tmp_path):
