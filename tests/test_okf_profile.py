@@ -772,6 +772,41 @@ def test_serve_restore_rerun_finishes_after_a_failure_at_any_step(
     assert not list(adir.iterdir())
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+def test_serve_restore_retry_attaches_an_orphan_sidecar_only_to_its_own_note(
+        tmp_path, monkeypatch, replaced):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    original = okf.set_lifecycle_fields(okf.normalize_note(LEGACY_NOTE, actor="a/1"),
+                                        status="stable")
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    live.write_text(original)
+    live_sidecar = live.with_name("lrn-legacy-abc123.entities.yaml")
+    live_sidecar.write_text("entities: []\n")
+    kb = KnowledgeBase(kb_root)
+    kb.archive("lrn-legacy-abc123")
+    archived_sidecar = kb_root / "archived" / live_sidecar.name
+
+    with monkeypatch.context() as m:
+        _fail_restore_after("note_moved", m, live, archived_sidecar, None)
+        with pytest.raises(OSError):
+            kb.restore("lrn-legacy-abc123")
+    replacement = original.replace("A body line", "A replacement body line")
+    if replaced:
+        live.write_text(replacement)
+
+    result = kb.restore("lrn-legacy-abc123")
+    if replaced:
+        assert result["orphan_sidecar"] == "archived/lrn-legacy-abc123.entities.yaml"
+        assert archived_sidecar.exists() and not live_sidecar.exists()
+        assert live.read_text() == replacement
+    else:
+        assert "orphan_sidecar" not in result
+        assert live_sidecar.read_text() == "entities: []\n" and not archived_sidecar.exists()
+        assert not list((kb_root / "archived").iterdir())
+
+
 class _Crash(Exception):
     """A process death: escapes every OSError handler in the code under test."""
 

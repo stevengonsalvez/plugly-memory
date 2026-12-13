@@ -27,6 +27,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -443,6 +444,21 @@ class KnowledgeBase:
         """
         return archive_dir / f"{stem}.okf-prior-status"
 
+    @staticmethod
+    def _sidecar_owner(archive_dir: Path, stem: str) -> Path:
+        """Archive-side record of the note (id, sha256) an archived sidecar belongs to."""
+        return archive_dir / f"{stem}.sidecar-owner.json"
+
+    @staticmethod
+    def _owns_sidecar(owner: Path, doc_id: str, live_md: Path) -> bool:
+        """True only when the live note is the one archived with the sidecar."""
+        try:
+            rec = json.loads(owner.read_text(encoding="utf-8"))
+            digest = hashlib.sha256(live_md.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            return False
+        return isinstance(rec, dict) and rec.get("id") == doc_id and rec.get("sha256") == digest
+
     @classmethod
     def _stamp_archived(cls, md: Path, marker: Path) -> None:
         """Mirror an archive into OKF `status` via the Rule S9 carve-out.
@@ -496,10 +512,15 @@ class KnowledgeBase:
             if (dest_dir / md.name).exists():
                 raise MutationError(f"archive already contains {md.name}")
             marker = self._status_marker(dest_dir, md.stem)
-            try:  # a stale marker would make restore rewrite the status
+            owner = self._sidecar_owner(dest_dir, md.stem)
+            try:  # stale records would misdirect a later restore
                 marker.unlink(missing_ok=True)
+                owner.unlink(missing_ok=True)
+                if sidecar is not None:
+                    digest = hashlib.sha256(md.read_bytes()).hexdigest()
+                    owner.write_text(json.dumps({"id": doc_id, "sha256": digest}), encoding="utf-8")
             except OSError as exc:
-                raise MutationError(f"cannot clear stale {marker.name}: {exc}") from exc
+                raise MutationError(f"cannot prepare archive records for {md.name}: {exc}") from exc
             self._move_pair(md, dest_dir / md.name,
                             sidecar, dest_dir / (md.stem + ".entities.yaml"))
             self._stamp_archived(dest_dir / md.name, marker)
@@ -569,16 +590,23 @@ class KnowledgeBase:
             sidecar = adir / (src.stem + ".entities.yaml")
             live_sidecar = docs_dir / sidecar.name
             marker = self._status_marker(adir, src.stem)
+            owner = self._sidecar_owner(adir, src.stem)
             if src.exists():
                 self._restore_note(src, docs_dir / src.name, sidecar, live_sidecar, marker)
             elif sidecar.exists():
+                if not self._owns_sidecar(owner, doc_id, docs_dir / src.name):
+                    return {"ok": True, "id": doc_id, "archived": False, "graph_index_stale": True,
+                            "orphan_sidecar": f"{_ARCHIVE_DIRNAME}/{sidecar.name}",
+                            "warning": "sidecar left in the archive: the live note is not "
+                                       "the one it was archived with"}
                 if live_sidecar.exists():
                     raise MutationError(f"a live sidecar already occupies {sidecar.name}")
                 sidecar.replace(live_sidecar)
-            try:
-                marker.unlink(missing_ok=True)
-            except OSError as exc:  # restored already; a re-run or the next archive clears it
-                self._log_stamp_failure(src, exc, archived=False)
+            for record in (owner, marker):  # marker last: a crash between leaves it for a retry
+                try:
+                    record.unlink(missing_ok=True)
+                except OSError as exc:  # restored already; a re-run or the next archive clears it
+                    self._log_stamp_failure(src, exc, archived=False)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": False, "graph_index_stale": True}
 
