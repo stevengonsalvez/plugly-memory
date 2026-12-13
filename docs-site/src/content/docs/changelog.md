@@ -29,7 +29,11 @@ versioning.
   spawned another; the orphan never idled out. The daemon now holds an exclusive
   flock on `.daemonlock` for its life (a second start exits at once), clients
   wait instead of replacing a live daemon, and a watchdog thread exits an
-  orphaned daemon (socket path no longer its inode) or an idle one.
+  orphaned daemon (socket path no longer its inode) or an idle one. Idle exit
+  never fires mid-request, and a client that failed to reach a daemon retries
+  after 60 s instead of for the life of the process. Daemons from older
+  versions hold no lock, so a host running mixed versions can briefly have two
+  daemons; it settles within one idle period.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now
