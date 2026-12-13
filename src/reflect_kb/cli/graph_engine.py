@@ -218,6 +218,23 @@ class LearningsGraphEngine:
 
         return embedding_func
 
+    def _make_llm_func(self):
+        """Passthrough LLM for nano-graphrag as a plain closure, NOT a bound method.
+
+        nano-graphrag runs ``dataclasses.asdict(self)`` (deepcopy) on every
+        insert, and deepcopy of a bound method copies its ``__self__``: this
+        engine, torch model included (~4 GiB transient RSS, minutes of copy
+        time per insert). A function is atomic to deepcopy.
+        """
+        engine = self
+
+        async def llm_func(prompt, system_prompt=None, history_messages=[], **kwargs):
+            return await engine._llm_complete(
+                prompt, system_prompt, history_messages, **kwargs
+            )
+
+        return llm_func
+
     def _is_entity_extraction_prompt(self, prompt: str) -> bool:
         """Detect nano-graphrag's entity extraction prompt."""
         lower = prompt[:200].lower()
@@ -293,16 +310,7 @@ class LearningsGraphEngine:
                 "Run: uv pip install nano-graphrag"
             )
 
-        # Plain closure, NOT the bound method: nano-graphrag runs
-        # dataclasses.asdict(self) (deepcopy) on every insert, and deepcopy of
-        # a bound method copies its __self__ -- this engine, torch model
-        # included (~4 GiB transient RSS, minutes of copy time per insert).
-        engine = self
-
-        async def llm_func(prompt, system_prompt=None, history_messages=[], **kwargs):
-            return await engine._llm_complete(
-                prompt, system_prompt, history_messages, **kwargs
-            )
+        llm_func = self._make_llm_func()
 
         graphrag_kwargs = dict(
             working_dir=str(self._cache_dir),

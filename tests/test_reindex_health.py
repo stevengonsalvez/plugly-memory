@@ -626,6 +626,38 @@ def test_in_process_model_is_loaded_on_cpu_on_macos(monkeypatch, tmp_path):
     assert created == ["cpu"]
 
 
+def test_deepcopy_of_graphrag_config_never_touches_the_engine(monkeypatch, tmp_path):
+    """Slim-CI guard (no nano-graphrag): nano-graphrag deep-copies its config via
+    dataclasses.asdict on every insert. If the llm func were a bound method the
+    copy would clone the engine and its torch model; it must be a no-op."""
+    import copy
+    import dataclasses
+    from collections.abc import Callable
+
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+    def boom(self, memo=None):
+        raise AssertionError("deepcopy reached the engine (and so the model)")
+
+    monkeypatch.setattr(LearningsGraphEngine, "__deepcopy__", boom, raising=False)
+    engine = LearningsGraphEngine(tmp_path / "c")
+    engine._model = object()
+    fn = engine._make_llm_func()
+
+    @dataclasses.dataclass
+    class StubGraphRAG:                       # shape of nano_graphrag.GraphRAG's funcs
+        best_model_func: Callable
+        cheap_model_func: Callable
+
+    stub = StubGraphRAG(best_model_func=fn, cheap_model_func=fn)
+    copied = copy.deepcopy(dataclasses.asdict(stub))
+
+    assert copied["best_model_func"] is fn
+    # and the failure mode is real: a bound method does drag the engine in
+    with pytest.raises(AssertionError, match="reached the engine"):
+        copy.deepcopy(dataclasses.asdict(StubGraphRAG(engine._llm_complete, engine._llm_complete)))
+
+
 # ── real engine (needs the [graph] extra) ───────────────────────────────────
 
 class _FakeModel:
