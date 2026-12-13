@@ -1,0 +1,528 @@
+# ABOUTME: Behavioural tests for `reflect reindex` health: bounded batches,
+# ABOUTME: resume after a kill, no wipe on failure, CPU embedding on macOS.
+"""`reflect reindex` must survive OOM kills, timeouts and macOS Metal aborts.
+
+The job-level tests drive ``run_reindex`` with a fake engine that commits to
+disk the way nano-graphrag does (``kv_store_full_docs.json`` after each
+batch), so they run on the slim CI install. The real-engine tests need the
+``[graph]`` extra and skip without it.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import types
+from pathlib import Path
+from typing import ClassVar
+
+import pytest
+
+from reflect_kb import _filelock
+from reflect_kb import device as device_mod
+from reflect_kb.cli import reindex_job
+from reflect_kb.cli.reindex_job import ReindexBusy, run_reindex
+
+# graph_engine's shim imports networkx at import time (see test_embed_mmr).
+if importlib.util.find_spec("networkx") is None:  # pragma: no cover
+    _nx_stub = types.ModuleType("networkx")
+    _nx_stub.Graph = object
+    sys.modules.setdefault("networkx", _nx_stub)
+
+FULL_DOCS = "kv_store_full_docs.json"
+
+
+# ── fakes ───────────────────────────────────────────────────────────────────
+
+def key_of(text: str) -> str:
+    return "doc-" + text.strip()
+
+
+def indexed_keys(cache: Path) -> set:
+    try:
+        return set(json.loads((Path(cache) / FULL_DOCS).read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+class FakeEngine:
+    """Commits each batch to <cache>/kv_store_full_docs.json, like nano-graphrag."""
+
+    batches: ClassVar[list[int]] = []          # size of every batch ever inserted
+    seen: ClassVar[list[str]] = []             # every text ever inserted
+    on_batch = None                  # hook(batch_no, cache_dir)
+
+    def __init__(self, cache: Path):
+        self.cache = Path(cache)
+        self.cache.mkdir(parents=True, exist_ok=True)
+
+    def insert_documents_batch(self, batch):
+        FakeEngine.batches.append(len(batch))
+        docs = {k: 1 for k in indexed_keys(self.cache)}
+        for text, _entities in batch:
+            FakeEngine.seen.append(text)
+            docs[key_of(text)] = 1
+        (self.cache / FULL_DOCS).write_text(json.dumps(docs))
+        (self.cache / "vdb_chunks.json").write_text(json.dumps({"n": len(docs)}))
+        if FakeEngine.on_batch:
+            FakeEngine.on_batch(len(FakeEngine.batches), self.cache)
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake():
+    FakeEngine.batches, FakeEngine.seen, FakeEngine.on_batch = [], [], None
+
+
+def make_docs(n: int, start: int = 0):
+    return [{"text": f"note-{i:04d}"} for i in range(start, start + n)]
+
+
+def reindex(live: Path, docs, **kw):
+    made = []
+
+    def factory(cache):
+        made.append(cache)
+        return FakeEngine(cache)
+
+    result = run_reindex(
+        live, docs,
+        text_of=lambda d: d["text"],
+        prepare=lambda d: (d["text"], None),
+        make_engine=factory,
+        indexed_keys=indexed_keys,
+        doc_key=key_of,
+        **kw,
+    )
+    result.engines_made = len(made)
+    return result
+
+
+def live_keys(live: Path) -> set:
+    return indexed_keys(live)
+
+
+# ── batching bounds work ────────────────────────────────────────────────────
+
+def test_batch_size_bounds_documents_in_flight(tmp_path):
+    live = tmp_path / "cache"
+    pulled = 0
+
+    def stream():
+        nonlocal pulled
+        for d in make_docs(23):
+            pulled += 1
+            yield d
+
+    in_flight = []
+    FakeEngine.on_batch = lambda n, cache: in_flight.append(pulled - len(FakeEngine.seen))
+
+    result = reindex(live, stream(), batch_size=5)
+
+    assert FakeEngine.batches == [5, 5, 5, 5, 3]
+    assert max(FakeEngine.batches) <= 5
+    assert in_flight and max(in_flight) == 0, "docs were read ahead of the batch being indexed"
+    assert result.complete and result.indexed == 23
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(23)}
+
+
+# ── incremental skips what is indexed ───────────────────────────────────────
+
+def test_incremental_skips_indexed_docs_and_never_builds_an_engine(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(12), batch_size=4)
+    FakeEngine.batches, FakeEngine.seen = [], []
+
+    again = reindex(live, make_docs(12), batch_size=4)
+
+    assert again.engines_made == 0, "a no-op reindex must not load the model"
+    assert (again.indexed, again.skipped, again.complete) == (0, 12, True)
+    assert FakeEngine.seen == []
+    assert not (tmp_path / "cache.build").exists()
+
+
+def test_incremental_inserts_only_new_docs_and_keeps_old_ones(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(10), batch_size=4)
+    FakeEngine.batches, FakeEngine.seen = [], []
+
+    result = reindex(live, make_docs(12), batch_size=4)
+
+    assert FakeEngine.seen == ["note-0010", "note-0011"]
+    assert result.published
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(12)}
+
+
+# ── a failed run keeps the previous index ───────────────────────────────────
+
+def test_failed_run_keeps_previous_index(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(6), batch_size=3)
+    before = {p.name: p.read_bytes() for p in live.iterdir()}
+
+    def boom(n, cache):
+        if n == 2:
+            raise RuntimeError("encoder exploded")
+
+    FakeEngine.batches = []
+    FakeEngine.on_batch = boom
+    with pytest.raises(RuntimeError):
+        reindex(live, make_docs(20), batch_size=3)
+
+    assert {p.name: p.read_bytes() for p in live.iterdir()} == before
+    assert not (tmp_path / "cache.build").exists(), "half-applied stage must be dropped"
+
+
+def test_forced_rebuild_failure_never_wipes_live(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(6), batch_size=3)
+    before = live_keys(live)
+
+    FakeEngine.on_batch = lambda n, cache: (_ for _ in ()).throw(RuntimeError("x"))
+    with pytest.raises(RuntimeError):
+        reindex(live, make_docs(6), force=True, batch_size=2)
+
+    assert live_keys(live) == before
+
+
+def test_empty_or_corrupt_live_cache_is_rebuilt(tmp_path):
+    live = tmp_path / "cache"
+    live.mkdir()
+    (live / FULL_DOCS).write_text('{"doc-note-0000": 1')   # truncated mid-write
+    (live / "vdb_chunks.json").write_text("")
+
+    result = reindex(live, make_docs(4), batch_size=2)
+
+    assert result.indexed == 4 and result.complete
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(4)}
+
+
+def test_crash_between_swap_renames_is_recovered(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(3), batch_size=3)
+    live.rename(tmp_path / "cache.prev")        # what a crash mid-swap leaves
+    FakeEngine.seen = []
+
+    result = reindex(live, make_docs(3), batch_size=3)
+
+    assert live.is_dir() and result.indexed == 0
+    assert FakeEngine.seen == []
+
+
+# ── a killed run resumes where it stopped ───────────────────────────────────
+
+_KILLED_CHILD = textwrap.dedent("""
+    import json, os, sys, time
+    from pathlib import Path
+    sys.path.insert(0, {tests_dir!r})
+    from test_reindex_health import FakeEngine, reindex, make_docs
+
+    def stall_after_second_batch(n, cache):
+        if n == 2:
+            Path({marker!r}).write_text("committed")
+            time.sleep(120)          # parent SIGKILLs us here, mid-run
+
+    FakeEngine.on_batch = stall_after_second_batch
+    reindex(Path({live!r}), make_docs(10), batch_size=3)
+""")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL semantics")
+def test_sigkilled_run_resumes_and_finishes(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(4), batch_size=4)       # previous, valid index
+    previous = live_keys(live)
+    FakeEngine.batches, FakeEngine.seen = [], []
+    marker = tmp_path / "marker"
+
+    child = subprocess.Popen([
+        sys.executable, "-c",
+        _KILLED_CHILD.format(tests_dir=str(Path(__file__).parent), marker=str(marker), live=str(live)),
+    ])
+    try:
+        for _ in range(300):
+            if marker.exists() or child.poll() is not None:
+                break
+            threading.Event().wait(0.1)
+        assert marker.exists(), "child never committed its second batch"
+        child.kill()
+        child.wait()
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+    # Killed mid-run: the live index is exactly what it was, recall still works.
+    assert live_keys(live) == previous
+    assert (tmp_path / "cache.build").is_dir()
+
+    result = reindex(live, make_docs(10), batch_size=3)
+
+    # 0000-0003 were indexed before; the dead run committed 0004-0008 (two inserts),
+    # so only 0009 is left and nothing committed may be inserted again.
+    assert result.resumed == 5
+    assert FakeEngine.seen == ["note-0009"]
+    assert result.complete and result.published
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(10)}
+    assert not (tmp_path / "cache.build").exists()
+
+
+def test_stage_truncated_by_kill_is_discarded_not_trusted(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(2), batch_size=2)
+    stage = tmp_path / "cache.build"
+    stage.mkdir()
+    (stage / reindex_job.PROGRESS_FILE).write_text(json.dumps({"mode": "incremental"}))
+    (stage / FULL_DOCS).write_text('{"doc-note-0009": 1, "do')    # killed mid-write
+    FakeEngine.seen = []
+
+    result = reindex(live, make_docs(4), batch_size=2)
+
+    assert result.resumed == 0 and result.complete
+    assert FakeEngine.seen == ["note-0002", "note-0003"]
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(4)}
+
+
+# ── graceful stop (drain timeout path) ──────────────────────────────────────
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM semantics")
+def test_sigterm_stops_after_batch_and_publishes_valid_prefix(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(4), batch_size=4)
+
+    def term_after_first(n, cache):
+        if n == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    FakeEngine.batches, FakeEngine.seen = [], []
+    FakeEngine.on_batch = term_after_first
+    result = reindex(live, make_docs(15), batch_size=4)
+
+    assert not result.complete and result.stop_reason == "signal"
+    assert FakeEngine.batches == [4], "must finish the running batch, then stop"
+    assert result.published
+    # live is a valid index holding the old docs plus the committed batch
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(8)}
+    assert not (tmp_path / "cache.build").exists()
+
+    # next run (the next drain) picks up the rest
+    FakeEngine.on_batch, FakeEngine.seen = None, []
+    nxt = reindex(live, make_docs(15), batch_size=4)
+    assert nxt.complete and FakeEngine.seen == [d["text"] for d in make_docs(7, start=8)]
+
+
+def test_time_budget_stops_between_batches(tmp_path, monkeypatch):
+    live = tmp_path / "cache"
+    clock = iter([0.0, 0.0] + [100.0] * 50)     # started, 1st check ok, then over budget
+    monkeypatch.setattr(reindex_job.time, "monotonic", lambda: next(clock))
+
+    result = reindex(live, make_docs(9), batch_size=3, max_seconds=10)
+
+    assert result.stop_reason == "time budget" and not result.complete
+    assert FakeEngine.batches == [3]
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(3)}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM semantics")
+def test_interrupted_forced_rebuild_keeps_old_index_and_resumes(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(3), batch_size=3)
+    old = live_keys(live)
+
+    def term_after_first(n, cache):
+        if n == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    FakeEngine.batches = []
+    FakeEngine.on_batch = term_after_first
+    stopped = reindex(live, make_docs(8), force=True, batch_size=3)
+
+    assert not stopped.complete and not stopped.published
+    assert live_keys(live) == old, "a partial forced rebuild must not replace the index"
+
+    FakeEngine.on_batch, FakeEngine.seen = None, []
+    done = reindex(live, make_docs(8), force=True, batch_size=3)
+    assert done.resumed == 3 and done.complete and done.published
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(8)}
+
+
+def test_concurrent_reindex_is_refused(tmp_path):
+    live = tmp_path / "cache"
+    live.parent.mkdir(exist_ok=True)
+    with open(tmp_path / "cache.reindex.lock", "a+") as held:
+        _filelock.lock(held)
+        with pytest.raises(ReindexBusy):
+            reindex(live, make_docs(2))
+
+
+# ── device policy ───────────────────────────────────────────────────────────
+
+def test_macos_defaults_to_cpu(monkeypatch):
+    monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert device_mod.embedding_device() == "cpu"
+
+
+def test_linux_keeps_library_default(monkeypatch):
+    monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert device_mod.embedding_device() is None
+
+
+def test_env_override_wins_on_macos(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("REFLECT_EMBED_DEVICE", "cuda")
+    assert device_mod.embedding_device() == "cuda"
+
+
+def test_mps_is_never_used_off_the_main_thread(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("REFLECT_EMBED_DEVICE", "mps")
+    seen = {}
+    t = threading.Thread(target=lambda: seen.update(worker=device_mod.embedding_device()))
+    t.start(); t.join()
+    assert seen["worker"] == "cpu"
+    assert device_mod.embedding_device() == "mps"       # main thread: honoured
+
+
+def test_in_process_model_is_loaded_on_cpu_on_macos(monkeypatch, tmp_path):
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+    created = []
+
+    class FakeST:
+        def __init__(self, name, device=None):
+            created.append(device)
+
+    fake = types.ModuleType("sentence_transformers")
+    fake.SentenceTransformer = FakeST
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake)
+    monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    from reflect_kb import model_daemon
+    monkeypatch.setattr(model_daemon, "acquire_singleflight", lambda *a, **k: None)
+    monkeypatch.setattr(model_daemon, "release_singleflight", lambda *a, **k: None)
+
+    LearningsGraphEngine(tmp_path / "c")._load_embedding_model()
+
+    assert created == ["cpu"]
+
+
+# ── real engine (needs the [graph] extra) ───────────────────────────────────
+
+class _FakeModel:
+    """Deterministic 8-d embedder standing in for sentence-transformers."""
+
+    def encode(self, texts, normalize_embeddings=True):
+        import numpy as np
+
+        out = np.zeros((len(texts), 8), dtype=np.float32)
+        for i, t in enumerate(texts):
+            out[i, hash(t) % 8] = 1.0
+        return out
+
+    def get_sentence_embedding_dimension(self):
+        return 8
+
+
+@pytest.fixture
+def graph_stack():
+    pytest.importorskip("nano_graphrag")
+    pytest.importorskip("networkx")
+    pytest.importorskip("numpy")
+
+
+@pytest.fixture
+def kb_home(tmp_path, monkeypatch, graph_stack):
+    from reflect_kb.cli import graph_engine
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(tmp_path / ".learnings"))
+    monkeypatch.setattr(
+        graph_engine.LearningsGraphEngine, "_load_embedding_model", lambda self: _FakeModel()
+    )
+    docs = tmp_path / ".learnings" / "documents"
+    docs.mkdir(parents=True)
+
+    def add(n, start=0):
+        for i in range(start, start + n):
+            (docs / f"d{i:03d}.md").write_text(
+                f"---\ntitle: Note {i}\ncategory: patterns\n---\n\nbody about topic{i} cache queue\n"
+            )
+
+    return tmp_path, add
+
+
+def test_llm_func_is_not_a_bound_method_so_deepcopy_cannot_clone_the_model(kb_home):
+    """nano-graphrag deep-copies its config on every insert (dataclasses.asdict).
+    A bound method drags the whole engine, torch model included, into that copy
+    (4+ GiB, minutes). The passthrough LLM must be a plain function."""
+    import copy
+    import inspect
+
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+    home, _ = kb_home
+    engine = LearningsGraphEngine(home / ".learnings" / "nano_graphrag_cache")
+    engine._model = object()
+    engine._init_graph()
+
+    for fn in (engine._graph.best_model_func, engine._graph.cheap_model_func):
+        assert not inspect.ismethod(fn)
+        assert copy.deepcopy(fn) is fn
+
+
+def test_doc_key_matches_nano_graphrag(graph_stack):
+    from nano_graphrag._utils import compute_mdhash_id
+
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+    text = "  some note \n"
+    assert LearningsGraphEngine.doc_key(text) == compute_mdhash_id(text.strip(), prefix="doc-")
+
+
+def test_reindex_cli_end_to_end_batches_skips_and_resumes(kb_home):
+    from click.testing import CliRunner
+
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+    from reflect_kb.cli.learnings_cli import cli
+
+    home, add = kb_home
+    cache = home / ".learnings" / "nano_graphrag_cache"
+    add(7)
+
+    r = CliRunner().invoke(cli, ["reindex", "--batch-size", "3"])
+    assert r.exit_code == 0, r.output
+    assert len(LearningsGraphEngine.indexed_doc_keys(cache)) == 7
+    assert not (home / ".learnings" / "nano_graphrag_cache.build").exists()
+
+    inserted = []
+    orig = LearningsGraphEngine.insert_documents_batch
+    LearningsGraphEngine.insert_documents_batch = lambda self, b: (inserted.append(len(b)), orig(self, b))[1]
+    try:
+        add(2, start=7)
+        r = CliRunner().invoke(cli, ["reindex", "--batch-size", "3"])
+    finally:
+        LearningsGraphEngine.insert_documents_batch = orig
+    assert r.exit_code == 0, r.output
+    assert inserted == [2], "incremental run must insert only the two new docs"
+    assert len(LearningsGraphEngine.indexed_doc_keys(cache)) == 9
+
+
+def test_reindex_cli_exits_75_when_stopped_early(kb_home, monkeypatch):
+    from click.testing import CliRunner
+
+    from reflect_kb.cli.learnings_cli import cli
+
+    _home, add = kb_home
+    add(3)
+    monkeypatch.setattr(
+        reindex_job, "run_reindex",
+        lambda *a, **k: reindex_job.ReindexResult(total=3, indexed=1, complete=False, stop_reason="time budget"),
+    )
+    r = CliRunner().invoke(cli, ["reindex"])
+    assert r.exit_code == 75

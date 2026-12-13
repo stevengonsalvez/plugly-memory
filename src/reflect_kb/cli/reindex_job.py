@@ -1,0 +1,279 @@
+"""Resumable, bounded-memory GraphRAG reindex that never wipes the live index.
+
+The live cache (``<cache>``) is only ever replaced by a *complete* staged
+build, so a killed, OOM'd or timed-out run leaves recall working:
+
+    docs ──batch──▶ <cache>.build/ ──(complete)──▶ swap ──▶ <cache>/
+                       │  progress.json            ▲
+                       └─ killed? next run resumes ┘
+
+* Memory: documents stream through in batches of ``batch_size``; one batch is
+  in memory at a time, and each batch is committed to the staged cache by
+  nano-graphrag before the next starts.
+* Resume: a doc counts as done once it is in the staged ``full_docs``, so a
+  restarted run skips committed docs and continues with the rest. A staged
+  cache that no longer parses (killed mid-write) is discarded, not trusted.
+* Incremental: the stage is seeded from the live cache and only docs whose
+  content hash is not indexed are inserted. A run with nothing new touches
+  nothing and never loads the embedding model.
+* Stop: SIGTERM/SIGINT or ``max_seconds`` finish the current batch, then stop
+  (exit-code 75 upstream). An incremental stop publishes the committed prefix
+  (the stage is a superset of live); a forced rebuild keeps its stage to resume.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import signal
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import islice
+from pathlib import Path
+
+from reflect_kb import _filelock
+
+PROGRESS_FILE = "reindex_progress.json"
+DEFAULT_BATCH_SIZE = 50
+
+
+class ReindexBusy(Exception):
+    """Another reindex holds the lock for this cache."""
+
+
+@dataclass
+class ReindexResult:
+    total: int = 0          # documents seen
+    indexed: int = 0        # inserted by this run
+    skipped: int = 0        # already indexed
+    resumed: int = 0        # docs a previous, interrupted run had committed
+    complete: bool = True   # every doc is indexed
+    published: bool = False  # live cache was replaced by the stage
+    stop_reason: str | None = None  # "signal" | "time budget" | None
+
+
+def _stage_dir(live: Path) -> Path:
+    return live.with_name(live.name + ".build")
+
+
+def _prev_dir(live: Path) -> Path:
+    return live.with_name(live.name + ".prev")
+
+
+def cache_is_valid(path: Path) -> bool:
+    """True when every JSON/GraphML file in ``path`` is complete (missing dir: True).
+
+    nano-graphrag rewrites these files in place, so a kill mid-write leaves a
+    truncated one; GraphML is checked for its closing tag.
+    """
+    if not path.is_dir():
+        return True
+    try:
+        for f in path.iterdir():
+            if f.suffix == ".json":
+                json.loads(f.read_text(encoding="utf-8"))
+            elif f.suffix == ".graphml" and "</graphml>" not in f.read_text(encoding="utf-8")[-64:]:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _read_progress(stage: Path) -> dict | None:
+    try:
+        return json.loads((stage / PROGRESS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_progress(stage: Path, **fields) -> None:
+    tmp = stage / (PROGRESS_FILE + ".tmp")
+    tmp.write_text(json.dumps(fields), encoding="utf-8")
+    tmp.replace(stage / PROGRESS_FILE)
+
+
+def _swap_in(live: Path, stage: Path) -> None:
+    """Replace ``live`` with ``stage``; keeps the old index until the new one is in."""
+    prev = _prev_dir(live)
+    if prev.exists():
+        shutil.rmtree(prev)
+    if live.exists():
+        live.rename(prev)
+    stage.rename(live)
+    shutil.rmtree(prev, ignore_errors=True)
+
+
+def recover_interrupted_swap(live: Path) -> None:
+    """A crash between the two renames of ``_swap_in`` leaves only ``.prev``."""
+    prev = _prev_dir(live)
+    if not live.exists() and prev.exists():
+        prev.rename(live)
+
+
+@contextmanager
+def _stop_on_signal(flag: threading.Event) -> Iterator[None]:
+    """SIGTERM/SIGINT set ``flag`` instead of killing mid-write."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    saved = {
+        s: signal.signal(s, lambda *_: flag.set())
+        for s in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        yield
+    finally:
+        for s, handler in saved.items():
+            signal.signal(s, handler)
+
+
+def _glibc():
+    """libc handle when it is glibc (Linux), else None; never raises."""
+    try:
+        import ctypes
+        import ctypes.util
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        return libc if hasattr(libc, "malloc_trim") else None
+    except (OSError, ImportError):
+        return None
+
+
+def limit_heap_growth() -> None:
+    """Cap glibc malloc arenas at 2 before torch spawns its worker threads.
+
+    Each encode thread otherwise gets its own arena and freed activation
+    memory stays pinned there: RSS grew ~2 MB per document indexed (measured,
+    250 docs: 2.3 GiB peak vs 1.8 GiB flat with 2 arenas). No-op off glibc.
+    """
+    libc = _glibc()
+    if libc is not None:
+        libc.mallopt(-8, 2)  # M_ARENA_MAX
+
+
+def trim_heap() -> None:
+    """Return freed heap pages to the OS between batches (glibc only)."""
+    libc = _glibc()
+    if libc is not None:
+        libc.malloc_trim(0)
+
+
+def batched(items: Iterable, size: int) -> Iterator[list]:
+    it = iter(items)
+    while chunk := list(islice(it, size)):
+        yield chunk
+
+
+def run_reindex(
+    live: Path,
+    docs: Iterable[dict],
+    *,
+    text_of: Callable[[dict], str],
+    prepare: Callable[[dict], tuple[str, str | None]],
+    make_engine: Callable[[Path], object],
+    indexed_keys: Callable[[Path], set],
+    doc_key: Callable[[str], str],
+    force: bool = False,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_seconds: float | None = None,
+    log: Callable[[str], None] = lambda _msg: None,
+) -> ReindexResult:
+    """Index ``docs`` into ``live`` via a staged build. See module docstring.
+
+    ``make_engine(dir)`` returns an engine with ``insert_documents_batch``;
+    ``indexed_keys(dir)`` / ``doc_key(text)`` say which docs a cache holds.
+    ``prepare(doc)`` returns ``(text, entities)`` for one document.
+    Raises ``ReindexBusy`` when another reindex holds the cache.
+    """
+    live = Path(live)
+    live.parent.mkdir(parents=True, exist_ok=True)
+    with open(live.with_name(live.name + ".reindex.lock"), "a+") as lock_handle:
+        try:
+            _filelock.lock(lock_handle, blocking=False)
+        except (BlockingIOError, OSError):
+            raise ReindexBusy(str(live)) from None
+        try:
+            return _run_locked(
+                live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
+                force, max(1, int(batch_size)), max_seconds, log,
+            )
+        finally:
+            _filelock.unlock(lock_handle)
+
+
+def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
+                force, batch_size, max_seconds, log) -> ReindexResult:
+    stage = _stage_dir(live)
+    recover_interrupted_swap(live)
+    result = ReindexResult()
+    engine = None  # lazily built: a run with nothing new never loads the model
+
+    # Base to continue from: an intact interrupted stage, else live (or nothing).
+    progress = (_read_progress(stage) if stage.is_dir() else None) or {}
+    resuming = bool(progress) and cache_is_valid(stage) and (not force or progress.get("mode") == "force")
+    if stage.is_dir() and not resuming:
+        shutil.rmtree(stage)
+    mode = progress.get("mode", "incremental") if resuming else ("force" if force else "incremental")
+    base: Path | None = stage if resuming else (None if force else live)
+    indexed = set(indexed_keys(base)) if base is not None and cache_is_valid(base) else set()
+    if resuming:
+        seed = indexed_keys(live) if mode == "incremental" else set()
+        result.resumed = len(indexed - seed)
+        log(f"resuming interrupted build: {result.resumed} docs already committed")
+
+    stop = threading.Event()
+    started = time.monotonic()
+    limit_heap_growth()
+
+    def stop_reason() -> str | None:
+        if stop.is_set():
+            return "signal"
+        if max_seconds is not None and time.monotonic() - started >= max_seconds:
+            return "time budget"
+        return None
+
+    failed = False
+    try:
+        with _stop_on_signal(stop):
+            for chunk in batched(docs, batch_size):
+                result.total += len(chunk)
+                fresh = [d for d in chunk if doc_key(text_of(d)) not in indexed]
+                result.skipped += len(chunk) - len(fresh)
+                if not fresh:
+                    continue
+                result.stop_reason = stop_reason()
+                if result.stop_reason:
+                    result.complete = False
+                    break
+                if engine is None:
+                    if not stage.is_dir():
+                        if not force and not resuming and live.is_dir() and cache_is_valid(live):
+                            shutil.copytree(live, stage)
+                        else:
+                            stage.mkdir(parents=True)
+                    engine = make_engine(stage)
+                engine.insert_documents_batch([prepare(d) for d in fresh])
+                indexed.update(doc_key(text_of(d)) for d in fresh)
+                result.indexed += len(fresh)
+                trim_heap()
+                _write_progress(stage, mode=mode, committed=len(indexed), updated=time.time())
+                log(f"committed {result.indexed} new docs ({result.skipped} already indexed)")
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if failed:
+            # nano-graphrag persists half-applied state from its own `finally`;
+            # live is untouched, so drop the stage and retry from clean.
+            shutil.rmtree(stage, ignore_errors=True)
+        elif stage.is_dir():
+            if not cache_is_valid(stage):
+                shutil.rmtree(stage, ignore_errors=True)
+            elif result.complete or mode == "incremental":
+                (stage / PROGRESS_FILE).unlink(missing_ok=True)
+                _swap_in(live, stage)
+                result.published = True
+    return result

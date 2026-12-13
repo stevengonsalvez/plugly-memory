@@ -1194,8 +1194,20 @@ main() {
                 fi
             fi
             log "running reflect reindex (incremental)"
-            if _to 300 "$REFLECT_BIN" reindex >>"$LOG_FILE" 2>&1; then
+            # --max-seconds stops cleanly after the current batch (exit 75) a
+            # little before the hard timeout, so a big KB resumes next drain
+            # from a valid index instead of being killed mid-write.
+            _to 300 "$REFLECT_BIN" reindex --max-seconds 240 >>"$LOG_FILE" 2>&1
+            _reindex_rc=$?
+            if [[ $_reindex_rc -eq 2 ]]; then
+                # engine older than the plugin: no --max-seconds option
+                _to 300 "$REFLECT_BIN" reindex >>"$LOG_FILE" 2>&1
+                _reindex_rc=$?
+            fi
+            if [[ $_reindex_rc -eq 0 ]]; then
                 log "reindex OK"
+            elif [[ $_reindex_rc -eq 75 ]]; then
+                log "reindex incomplete (time budget); progress saved, resumes next drain"
             else
                 log "reindex returned non-zero (continuing; not fatal)"
                 _hint="$(python3 "$_IDENTITY_ENV" --distribution-conflict --launcher "$REFLECT_BIN" 2>/dev/null || true)"

@@ -121,10 +121,10 @@ def generate_document_id(title: str, body: str = "") -> str:
     return f"{slug}-{hash_suffix}"
 
 
-def get_all_documents() -> List[Dict[str, Any]]:
+def iter_documents():
+    """Yield parsed documents one at a time (the KB is never held whole)."""
     repo = get_repo_path()
     docs_dir = repo / DOCUMENTS_DIR
-    documents = []
 
     for doc_path in sorted(docs_dir.glob("*.md")):
         try:
@@ -134,11 +134,13 @@ def get_all_documents() -> List[Dict[str, Any]]:
                 frontmatter["_path"] = str(doc_path)
                 frontmatter["_body"] = body
                 frontmatter["_full_content"] = content
-                documents.append(frontmatter)
+                yield frontmatter
         except Exception as e:
             console.print(f"[yellow]Warning: Could not parse {doc_path}: {e}[/yellow]")
 
-    return documents
+
+def get_all_documents() -> List[Dict[str, Any]]:
+    return list(iter_documents())
 
 
 def _get_graph_engine():
@@ -562,108 +564,132 @@ def _sync_qmd() -> None:
             console.print(f"[yellow]Warning: QMD sync failed: {e}[/yellow]")
 
 
-@cli.command()
-@click.option("--force", is_flag=True, help="Clear cache and rebuild from scratch")
-def reindex(force: bool):
-    """Rebuild the GraphRAG index from all documents.
+# Exit code for "stopped early, progress saved, run again" (BSD EX_TEMPFAIL).
+REINDEX_INCOMPLETE_RC = 75
 
-    Reads all documents and their entity sidecars, then rebuilds the
-    graph in a single batch. Use --force to clear the cache first.
+
+def _prepare_for_index(doc: Dict[str, Any]):
+    """(text, entities_formatted) for one document; writes a missing sidecar."""
+    from reflect_kb.cli.entity_store import (
+        DocumentEntities, find_sidecar, auto_extract_entities, write_sidecar,
+    )
+
+    doc_path = Path(doc["_path"])
+    title = doc.get("title", doc.get("name", doc_path.name))
+
+    if not find_sidecar(doc_path):
+        try:
+            fm = {k: v for k, v in doc.items() if not k.startswith("_")}
+            doc_entities = auto_extract_entities(doc["_full_content"], fm)
+            if doc_entities.entity_count > 0:
+                write_sidecar(doc_path, doc_entities)
+        except Exception as e:
+            msg = f"Auto-extract failed for {title}: {e}"
+            console.print(f"  [yellow]Warning: {msg}[/yellow]")
+            _err.append(
+                severity="warn", source="parse",
+                kind="autoextract_" + type(e).__name__.lower(),
+                message=msg,
+                context={"path": str(doc_path), "title": title},
+            )
+
+    entities_formatted = None
+    sidecar_path = find_sidecar(doc_path)
+    if sidecar_path:
+        try:
+            doc_entities = DocumentEntities.from_yaml_file(sidecar_path)
+            entities_formatted = doc_entities.to_graphrag_format()
+            console.print(f"  [dim]{title} - {doc_entities.entity_count} entities[/dim]")
+        except Exception as e:
+            msg = f"Bad sidecar for {title}: {e}"
+            console.print(f"  [yellow]Warning: {msg}[/yellow]")
+            _err.append(
+                severity="warn", source="parse",
+                kind="sidecar_" + type(e).__name__.lower(),
+                message=msg,
+                context={"path": str(sidecar_path), "title": title},
+            )
+    else:
+        console.print(f"  [dim]{title} - no sidecar (placeholder entities)[/dim]")
+    return doc["_full_content"], entities_formatted
+
+
+@cli.command()
+@click.option("--force", is_flag=True, help="Rebuild every document (the live index is replaced only when the rebuild finishes)")
+@click.option(
+    "--batch-size", type=click.IntRange(min=1), envvar="REFLECT_REINDEX_BATCH",
+    default=None, help="Documents per batch; bounds memory (default 50)",
+)
+@click.option(
+    "--max-seconds", type=click.FloatRange(min=1), envvar="REFLECT_REINDEX_MAX_SECONDS",
+    default=None, help="Stop after the current batch once this many seconds have passed (exit 75; run again to continue)",
+)
+def reindex(force: bool, batch_size: Optional[int] = None, max_seconds: Optional[float] = None):
+    """Index new documents into the GraphRAG graph.
+
+    Incremental by default: documents already indexed (same content) are
+    skipped. Work happens in a staging copy in batches and replaces the live
+    index only on success, so a killed or failed run never leaves recall
+    empty and the next run resumes where it stopped. --force rebuilds
+    everything from scratch (still staged; the old index stays until done).
 
     Examples:
         learnings reindex
         learnings reindex --force
+        learnings reindex --max-seconds 240
     """
-    repo = get_repo_path()
-    documents = get_all_documents()
+    from reflect_kb.cli import reindex_job
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
 
-    if not documents:
+    repo = get_repo_path()
+    live = repo / CACHE_DIR
+    docs_dir = repo / DOCUMENTS_DIR
+    if not any(docs_dir.glob("*.md")):
         console.print("[yellow]No documents to index.[/yellow]")
         return
 
-    engine = _get_graph_engine()
-
-    if force:
-        console.print("[bold]Clearing graph cache...[/bold]")
-        engine.clear_cache()
-
-    console.print(f"[bold]Reindexing {len(documents)} documents...[/bold]")
-
-    from reflect_kb.cli.entity_store import DocumentEntities, find_sidecar, auto_extract_entities, write_sidecar
-
-    # Auto-generate missing sidecars before batch indexing
-    generated_count = 0
-    for doc in documents:
-        doc_path = Path(doc["_path"])
-        if not find_sidecar(doc_path):
-            try:
-                fm = {k: v for k, v in doc.items() if not k.startswith("_")}
-                doc_entities = auto_extract_entities(doc["_full_content"], fm)
-                if doc_entities.entity_count > 0:
-                    write_sidecar(doc_path, doc_entities)
-                    generated_count += 1
-            except Exception as e:
-                title = doc.get("title", doc.get("name", doc_path.name))
-                msg = f"Auto-extract failed for {title}: {e}"
-                console.print(f"  [yellow]Warning: {msg}[/yellow]")
-                _err.append(
-                    severity="warn", source="parse",
-                    kind="autoextract_" + type(e).__name__.lower(),
-                    message=msg,
-                    context={"path": str(doc_path), "title": title},
-                )
-
-    if generated_count:
-        console.print(f"[green]Auto-generated {generated_count} missing sidecars[/green]")
-
-    # Build batch: list of (text, entities_formatted) tuples.
-    # Batching avoids nano-graphrag state issues with sequential inserts
-    # (community_reports dropped, early return skipping KV persistence).
-    batch = []
-    entity_total = 0
-    rel_total = 0
-
-    for doc in documents:
-        doc_path = Path(doc["_path"])
-        title = doc.get("title", doc.get("name", doc_path.name))
-
-        entities_formatted = None
-        sidecar_path = find_sidecar(doc_path)
-
-        if sidecar_path:
-            try:
-                doc_entities = DocumentEntities.from_yaml_file(sidecar_path)
-                entities_formatted = doc_entities.to_graphrag_format()
-                entity_total += doc_entities.entity_count
-                rel_total += doc_entities.relationship_count
-                console.print(f"  [dim]{title} - {doc_entities.entity_count} entities[/dim]")
-            except Exception as e:
-                msg = f"Bad sidecar for {title}: {e}"
-                console.print(f"  [yellow]Warning: {msg}[/yellow]")
-                _err.append(
-                    severity="warn", source="parse",
-                    kind="sidecar_" + type(e).__name__.lower(),
-                    message=msg,
-                    context={"path": str(sidecar_path), "title": title},
-                )
-        else:
-            console.print(f"  [dim]{title} - no sidecar (placeholder entities)[/dim]")
-
-        batch.append((doc["_full_content"], entities_formatted))
+    def make_engine(cache_dir: Path):
+        engine = LearningsGraphEngine(cache_dir)
+        # The model daemon loads its model without the CPU pin and encodes on
+        # its own worker threads, which aborts Metal on Apple Silicon; embed
+        # in-process (CPU, see reflect_kb.device) for this batch job instead.
+        engine.use_daemon = sys.platform != "darwin"
+        return engine
 
     try:
-        with console.status("[bold green]Indexing batch..."):
-            engine.insert_documents_batch(batch)
-        console.print(f"\n[green]Indexed {len(batch)} documents[/green]")
-    except Exception as e:
-        console.print(f"\n[red]Batch indexing error: {e}[/red]")
-        console.print("[dim]Try running 'learnings reindex --force' to rebuild from scratch.[/dim]")
+        result = reindex_job.run_reindex(
+            live,
+            iter_documents(),
+            text_of=lambda d: d["_full_content"],
+            prepare=_prepare_for_index,
+            make_engine=make_engine,
+            indexed_keys=LearningsGraphEngine.indexed_doc_keys,
+            doc_key=LearningsGraphEngine.doc_key,
+            force=force,
+            batch_size=batch_size or reindex_job.DEFAULT_BATCH_SIZE,
+            max_seconds=max_seconds,
+            log=lambda m: console.print(f"[dim]{m}[/dim]"),
+        )
+    except reindex_job.ReindexBusy:
+        console.print("[yellow]Another reindex is running; skipping.[/yellow]")
         return
+    except Exception as e:
+        console.print(f"\n[red]Indexing error: {e}[/red]")
+        console.print("[dim]The previous index is untouched; run 'learnings reindex' to retry.[/dim]")
+        sys.exit(1)
 
-    if entity_total:
-        console.print(f"[dim]Entities: {entity_total}, Relationships: {rel_total}[/dim]")
-
-    _sync_qmd()
+    console.print(
+        f"\n[green]Indexed {result.indexed} new documents[/green] "
+        f"({result.skipped} already indexed, {result.total} total)"
+    )
+    if result.indexed or result.published:
+        _sync_qmd()
+    if not result.complete:
+        console.print(
+            f"[yellow]Stopped early ({result.stop_reason}); progress saved. "
+            "Run 'learnings reindex' again to continue.[/yellow]"
+        )
+        sys.exit(REINDEX_INCOMPLETE_RC)
 
 
 @cli.command("generate-sidecars")
