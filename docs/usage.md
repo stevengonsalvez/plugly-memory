@@ -278,6 +278,13 @@ never leaves recall without an index:
   no vectors. `plugly-memory add` records its document after indexing it.
 - A cache with documents but no record (written by an older version, or by an `add` killed
   mid-write) is not extended: the next reindex rebuilds it once, while the old index keeps serving.
+- Recovery after a crash mid-swap only deletes what it can vouch for: it restores the old index when
+  the live directory is missing or empty, drops the leftover `.prev` only when live is a validated,
+  published index, and otherwise stops with an error and touches neither directory.
+- `plugly-memory add` refuses to extend an index whose record does not match its documents (for
+  example after an earlier `add` was killed): it saves the document and leaves it to a reindex.
+- A `--force` stage that resumes after documents were deleted or edited in the sources is rejected
+  (live untouched; rerun to rebuild) rather than keeping the old documents.
 - A run killed between batches resumes where it stopped. A run killed in the middle of a batch is
   discarded and restarts from the live index, as does a stage cut from a live index that has since
   changed. A batch is not started if the slowest batch so far would run past `--max-seconds`.
