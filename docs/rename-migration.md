@@ -17,13 +17,47 @@ aliases. Existing hook script filenames and the statusline timeline path remain
 valid. Historical design records, benchmark reports and released versions retain
 the names used when written. Browser storage keys and HTTP headers stay compatible.
 
+## Platform install notes
+
+Read this before step 3. The uninstall in step 3 removes the `reflect` command, and if
+the install in step 4 then fails the machine has no `reflect` until it is fixed. Pick
+the row for your machine first and run the matching command in step 4.
+
+| Machine | Python | Torch flag | Extra |
+|---|---|---|---|
+| Linux x86_64 | `--python 3.13 --managed-python` | `--torch-backend cpu` | none |
+| macOS Apple Silicon | `--python 3.13 --managed-python` | none (PyPI torch is fine) | none |
+| macOS Intel (x86_64) | `--python 3.12 --managed-python` | none | constraints file, below |
+
+- **Needs uv 0.6 or newer** (`uv --version`; update with `uv self update`). Older uv
+  rejects `--torch-backend` with a usage error.
+- **Use `--python 3.13 --managed-python`, not the default.** uv's default Python 3.14 has
+  no `gensim` wheel and the source build fails. `--python 3.13` alone may pick a
+  matching system interpreter, and a system Python without headers fails building
+  `hnswlib` (`Python.h` not found). `--managed-python` makes uv use or download its own
+  interpreter, which ships the headers.
+- **`--torch-backend`:** drop it if your uv rejects it (see above). On macOS drop it:
+  Apple Silicon PyPI torch is the right build. Dropping it on Linux pulls the CUDA
+  wheels (about 4 GB); `UV_TORCH_BACKEND=cpu` is the equivalent env form.
+- **Intel macOS stops at torch 2.2.x**, so newer pins do not resolve. Constrain them,
+  or `llvmlite` fails to build and `sentence-transformers` fails to import with
+  `NameError: name 'nn' is not defined`:
+
+  ```bash
+  c=$(mktemp) && printf '%s\n' 'llvmlite<0.45' 'numba<0.62' 'transformers<4.48' 'numpy<2' > "$c" &&
+    uv tool install --upgrade --python 3.12 --managed-python --constraints "$c" \
+      'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
+  rm -f "$c"
+  ```
+
 ## Existing machine transition
 
 1. Save existing package source and version, enabled plugin identities and adapter
    settings. Back up hook configuration before changing registration.
 2. Stop scheduling old capture hooks before enabling new registration. Let any
    active drain finish; never remove its lock or queue to force migration.
-3. Uninstall the old Python tool distribution (`uv tool uninstall reflect-kb`)
+3. Check the [platform install notes](#platform-install-notes) first. Then uninstall
+   the old Python tool distribution (`uv tool uninstall reflect-kb`)
    before installing the new one. Both distributions own the `reflect` alias,
    so do not install both into one tool directory. Reinstall from the prior
    source/version to roll back if the replacement fails.
@@ -53,44 +87,71 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
 4. Install the canonical distribution from the renamed repository:
 
    ```bash
-   uv tool install --upgrade --torch-backend cpu \
+   uv tool install --upgrade --python 3.13 --managed-python --torch-backend cpu \
      'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
    plugly-memory --version
    reflect --version
+   "$(uv tool dir)"/plugly-memory/bin/python -c 'import sentence_transformers, reflect_kb'
    ```
+
+   That is the Linux x86_64 form. On macOS drop `--torch-backend cpu`; on Intel macOS
+   use the constraints command in the platform notes. The last line prints nothing on
+   success and uses uv's own tool directory, so it works with a custom `UV_TOOL_DIR`
+   or XDG layout (on Windows the interpreter is `Scripts\python.exe` in that
+   directory). An `ImportError` or `NameError` means the engine is broken even if
+   `reflect --version` works. Block A below repeats this check and stops if it fails.
 
 5. Native Claude users install the replacement first, so a failed install
    leaves the legacy plugin working, then retire the legacy registration in
    two blocks. Only one identity may own capture hooks.
 
-   Block A: install the replacement and disable every active legacy id.
-   Run each disable only if that id is installed
-   (`claude plugin list` shows it).
+   Block A: check the engine, install the replacement, disable every active legacy
+   id. It runs in a subshell and stops at the first failing command, so a failed
+   engine check or install never reaches the disables, and a failed disable stops
+   the rest. It disables only ids that `claude plugin list` shows as installed.
 
    ```bash
-   claude plugin marketplace add stevengonsalvez/plugly-memory \
-     && claude plugin install plugly-memory@plugly-memory \
-     && {
-       claude plugin disable reflect@ainb-reflect-memory;        # if installed
-       claude plugin disable plugly-memory@ainb-reflect-memory;  # if installed
-     }
+   (
+     set -e
+     "$(uv tool dir)"/plugly-memory/bin/python -c 'import sentence_transformers, reflect_kb'
+     claude plugin marketplace add stevengonsalvez/plugly-memory
+     claude plugin install plugly-memory@plugly-memory
+     installed=$(claude plugin list)
+     for id in reflect@ainb-reflect-memory plugly-memory@ainb-reflect-memory \
+               reflect-learning@agents-in-a-box reflect@agents-in-a-box; do
+       if printf '%s\n' "$installed" | grep -qF "$id"; then claude plugin disable "$id"; fi
+     done
+   )
    ```
 
-   The disables run only if the install succeeded. Disabling an id that is not
-   installed fails harmlessly.
+   Check the exit status (`echo $?` right after) before moving on: non-zero means
+   something stopped. The `grep` assumes `claude plugin list` prints each id as
+   `name@marketplace`; if your version prints another shape, disable the installed
+   legacy ids by hand.
 
    Block B: after a fresh session confirms the new plugin works, uninstall
    the legacy ids you disabled, then remove their marketplace.
 
    ```bash
-   claude plugin uninstall reflect@ainb-reflect-memory        # if installed
-   claude plugin uninstall plugly-memory@ainb-reflect-memory  # if installed
-   claude plugin marketplace remove ainb-reflect-memory
+   (
+     set -e
+     installed=$(claude plugin list)
+     for id in reflect@ainb-reflect-memory plugly-memory@ainb-reflect-memory \
+               reflect-learning@agents-in-a-box reflect@agents-in-a-box; do
+       if printf '%s\n' "$installed" | grep -qF "$id"; then claude plugin uninstall "$id"; fi
+     done
+     claude plugin marketplace remove ainb-reflect-memory
+   )
    ```
+
+   The marketplace is removed only if every uninstall succeeded.
+
+   Leave the `agents-in-a-box` marketplace in place: it can host other plugins.
 
    Roll back before block B: disable `plugly-memory@plugly-memory`, then
    re-enable whichever legacy id you disabled in block A
-   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`, or both),
+   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`,
+   `reflect-learning@agents-in-a-box`, `reflect@agents-in-a-box`, or any mix),
    and only those: do not enable an id that block A did not disable.
    After block B the `@ainb-reflect-memory` ids cannot be reinstalled from this
    repo (its marketplace is now named `plugly-memory`), so verify first.
@@ -159,6 +220,91 @@ links; build APM and run install tests; check every manifest and packaged asset.
 ## Canonical scheduler templates
 
 The five `plugin/launchd/com.plugly-memory.*.plist` templates provide canonical job labels. Legacy `com.reflect.*` templates remain compatibility inputs. On macOS, unload each exact old label before loading its rendered replacement; never enable both sets. The canonical maintenance template checks canonical drain and maintenance labels. Linux validation parses templates but does not establish launchd runtime behavior.
+
+For the 6.x plugin the cache layout is
+`~/.claude/plugins/cache/plugly-memory/plugly-memory/<version>`, with no `plugin/`
+subdirectory. That directory is the `PLUGIN_ROOT` the templates expect
+(`{{PLUGIN_ROOT}}/hooks/...`, `{{PLUGIN_ROOT}}/launchd/...`).
+
+A version-pinned `PLUGIN_ROOT` breaks on every plugin update: the old version
+directory goes away and the job exits 127. The script therefore renders the plists
+against a stable symlink, `~/.plugly-memory/plugin-root`, pointing at the newest
+version directory (numeric version order, not mtime).
+
+Run `plugin/launchd/migrate-launchd.sh` (macOS only) after the plugin install in
+step 5 succeeded. It replaces only the jobs this machine actually ran:
+
+```bash
+cache=~/.claude/plugins/cache/plugly-memory/plugly-memory
+latest=$(for d in "$cache"/*/; do [ -d "$d" ] && basename "$d"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+[ -n "$latest" ] && bash "$cache/$latest/launchd/migrate-launchd.sh"
+```
+
+What it guarantees:
+
+- **One run at a time.** A kernel lock (`flock` through `perl`, both on stock macOS) is
+  keyed to your launchd user domain, not to any directory option, and is held for the
+  whole run, rollback included. It dies with the process, so there is no stale lock.
+- **Validates first.** The version directory needs `hooks/` and all five
+  `launchd/com.plugly-memory.*.plist` templates; `launchctl print-disabled` must
+  succeed; and the loaded state of every involved label must be known (a failed
+  `launchctl print` is not read as "not loaded"). A legacy job that is loaded but has
+  no plist in `~/Library/LaunchAgents`, a legacy plist that is a symlink, a canonical
+  label that is already loaded, a backup directory that is or sits inside
+  `LaunchAgents` (aliases included), and paths containing control characters all stop
+  the run with nothing changed. Path options are made absolute.
+- **Renders safely.** Each replacement is rendered with XML escaping (no `sed`, so `&`,
+  `\` and `|` in a path are safe) and checked with `plutil -lint` before any job or
+  file is touched.
+- **Only labels that exist.** A `com.reflect.<name>` job counts if its plist is in
+  `LaunchAgents` or it is loaded. A canonical job is never started for a legacy twin
+  you did not run (`synthesis`, `idle`, `forget` stay off unless they were in use).
+- **Keeps each job's state.** Per label it snapshots whether the legacy job was loaded
+  and its launchd override (unset, disabled or enabled). A disabled legacy job stays
+  disabled and its replacement is installed disabled and never started; a stopped job
+  is not started. Overrides are written only when needed and restored from the
+  snapshot. launchd has no way to unset an override, so a replacement disabled to mirror
+  a disabled legacy job stays disabled after rollback (its plist is moved out anyway).
+- **Confirms before it moves anything.** Immediately before a job's plist is removed
+  or moved, the job is confirmed absent from launchd. If it will not unload, or its
+  state cannot be read, the plist is left alone and the run stops.
+- **Restorable.** Legacy plists are copied to `~/.plugly-memory/launchd-legacy` (a
+  private directory). A versioned, strictly validated manifest records the SHA-256 of
+  each backup, the user domain, the plugin link's previous target and a per-label
+  journal (`pending`, `cutover`, `done`, `restored`). Backups and the journal are
+  flushed with `sync` before a live plist is removed (best effort on macOS). If a
+  replacement fails to bootstrap, that label is restored and verified and the run
+  stops, naming any labels already migrated. If that recovery itself fails the run
+  exits 3 and keeps the manifest; `--rollback` finishes the job once the cause is fixed.
+
+To undo, run the same script with `--rollback`. It refuses (exit 3, manifest and
+files untouched) if the manifest is malformed, from an older version of the script, or
+written for a different `LaunchAgents` directory or user id, or if a backup or live
+legacy plist no longer matches its recorded digest. Otherwise, for each label it cut
+over, it boots out the canonical job (confirming it is gone), moves its plist out of
+`LaunchAgents` into `~/.plugly-memory/launchd-legacy/canonical`, restores the legacy
+plist and the canonical label's override, and restarts the legacy job only if it was
+running before. Labels it never reached, or already restored, are skipped. It points
+the plugin link back to its previous target, unless someone has repointed it since. A
+completed migration blocks a second run until you roll back.
+
+```bash
+cache=~/.claude/plugins/cache/plugly-memory/plugly-memory
+latest=$(for d in "$cache"/*/; do [ -d "$d" ] && basename "$d"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+[ -n "$latest" ] && bash "$cache/$latest/launchd/migrate-launchd.sh" --rollback
+```
+
+After a plugin update, repoint the stable link (the rendered plists do not change):
+
+```bash
+cache=~/.claude/plugins/cache/plugly-memory/plugly-memory
+latest=$(for d in "$cache"/*/; do [ -d "$d" ] && basename "$d"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+[ -n "$latest" ] && [ -d "$cache/$latest/launchd" ] && ln -sfn "$cache/$latest" ~/.plugly-memory/plugin-root
+```
+
+Check with `launchctl print gui/$(id -u)/com.plugly-memory.maintenance`. The script is
+covered by `tests/test_migrate_launchd.py`, which stubs `launchctl` and `plutil` so it
+runs on Linux CI; that proves the script's logic, not real launchd behaviour.
 
 Rollback snapshots are integrity checked before any live path is replaced. Interrupted rollback remains journaled and can be retried with the same transaction ID. Close harness sessions before applying or restoring. Snapshots can contain private skill/configuration content and remain in a private directory; do not commit or upload them.
 
