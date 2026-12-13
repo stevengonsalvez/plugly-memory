@@ -73,12 +73,16 @@ DEFAULT_CE_MODEL = getenv(
 _SPAWN_WAIT_S = 15.0  # daemon binds before loading models, so ready is fast
 _CONNECT_TIMEOUT_S = 2.0  # connect() to a bound socket is instant unless its backlog is full
 _WATCH_INTERVAL_S = 1.0  # daemon watchdog: orphan + idle check period
+_SPAWN_HANDOFF_S = 5.0  # spawn lock held this long for the child to own the daemon lock
+_RETRY_AFTER_S = 60.0  # client retries the daemon this long after a failed spawn/wait
 
 # True inside the daemon process (the server reuses in-proc scoring code
 # that is daemon-aware — without this it would dial its own busy socket
-# and deadlock), and set after a failed spawn so a box where the daemon
-# can't run pays the spawn wait once per process, not once per call.
+# and deadlock).
 _DAEMON_DISABLED = False
+# Client-side backoff after a failed spawn/wait: a box where the daemon
+# can't run pays the spawn wait once per _RETRY_AFTER_S, not once per call.
+_CLIENT_RETRY_AT = 0.0
 
 
 def _env_float(name: str, default: float) -> float:
@@ -181,6 +185,7 @@ def _client_enabled() -> bool:
     return (
         os.name == "posix"
         and not _DAEMON_DISABLED
+        and time.monotonic() >= _CLIENT_RETRY_AT
         and getenv("REFLECT_NO_DAEMON") != "1"
     )
 
@@ -244,7 +249,7 @@ def _ensure_daemon() -> bool:
     up to the spawn wait for a live daemon, and a daemon spawned over a
     stale socket file replaces it itself. Spawning runs under a spawn flock
     so N parallel first-use clients produce one daemon."""
-    global _DAEMON_DISABLED
+    global _CLIENT_RETRY_AT
     if not _client_enabled():
         return False
     if _connectable():
@@ -270,6 +275,14 @@ def _ensure_daemon() -> bool:
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,  # detach: survives this CLI's exit
                     )
+                    # Keep the spawn lock until the child owns the daemon
+                    # lock: released earlier, the next client sees no daemon
+                    # yet and spawns another.
+                    deadline = time.monotonic() + _SPAWN_HANDOFF_S
+                    while time.monotonic() < deadline:
+                        if _daemon_running() or _connectable():
+                            break
+                        time.sleep(0.05)
         if _wait_connectable():
             return True
     except Exception:
@@ -277,7 +290,7 @@ def _ensure_daemon() -> bool:
     # Spawn failed or the daemon stayed busy past the wait (sandbox,
     # unwritable TMPDIR, long cold load ...) - fall back in-proc and don't
     # re-pay the wait on every call this process makes.
-    _DAEMON_DISABLED = True
+    _CLIENT_RETRY_AT = time.monotonic() + _RETRY_AFTER_S
     return False
 
 
@@ -323,6 +336,7 @@ class _Server:
         self._embedder = None
         self._reranker = None
         self.last_used = time.monotonic()  # real requests only, not probes
+        self.busy = False  # a request is being handled: no idle exit
 
     def _load_embedder(self):
         if self._embedder is None:
@@ -383,6 +397,11 @@ def _take_daemon_lock() -> bool:
             return True
         except BlockingIOError:
             time.sleep(0.1)
+        except OSError:
+            # flock unsupported here (ENOLCK on NFS/FUSE TMPDIR ...): run
+            # without the singleton lock, as before it existed.
+            fd.close()
+            return True
     fd.close()
     return False
 
@@ -406,7 +425,11 @@ def _watchdog(state: _Server, sp: Path, own_ino: int, idle_limit: float) -> None
             orphan = os.stat(sp).st_ino != own_ino
         except OSError:
             orphan = True
-        idle = idle_limit > 0 and time.monotonic() - state.last_used > idle_limit
+        idle = (
+            idle_limit > 0
+            and not state.busy  # never kill an in-flight request
+            and time.monotonic() - state.last_used > idle_limit
+        )
         if orphan or idle:
             _unlink_if_owned(sp, own_ino)
             os._exit(0)
@@ -436,7 +459,7 @@ def serve() -> None:
     except OSError:
         return
     own_ino = os.stat(sp).st_ino  # for the ownership checks
-    server_sock.listen(16)
+    server_sock.listen(socket.SOMAXCONN)
 
     state = _Server()
     threading.Thread(
@@ -456,14 +479,18 @@ def serve() -> None:
                     if not line:
                         continue
                     state.last_used = time.monotonic()
+                    state.busy = True
                     try:
-                        resp = state.handle(json.loads(line))
-                    except Exception as e:  # bad request must never kill the daemon
-                        resp = {"ok": False, "error": str(e)}
-                    bye = bool(resp.get("bye"))
-                    f.write(json.dumps(resp).encode() + b"\n")
-                    f.flush()
-                    state.last_used = time.monotonic()
+                        try:
+                            resp = state.handle(json.loads(line))
+                        except Exception as e:  # bad request must never kill the daemon
+                            resp = {"ok": False, "error": str(e)}
+                        bye = bool(resp.get("bye"))
+                        f.write(json.dumps(resp).encode() + b"\n")
+                        f.flush()
+                    finally:
+                        state.last_used = time.monotonic()
+                        state.busy = False
             except Exception:
                 continue  # client vanished mid-request; keep serving
             if bye:
