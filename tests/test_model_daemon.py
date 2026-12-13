@@ -915,6 +915,27 @@ def test_replaceable_tmpdir_is_not_used(serve_env, monkeypatch):
     assert str(model_daemon.socket_path()).startswith(str(shared))
 
 
+def test_symlinked_tmpdir_ancestor_is_used_resolved(serve_env, monkeypatch):
+    """TMPDIR reached through a symlink: the runtime dir and every file under
+    it are built from the resolved path that was validated, so re-pointing
+    the symlink afterwards cannot redirect them."""
+    tmp_path, _ = serve_env
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    monkeypatch.setenv("TMPDIR", str(link))
+    expected = Path(os.path.realpath(real)) / f"reflect-md-{os.getuid()}"
+    for suffix in (".sock", ".daemonlock", ".spawnlock"):
+        assert model_daemon._runtime_path(suffix).parent == expected, suffix
+    sp = model_daemon.socket_path()
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    link.unlink()
+    link.symlink_to(other)  # swapped after the path was chosen
+    assert sp.parent == expected and not (other / expected.name).exists()
+
+
 def test_lock_files_are_not_followed_through_symlinks(spawner, monkeypatch):
     """A lock path swapped for a symlink must not be opened (and truncated)."""
     monkeypatch.setattr(model_daemon, "_SPAWN_HANDOFF_S", 0.2)

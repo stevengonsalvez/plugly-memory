@@ -183,7 +183,11 @@ def _runtime_dir() -> Path:
     key, so the fallback stays collision-free. Raises OSError when no safe
     location exists: callers then run in-process."""
     sock_name = f"reflect-md-{_key()}-{_PROTO}.sock"
-    for base in (Path(os.environ.get("TMPDIR", "/tmp")), Path("/tmp")):
+    for spelled in (Path(os.environ.get("TMPDIR", "/tmp")), Path("/tmp")):
+        # Build every path from the realpath that was validated, never the
+        # spelling: a symlink swapped into a writable ancestor after the
+        # check cannot then redirect the directory or anything under it.
+        base = Path(os.path.realpath(spelled))
         d = base / f"reflect-md-{os.getuid()}"
         if len(os.fsencode(d / sock_name)) <= _MAX_SOCK_PATH and _replace_proof(base):
             _private_dir(d)
