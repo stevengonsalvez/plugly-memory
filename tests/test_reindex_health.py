@@ -10,7 +10,6 @@ batch), so they run on the slim CI install. The real-engine tests need the
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import signal
@@ -29,8 +28,11 @@ from reflect_kb import device as device_mod
 from reflect_kb.cli import reindex_job
 from reflect_kb.cli.reindex_job import ReindexBusy, run_reindex
 
-# graph_engine's shim imports networkx at import time (see test_embed_mmr).
-if importlib.util.find_spec("networkx") is None:  # pragma: no cover
+# graph_engine's shim imports networkx at import time. On the slim CI install
+# a stub (possibly already put there by test_embed_mmr) keeps it importable.
+try:
+    import networkx  # noqa: F401
+except ImportError:  # pragma: no cover
     _nx_stub = types.ModuleType("networkx")
     _nx_stub.Graph = object
     sys.modules.setdefault("networkx", _nx_stub)
