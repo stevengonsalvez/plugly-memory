@@ -24,6 +24,43 @@ versioning.
 
 ### Fixed
 
+- **One model daemon per key.** A busy daemon (cold model load, full
+  backlog) failed the client's connect(), so the client unlinked its socket and
+  spawned another; the orphan never idled out. The daemon now holds an exclusive
+  flock on `.daemonlock` for its life (a second start exits at once) and only
+  the lock holder binds or unlinks the socket. Clients wait while the lock is
+  held and start a replacement the moment it clears; a spawned child confirms it
+  owns the lock over a pipe before the spawn lock is released, and a child that
+  stays silent is killed. The wait for the spawn lock is bounded by the same
+  startup deadline as everything else.
+  The socket and both locks live in a per-user directory,
+  `reflect-md-<uid>` under `TMPDIR` (or under `/tmp` when the socket path would
+  pass the byte limit, or `TMPDIR` is a directory other users can rename
+  entries in). It must be exactly `0700` and ours; a symlink or anything else
+  disables the daemon. Lock files open without following symlinks. A client
+  sends nothing to a listener unless it read the listener's uid and found it
+  to be its own; where that cannot be read (anything but Linux and macOS) it
+  runs in-process. Moving the files into this directory also separates this
+  code from earlier revisions of the daemon that put `-v2` files directly in
+  `TMPDIR`.
+  A watchdog thread exits an orphaned daemon (socket path confirmed gone or
+  pointing at another inode; a stat error alone does not count) or an idle one.
+  Request admission and that decision share one mutex, so the watchdog never
+  kills an admitted request: an orphan with a request in flight closes
+  admission and drains. A request that runs past the client's own timeout
+  (`REFLECT_DAEMON_TIMEOUT`, default 120 s) gets a `deadline exceeded` reply
+  and the daemon stops, even if the client already hung up; the client falls
+  back in-process. `serve()` stops the watchdog and releases the lock on
+  every return path. Where `flock` is unavailable (NFS or FUSE `TMPDIR`) there
+  is no daemon and calls run in-process. A client that failed to reach a daemon
+  runs the models in-process and tries the daemon again after 60 s.
+  The singleton is per key, not per host: the key is (UID, embedding model,
+  cross-encoder model, `TMPDIR`), so another user, model pair or `TMPDIR` gets
+  its own daemon. The socket and locks are versioned (`-v2` in the file name):
+  daemons from older versions use the unversioned names and never share them
+  with this code. On a host running mixed versions an older daemon can stay up
+  next to the new one for as long as its own, older exit logic keeps it alive;
+  restart it to reclaim the memory.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now

@@ -193,7 +193,7 @@ An empty result from a real query is appended to `~/.reflect/knowledge-gaps.json
 
 ## Model daemon
 
-Not a recall feature but it governs latency. `reflect_kb/model_daemon.py` keeps the embedding model and cross-encoder warm behind a unix socket, auto-spawned on first use and shared across KBs. `REFLECT_NO_DAEMON=1` disables it, `REFLECT_IDLE_TIMEOUT` (default 1800 s) sets idle exit, `REFLECT_DAEMON_TIMEOUT` (default 120 s) bounds one client request. Without it each recall that reaches the cross-encoder or MMR loads the models in-process.
+Not a recall feature but it governs latency. `reflect_kb/model_daemon.py` keeps the embedding model and cross-encoder warm behind a unix socket, auto-spawned on first use and shared across every KB with the same user, model pair and `TMPDIR` (one daemon per that key). `REFLECT_NO_DAEMON=1` disables it, `REFLECT_IDLE_TIMEOUT` (default 1800 s) sets idle exit, `REFLECT_DAEMON_TIMEOUT` (default 120 s) bounds one client request. Without it each recall that reaches the cross-encoder or MMR loads the models in-process.
 
 ## Behavioural proofs
 

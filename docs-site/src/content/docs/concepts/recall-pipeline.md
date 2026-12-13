@@ -349,7 +349,7 @@ The code comments give these figures; treat them as orders of magnitude, not gua
 | In-process fallback holds about 3.5 GB RSS with torch | `cross_encoder.py` comment |
 | Cache hit: skips the arms, cross-encoder and embeddings | `recall()` |
 
-To avoid paying the cold load per recall, `reflect_kb/model_daemon.py` keeps both models warm behind a unix socket, auto-spawned on first use and shared by every KB on the box. It exits after `REFLECT_IDLE_TIMEOUT` seconds idle (default 1800). `REFLECT_NO_DAEMON=1` forces in-process loading. `REFLECT_EMBED_MODEL` and `REFLECT_CE_MODEL` swap the models; changing the embedding model requires a reindex because similarity must live in the index's space.
+To avoid paying the cold load per recall, `reflect_kb/model_daemon.py` keeps both models warm behind a unix socket, auto-spawned on first use and shared by every KB with the same user, model pair and `TMPDIR` (one daemon per that key). It exits after `REFLECT_IDLE_TIMEOUT` seconds idle (default 1800). `REFLECT_NO_DAEMON=1` forces in-process loading. `REFLECT_EMBED_MODEL` and `REFLECT_CE_MODEL` swap the models; changing the embedding model requires a reindex because similarity must live in the index's space.
 
 Related state, all under `~/.reflect/` unless `REFLECT_STATE_DIR` is set: `recall_cache/`, `recall_log.jsonl` (one line per recall: query, mode, count, cache tier, economics), `knowledge-gaps.jsonl`, `recent-searches.json` (follow-up diagnostic), `session-injected/`.
 
