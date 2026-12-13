@@ -24,8 +24,9 @@ build, so a killed, OOM'd or timed-out run leaves recall working:
   content hash is not indexed are inserted. A run with nothing new touches
   nothing and never loads the embedding model.
 * Stop: SIGTERM/SIGINT or ``max_seconds`` finish the current batch, then stop
-  (exit-code 75 upstream). An incremental stop publishes the committed prefix
-  (the stage is a superset of live); a forced rebuild keeps its stage to resume.
+  (exit-code 75 upstream); a second SIGTERM/SIGINT kills at once. An
+  incremental stop publishes the committed prefix (the stage is a superset of
+  live); a forced rebuild keeps its stage to resume.
 """
 
 from __future__ import annotations
@@ -122,14 +123,20 @@ def recover_interrupted_swap(live: Path) -> None:
 
 @contextmanager
 def _stop_on_signal(flag: threading.Event) -> Iterator[None]:
-    """SIGTERM/SIGINT set ``flag`` instead of killing mid-write."""
+    """First SIGTERM/SIGINT sets ``flag`` (finish the batch) instead of killing mid-write.
+
+    The handler then puts the default back, so a second signal terminates the
+    process at once: a hung batch must not make the run unkillable.
+    """
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    saved = {
-        s: signal.signal(s, lambda *_: flag.set())
-        for s in (signal.SIGTERM, signal.SIGINT)
-    }
+
+    def first(signum, _frame):
+        flag.set()
+        signal.signal(signum, signal.SIG_DFL if signum == signal.SIGTERM else signal.default_int_handler)
+
+    saved = {s: signal.signal(s, first) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
         yield
     finally:

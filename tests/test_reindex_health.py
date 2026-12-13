@@ -397,6 +397,45 @@ def test_sigterm_stops_after_batch_and_publishes_valid_prefix(tmp_path):
     assert nxt.complete and FakeEngine.seen == [d["text"] for d in make_docs(7, start=8)]
 
 
+_HUNG_CHILD = textwrap.dedent("""
+    import sys, time
+    from pathlib import Path
+    sys.path.insert(0, {tests_dir!r})
+    from test_reindex_health import FakeEngine, reindex, make_docs
+
+    def hang(n, cache):
+        Path({marker!r}).write_text("in batch")
+        time.sleep(120)              # a hung batch
+
+    FakeEngine.on_batch = hang
+    reindex(Path({live!r}), make_docs(4), batch_size=2)
+""")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM semantics")
+def test_second_sigterm_kills_a_hung_batch(tmp_path):
+    marker = tmp_path / "marker"
+    child = subprocess.Popen([
+        sys.executable, "-c",
+        _HUNG_CHILD.format(tests_dir=str(Path(__file__).parent), marker=str(marker), live=str(tmp_path / "cache")),
+    ])
+    try:
+        for _ in range(300):
+            if marker.exists() or child.poll() is not None:
+                break
+            threading.Event().wait(0.1)
+        assert marker.exists()
+        child.send_signal(signal.SIGTERM)             # 1st: finish the batch (it never does)
+        threading.Event().wait(0.5)
+        assert child.poll() is None, "first SIGTERM must wait for the batch"
+        child.send_signal(signal.SIGTERM)             # 2nd: default action
+        assert child.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 def test_time_budget_stops_between_batches(tmp_path, monkeypatch):
     live = tmp_path / "cache"
     clock = iter([0.0, 0.0] + [100.0] * 50)     # started, 1st check ok, then over budget
