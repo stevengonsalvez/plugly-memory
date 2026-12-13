@@ -32,6 +32,14 @@ needs_models = pytest.mark.skipif(
 )
 
 
+@pytest.fixture()
+def tmp_path(tmp_path_factory):
+    """A SHORT private dir (shadows the per-test one): the runtime dir adds
+    ~30 bytes and sun_path is capped near 100, so a long pytest path would
+    push every socket into the shared /tmp fallback."""
+    return tmp_path_factory.mktemp("d")
+
+
 @pytest.fixture(autouse=True)
 def _reset_client_backoff(monkeypatch):
     """A failed spawn/wait backs the client off; don't leak that across tests."""
@@ -500,18 +508,14 @@ m.serve()
     assert d.wait(timeout=15) == 0
 
 
-def test_busy_request_defers_idle_exit_only_up_to_the_cap():
+def test_watchdog_never_exits_while_a_request_is_admitted():
     st = model_daemon._Server()
     t0 = st.last_used
     assert st.begin()
-    assert not st.decide_exit(10, False, now=t0 + 50), "in-flight request must hold off idle exit"
-    assert st.decide_exit(10, False, now=t0 + 101), "a wedged request must not pin the daemon"
+    assert not st.decide_exit(10, False, now=t0 + 10_000), "watchdog killed an admitted request"
+    st.end()
+    assert st.decide_exit(10, False, now=st.last_used + 11)
     assert not st.begin(), "admission stays closed once the exit is decided"
-
-    idle = model_daemon._Server()
-    assert not idle.decide_exit(10, False, now=idle.last_used + 5)
-    assert idle.decide_exit(10, False, now=idle.last_used + 11)
-    assert not idle.begin()
 
 
 def _serve_return_script(mode: str) -> str:
@@ -615,6 +619,205 @@ def test_legacy_socket_path_is_fenced_off(serve_env):
         assert os.stat(legacy).st_ino == ino, "new daemon replaced a legacy socket"
     finally:
         old_daemon.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 3: runtime dir, peer uid, deadline reply, orphan evidence, path bytes,
+# spawn-lock deadline.
+# ---------------------------------------------------------------------------
+
+
+def _listener(path) -> socket.socket:
+    """A fake daemon: answers every request with {"ok": true}."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(path))
+    srv.listen(8)
+
+    def answer():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                with c:
+                    c.makefile("rwb").readline()
+                    c.sendall(b'{"ok": true}\n')
+            except OSError:  # a liveness probe hung up without a request
+                pass
+
+    threading.Thread(target=answer, daemon=True).start()
+    return srv
+
+
+def test_runtime_dir_is_private_and_owned(serve_env):
+    tmp_path, _ = serve_env
+    sp = model_daemon.socket_path()
+    d = sp.parent
+    assert d == tmp_path / f"reflect-md-{os.getuid()}"
+    st = os.lstat(d)
+    assert st.st_uid == os.getuid() and (st.st_mode & 0o777) == 0o700
+    assert model_daemon._runtime_path(".daemonlock").parent == d
+
+
+@pytest.mark.parametrize("kind", ["loose_mode", "symlink"])
+def test_unsafe_runtime_dir_disables_the_daemon(serve_env, monkeypatch, kind):
+    """A runtime dir that is not our own 0700 directory (planted, loosened or
+    a symlink) means no socket, no locks and no daemon: callers run in-proc.
+    At 39fa155 the files lived in shared TMPDIR with no such check."""
+    tmp_path, _ = serve_env
+    d = tmp_path / f"reflect-md-{os.getuid()}"
+    if kind == "loose_mode":
+        d.mkdir()
+        d.chmod(0o755)
+    else:
+        target = tmp_path / "elsewhere"
+        target.mkdir(mode=0o700)
+        d.symlink_to(target)
+    with pytest.raises(OSError):
+        model_daemon.socket_path()
+    assert model_daemon._request({"op": "ping"}, timeout=1.0) is None
+    spawned: list = []
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", lambda *a, **k: spawned.append(a))
+    assert model_daemon._ensure_daemon() is False
+    assert spawned == []
+
+
+def test_listener_with_foreign_peer_uid_is_not_trusted(serve_env, monkeypatch):
+    """Whatever answers on the socket path is only trusted if its uid is
+    ours. Forced by reporting a foreign uid for a listener that would
+    otherwise answer."""
+    srv = _listener(model_daemon.socket_path())
+    try:
+        assert model_daemon._request({"op": "ping"}, timeout=2.0)  # baseline: it answers
+        assert model_daemon._connectable()
+        monkeypatch.setattr(model_daemon, "_peer_uid", lambda sock: os.getuid() + 1, raising=False)
+        assert model_daemon._request({"op": "ping"}, timeout=2.0) is None
+        assert not model_daemon._connectable()
+    finally:
+        srv.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="SO_PEERCRED")
+def test_peer_uid_reports_our_uid():
+    a, b = socket.socketpair()
+    with a, b:
+        assert model_daemon._peer_uid(a) == os.getuid()
+
+
+def test_socket_path_limit_counts_bytes(serve_env, monkeypatch):
+    """sun_path is a byte limit: a TMPDIR short in characters but long in
+    UTF-8 must fall back to /tmp instead of overflowing it."""
+    monkeypatch.setenv("TMPDIR", "/tmp/" + "é" * 35)  # ~40 chars, ~75 bytes
+    sp = model_daemon.socket_path()
+    assert len(os.fsencode(sp)) <= 100, f"{len(os.fsencode(sp))} bytes: {sp}"
+    assert str(sp).startswith("/tmp/reflect-md-")
+
+
+def test_spawn_lock_wait_respects_the_startup_deadline(serve_env, monkeypatch):
+    """Another client sits on the spawn lock: this one must give up at its
+    startup deadline and run in-proc, not block on flock until the holder
+    lets go."""
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    monkeypatch.setattr(model_daemon, "_SPAWN_WAIT_S", 0.5)
+    spawned: list = []
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", lambda *a, **k: spawned.append(a))
+    held = _try_flock(model_daemon._runtime_path(".spawnlock"), hold=True)
+    assert held
+    done = threading.Event()
+    result: list = []
+
+    def client():
+        result.append(model_daemon._ensure_daemon())
+        done.set()
+
+    t = threading.Thread(target=client)
+    t.start()
+    try:
+        finished = done.wait(5)
+    finally:
+        held.close()
+        t.join(timeout=15)
+    assert finished, "client blocked past its startup deadline on the spawn lock"
+    assert result == [False] and spawned == []
+
+
+def _raw_request(payload: dict, timeout: float):
+    """Like _request but returns the reply even when it is not ok."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(model_daemon.socket_path()))
+        f = sock.makefile("rwb")
+        f.write(json.dumps(payload).encode() + b"\n")
+        f.flush()
+        line = f.readline()
+    return json.loads(line) if line else None
+
+
+def test_runaway_request_gets_a_deadline_reply_not_a_kill(serve_env):
+    """A request past 10x the idle limit is answered with a deadline error
+    and the daemon stops cleanly. At 39fa155 the watchdog os._exit'ed under
+    it and the client saw a dropped connection."""
+    tmp_path, procs = serve_env
+    release = tmp_path / "release"
+    src = f"""
+import os, time
+from reflect_kb import model_daemon as m
+m._BUSY_CAP_FACTOR = 2  # idle 1s -> 2s deadline
+def handle(self, req):
+    while not os.path.exists({str(release)!r}):
+        time.sleep(0.01)
+    return {{"ok": True}}
+m._Server.handle = handle
+m.serve()
+"""
+    d = _spawn_script(tmp_path, src, idle="1")
+    procs.append(d)
+    try:
+        assert _poll(model_daemon._connectable, 15), "daemon never came up"
+        reply = _raw_request({"op": "embed", "texts": []}, timeout=20)
+        assert reply == {"ok": False, "error": "deadline exceeded"}, reply
+    finally:
+        release.touch()
+    assert d.wait(timeout=15) == 0
+
+
+def test_orphan_exit_needs_evidence_not_a_stat_error(serve_env):
+    """A stat() error that is not 'path gone' (EACCES, EIO ...) must not kill
+    a reachable daemon. Forced: stat on the socket path fails with EACCES;
+    the daemon must outlive several watchdog ticks and keep answering."""
+    tmp_path, procs = serve_env
+    flag, ticks = tmp_path / "flag", tmp_path / "ticks"
+    src = f"""
+import os
+from reflect_kb import model_daemon as m
+m._WATCH_INTERVAL_S = 0.05
+sp = str(m.socket_path())
+real = os.stat
+def stat(p, *a, **k):
+    if str(p) == sp:
+        try:
+            real({str(flag)!r})
+        except OSError:
+            pass
+        else:
+            with open({str(ticks)!r}, "ab") as f:
+                f.write(b"x")
+            raise PermissionError(13, "denied")
+    return real(p, *a, **k)
+os.stat = stat
+m.serve()
+"""
+    d = _spawn_script(tmp_path, src, idle="0")
+    procs.append(d)
+    _wait_ping()
+    flag.touch()
+    # Positive wait: the watchdog hit the error on 3 separate ticks.
+    _poll(lambda: ticks.exists() and ticks.stat().st_size >= 3, 5)
+    assert d.poll() is None, "daemon exited on a stat() error"
+    assert model_daemon._request({"op": "ping"}, timeout=5.0)
+
 
 
 def test_singleflight_serializes(tmp_path):
