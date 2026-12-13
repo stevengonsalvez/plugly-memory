@@ -11,20 +11,22 @@ keeps sentence-transformers' own choice (CUDA when present, else CPU).
 from __future__ import annotations
 
 import sys
-import threading
 
 from reflect_kb.identity import getenv
 
 
-def embedding_device() -> str | None:
+def embedding_device(*, encode_threaded: bool = True) -> str | None:
     """Device for ``SentenceTransformer(device=...)``; ``None`` = library default.
 
-    ``REFLECT_EMBED_DEVICE`` overrides (``cpu``, ``cuda``, ``mps`` ...), but
-    ``mps`` is downgraded to ``cpu`` off the main thread, where it would crash.
+    ``REFLECT_EMBED_DEVICE`` overrides (``cpu``, ``cuda``, ``mps`` ...). ``mps``
+    is downgraded to ``cpu`` when ``encode`` runs off the main thread, because
+    the model is *built* on the main thread but nano-graphrag *encodes* via
+    ``asyncio.to_thread``; checking the building thread would not help. Pass
+    ``encode_threaded=False`` only for a caller that encodes inline on main.
     """
     device = (getenv("REFLECT_EMBED_DEVICE") or "").strip().lower()
     if not device and sys.platform == "darwin":
         device = "cpu"
-    if device.startswith("mps") and threading.current_thread() is not threading.main_thread():
+    if device.startswith("mps") and encode_threaded:
         return "cpu"
     return device or None

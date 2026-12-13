@@ -381,14 +381,53 @@ def test_env_override_wins_on_macos(monkeypatch):
     assert device_mod.embedding_device() == "cuda"
 
 
-def test_mps_is_never_used_off_the_main_thread(monkeypatch):
+def test_mps_is_never_used_when_encode_is_threaded(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("REFLECT_EMBED_DEVICE", "mps")
-    seen = {}
-    t = threading.Thread(target=lambda: seen.update(worker=device_mod.embedding_device()))
-    t.start(); t.join()
-    assert seen["worker"] == "cpu"
-    assert device_mod.embedding_device() == "mps"       # main thread: honoured
+    assert device_mod.embedding_device() == "cpu"                       # threaded by default
+    assert device_mod.embedding_device(encode_threaded=False) == "mps"  # inline on main: honoured
+
+
+def test_mps_override_still_encodes_on_cpu_through_the_real_encode_path(monkeypatch, tmp_path):
+    """The model is built on the main thread but encoded in asyncio.to_thread
+    (nano-graphrag's embedding_func); mps would abort Metal there (rc 134)."""
+    import asyncio
+
+    pytest.importorskip("numpy")
+    ng_utils = types.ModuleType("nano_graphrag._utils")
+    ng_utils.wrap_embedding_func_with_attrs = lambda **_kw: (lambda fn: fn)
+    monkeypatch.setitem(sys.modules, "nano_graphrag", types.ModuleType("nano_graphrag"))
+    monkeypatch.setitem(sys.modules, "nano_graphrag._utils", ng_utils)
+    from reflect_kb import model_daemon
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+    built, encoded_on = [], []
+
+    class FakeST:
+        def __init__(self, name, device=None):
+            built.append((device, threading.current_thread() is threading.main_thread()))
+
+        def encode(self, texts, normalize_embeddings=True):
+            encoded_on.append(threading.current_thread() is threading.main_thread())
+            return [[0.0] * 8 for _ in texts]
+
+        def get_sentence_embedding_dimension(self):
+            return 8
+
+    fake = types.ModuleType("sentence_transformers")
+    fake.SentenceTransformer = FakeST
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake)
+    monkeypatch.setenv("REFLECT_EMBED_DEVICE", "mps")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(model_daemon, "acquire_singleflight", lambda *a, **k: None)
+    monkeypatch.setattr(model_daemon, "release_singleflight", lambda *a, **k: None)
+
+    engine = LearningsGraphEngine(tmp_path / "c")
+    engine.use_daemon = False
+    asyncio.run(engine._get_embedding_func()(["a", "b"]))
+
+    assert built == [("cpu", True)]        # built on main, but pinned to cpu
+    assert encoded_on == [False]           # encode really is off the main thread
 
 
 def test_in_process_model_is_loaded_on_cpu_on_macos(monkeypatch, tmp_path):
