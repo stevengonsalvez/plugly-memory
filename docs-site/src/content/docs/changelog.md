@@ -24,6 +24,12 @@ versioning.
 
 ### Fixed
 
+- **Several model daemons per host.** A busy daemon (cold model load, full
+  backlog) failed the client's connect(), so the client unlinked its socket and
+  spawned another; the orphan never idled out. The daemon now holds an exclusive
+  flock on `.daemonlock` for its life (a second start exits at once), clients
+  wait instead of replacing a live daemon, and a watchdog thread exits an
+  orphaned daemon (socket path no longer its inode) or an idle one.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now
