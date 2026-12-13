@@ -10,9 +10,16 @@ build, so a killed, OOM'd or timed-out run leaves recall working:
 * Memory: documents stream through in batches of ``batch_size``; one batch is
   in memory at a time, and each batch is committed to the staged cache by
   nano-graphrag before the next starts.
-* Resume: a doc counts as done once it is in the staged ``full_docs``, so a
-  restarted run skips committed docs and continues with the rest. A staged
-  cache that no longer parses (killed mid-write) is discarded, not trusted.
+* Resume: ``full_docs`` is NOT proof of a commit. nano-graphrag saves it FIRST
+  in ``_insert_done`` (then chunks, vdb, graph), so a SIGKILL in between leaves
+  docs in ``full_docs`` with no vectors or graph, and its own insert skips any
+  doc already in ``full_docs``. A doc counts as done only when it is in the
+  progress file's ``committed`` key set, which is written atomically after
+  ``insert_documents_batch`` returns. A stage holding ``full_docs`` keys
+  outside that set is torn and is discarded (the run restarts from live); a
+  stage that no longer parses (killed mid-write) is discarded the same way.
+* Disk: a stage is a full copy of the live cache, so an incremental run needs
+  about twice the cache size on disk until it publishes.
 * Incremental: the stage is seeded from the live cache and only docs whose
   content hash is not indexed are inserted. A run with nothing new touches
   nothing and never loads the embedding model.
@@ -213,13 +220,21 @@ def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key
 
     # Base to continue from: an intact interrupted stage, else live (or nothing).
     progress = (_read_progress(stage) if stage.is_dir() else None) or {}
-    resuming = bool(progress) and cache_is_valid(stage) and (not force or progress.get("mode") == "force")
+    committed = progress.get("committed")
+    resuming = (
+        isinstance(committed, list)
+        and cache_is_valid(stage)
+        and (not force or progress.get("mode") == "force")
+        # torn: a batch reached full_docs but never finished (see module doc)
+        and not (indexed_keys(stage) - set(committed))
+    )
     if stage.is_dir() and not resuming:
         shutil.rmtree(stage)
     mode = progress.get("mode", "incremental") if resuming else ("force" if force else "incremental")
     base: Path | None = stage if resuming else (None if force else live)
     indexed = set(indexed_keys(base)) if base is not None and cache_is_valid(base) else set()
     if resuming:
+        indexed &= set(committed)
         seed = indexed_keys(live) if mode == "incremental" else set()
         result.resumed = len(indexed - seed)
         log(f"resuming interrupted build: {result.resumed} docs already committed")
@@ -259,7 +274,7 @@ def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key
                 indexed.update(doc_key(text_of(d)) for d in fresh)
                 result.indexed += len(fresh)
                 trim_heap()
-                _write_progress(stage, mode=mode, committed=len(indexed), updated=time.time())
+                _write_progress(stage, mode=mode, committed=sorted(indexed), updated=time.time())
                 log(f"committed {result.indexed} new docs ({result.skipped} already indexed)")
     except BaseException:
         failed = True

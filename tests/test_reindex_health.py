@@ -224,13 +224,12 @@ _KILLED_CHILD = textwrap.dedent("""
     sys.path.insert(0, {tests_dir!r})
     from test_reindex_health import FakeEngine, reindex, make_docs
 
-    def stall_after_second_batch(n, cache):
-        if n == 2:
+    def stall_once_second_batch_is_recorded(msg):
+        if msg.startswith("committed 5 "):      # logged after progress.json is written
             Path({marker!r}).write_text("committed")
             time.sleep(120)          # parent SIGKILLs us here, mid-run
 
-    FakeEngine.on_batch = stall_after_second_batch
-    reindex(Path({live!r}), make_docs(10), batch_size=3)
+    reindex(Path({live!r}), make_docs(10), batch_size=3, log=stall_once_second_batch_is_recorded)
 """)
 
 
@@ -271,6 +270,87 @@ def test_sigkilled_run_resumes_and_finishes(tmp_path):
     assert result.complete and result.published
     assert live_keys(live) == {key_of(d["text"]) for d in make_docs(10)}
     assert not (tmp_path / "cache.build").exists()
+
+
+class NanoOrderEngine(FakeEngine):
+    """Mimics nano-graphrag: full_docs is saved FIRST, vectors after, and a doc
+    already in full_docs is skipped (its ``filter_keys``). ``die_after_full_docs``
+    is hit between the two writes, like a SIGKILL inside ``_insert_done``."""
+
+    die_after_full_docs = None       # callable(batch_no) -> None, may kill the process
+    vdb: ClassVar[list[str]] = []
+
+    def insert_documents_batch(self, batch):
+        have = indexed_keys(self.cache)
+        new = [t for t, _ in batch if key_of(t) not in have]
+        NanoOrderEngine.batches_seen = getattr(NanoOrderEngine, "batches_seen", 0) + 1
+        docs = {k: 1 for k in have} | {key_of(t): 1 for t in new}
+        (self.cache / FULL_DOCS).write_text(json.dumps(docs))
+        if NanoOrderEngine.die_after_full_docs:
+            NanoOrderEngine.die_after_full_docs(NanoOrderEngine.batches_seen)
+        vdb_file = self.cache / "vdb_chunks.json"
+        have_vec = json.loads(vdb_file.read_text()) if vdb_file.exists() else []
+        vdb_file.write_text(json.dumps(have_vec + [key_of(t) for t in new]))
+
+
+_TORN_CHILD = textwrap.dedent("""
+    import os, signal, sys
+    from pathlib import Path
+    sys.path.insert(0, {tests_dir!r})
+    from test_reindex_health import NanoOrderEngine, run_reindex, indexed_keys, key_of, make_docs
+
+    NanoOrderEngine.die_after_full_docs = (
+        lambda n: os.kill(os.getpid(), signal.SIGKILL) if n == 2 else None)
+    run_reindex(
+        Path({live!r}), make_docs(6),
+        text_of=lambda d: d["text"], prepare=lambda d: (d["text"], None),
+        make_engine=NanoOrderEngine, indexed_keys=indexed_keys, doc_key=key_of,
+        batch_size=3,
+    )
+""")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL semantics")
+def test_kill_after_full_docs_is_not_trusted_on_resume(tmp_path):
+    """SIGKILL between nano-graphrag's full_docs write and its vdb write leaves
+    docs in full_docs with no vectors. Resume must re-index them, not skip them."""
+    live = tmp_path / "cache"
+    child = subprocess.run([
+        sys.executable, "-c",
+        _TORN_CHILD.format(tests_dir=str(Path(__file__).parent), live=str(live)),
+    ], check=False)
+    assert child.returncode == -signal.SIGKILL
+    stage = tmp_path / "cache.build"
+    assert len(indexed_keys(stage)) == 6          # torn batch is in full_docs...
+    assert len(json.loads((stage / "vdb_chunks.json").read_text())) == 3  # ...but has no vectors
+
+    NanoOrderEngine.die_after_full_docs = None
+    result = run_reindex(
+        live, make_docs(6),
+        text_of=lambda d: d["text"], prepare=lambda d: (d["text"], None),
+        make_engine=NanoOrderEngine, indexed_keys=indexed_keys, doc_key=key_of,
+        batch_size=3,
+    )
+
+    want = {key_of(d["text"]) for d in make_docs(6)}
+    assert result.complete and result.published
+    assert indexed_keys(live) == want
+    assert set(json.loads((live / "vdb_chunks.json").read_text())) == want   # every doc has vectors
+
+
+def test_progress_file_lists_committed_keys_and_old_counter_is_not_trusted(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(2), batch_size=2)
+    stage = tmp_path / "cache.build"
+    stage.mkdir()
+    (stage / FULL_DOCS).write_text(json.dumps({key_of("note-0000"): 1}))
+    (stage / reindex_job.PROGRESS_FILE).write_text(json.dumps({"mode": "incremental", "committed": 1}))
+    FakeEngine.seen = []
+
+    reindex(live, make_docs(3), batch_size=3)       # counter, not a key list: stage discarded
+
+    assert FakeEngine.seen == ["note-0002"]
+    assert live_keys(live) == {key_of(d["text"]) for d in make_docs(3)}
 
 
 def test_stage_truncated_by_kill_is_discarded_not_trusted(tmp_path):
