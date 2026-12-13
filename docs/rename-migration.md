@@ -17,13 +17,50 @@ aliases. Existing hook script filenames and the statusline timeline path remain
 valid. Historical design records, benchmark reports and released versions retain
 the names used when written. Browser storage keys and HTTP headers stay compatible.
 
+## Platform install notes
+
+Read this before step 3. The uninstall in step 3 removes the `reflect` command, and if
+the install in step 4 then fails the machine has no `reflect` until it is fixed. Pick
+the row for your machine first and run the matching command in step 4.
+
+| Machine | Python | Torch flag | Extra |
+|---|---|---|---|
+| Linux x86_64 | `--python 3.13` | `--torch-backend cpu` | none |
+| macOS Apple Silicon | `--python 3.13` | none (PyPI torch is fine) | none |
+| macOS Intel (x86_64) | `--python 3.12` | none | constraints file, below |
+
+- **Use `--python 3.13` (uv-managed), not the default.** uv's default Python 3.14 has no
+  `gensim` wheel and the source build fails. A system Python 3.12 without headers fails
+  building `hnswlib` (`Python.h` not found). With `--python 3.13` uv uses or downloads
+  its own interpreter.
+- **`--torch-backend` needs a newer uv.** On uv 0.5.x it fails with a usage error. Run
+  `uv self update` (the flag needs uv 0.6 or newer), or drop it. On macOS drop it:
+  Apple Silicon PyPI torch is the right build. Dropping it on Linux pulls the CUDA
+  wheels (about 4 GB); `UV_TORCH_BACKEND=cpu` is the equivalent env form.
+- **Intel macOS stops at torch 2.2.x**, so newer pins do not resolve. Constrain them,
+  or `llvmlite` fails to build and `sentence-transformers` fails to import with
+  `NameError: name 'nn' is not defined`:
+
+  ```bash
+  cat > "${TMPDIR:-/tmp}/plugly-memory-constraints.txt" <<'EOF'
+  llvmlite<0.45
+  numba<0.62
+  transformers<4.48
+  numpy<2
+  EOF
+  uv tool install --upgrade --python 3.12 \
+    --constraints "${TMPDIR:-/tmp}/plugly-memory-constraints.txt" \
+    'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
+  ```
+
 ## Existing machine transition
 
 1. Save existing package source and version, enabled plugin identities and adapter
    settings. Back up hook configuration before changing registration.
 2. Stop scheduling old capture hooks before enabling new registration. Let any
    active drain finish; never remove its lock or queue to force migration.
-3. Uninstall the old Python tool distribution (`uv tool uninstall reflect-kb`)
+3. Check the [platform install notes](#platform-install-notes) first. Then uninstall
+   the old Python tool distribution (`uv tool uninstall reflect-kb`)
    before installing the new one. Both distributions own the `reflect` alias,
    so do not install both into one tool directory. Reinstall from the prior
    source/version to roll back if the replacement fails.
@@ -53,11 +90,17 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
 4. Install the canonical distribution from the renamed repository:
 
    ```bash
-   uv tool install --upgrade --torch-backend cpu \
+   uv tool install --upgrade --python 3.13 --torch-backend cpu \
      'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
    plugly-memory --version
    reflect --version
+   ~/.local/share/uv/tools/plugly-memory/bin/python -c 'import sentence_transformers, reflect_kb'
    ```
+
+   That is the Linux x86_64 form. On macOS drop `--torch-backend cpu`; on Intel macOS
+   use the constraints command in the platform notes. The last line prints nothing on
+   success. An `ImportError` or `NameError` means the engine is broken even if
+   `reflect --version` works, so fix it before step 5.
 
 5. Native Claude users install the replacement first, so a failed install
    leaves the legacy plugin working, then retire the legacy registration in
@@ -73,6 +116,8 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
      && {
        claude plugin disable reflect@ainb-reflect-memory;        # if installed
        claude plugin disable plugly-memory@ainb-reflect-memory;  # if installed
+       claude plugin disable reflect-learning@agents-in-a-box;   # if installed
+       claude plugin disable reflect@agents-in-a-box;            # if installed
      }
    ```
 
@@ -85,12 +130,17 @@ the names used when written. Browser storage keys and HTTP headers stay compatib
    ```bash
    claude plugin uninstall reflect@ainb-reflect-memory        # if installed
    claude plugin uninstall plugly-memory@ainb-reflect-memory  # if installed
+   claude plugin uninstall reflect-learning@agents-in-a-box   # if installed
+   claude plugin uninstall reflect@agents-in-a-box            # if installed
    claude plugin marketplace remove ainb-reflect-memory
    ```
 
+   Leave the `agents-in-a-box` marketplace in place: it can host other plugins.
+
    Roll back before block B: disable `plugly-memory@plugly-memory`, then
    re-enable whichever legacy id you disabled in block A
-   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`, or both),
+   (`reflect@ainb-reflect-memory`, `plugly-memory@ainb-reflect-memory`,
+   `reflect-learning@agents-in-a-box`, `reflect@agents-in-a-box`, or any mix),
    and only those: do not enable an id that block A did not disable.
    After block B the `@ainb-reflect-memory` ids cannot be reinstalled from this
    repo (its marketplace is now named `plugly-memory`), so verify first.
@@ -159,6 +209,43 @@ links; build APM and run install tests; check every manifest and packaged asset.
 ## Canonical scheduler templates
 
 The five `plugin/launchd/com.plugly-memory.*.plist` templates provide canonical job labels. Legacy `com.reflect.*` templates remain compatibility inputs. On macOS, unload each exact old label before loading its rendered replacement; never enable both sets. The canonical maintenance template checks canonical drain and maintenance labels. Linux validation parses templates but does not establish launchd runtime behavior.
+
+For the 6.x plugin the cache layout is
+`~/.claude/plugins/cache/plugly-memory/plugly-memory/<version>`, with no `plugin/`
+subdirectory. That directory is the `PLUGIN_ROOT` the templates expect
+(`{{PLUGIN_ROOT}}/hooks/...`, `{{PLUGIN_ROOT}}/launchd/...`).
+
+A version-pinned `PLUGIN_ROOT` breaks on every plugin update: the old version
+directory goes away and the job exits 127 (a legacy maintenance job pinned to an old
+version was found doing exactly this). Render `PLUGIN_ROOT` through a stable path
+instead, here a symlink you repoint after each plugin update (alternatively, resolve
+the newest version directory at job start):
+
+```bash
+PLUGIN_ROOT="$HOME/.plugly-memory/plugin-root"
+latest=$(ls -td ~/.claude/plugins/cache/plugly-memory/plugly-memory/*/ | head -1)
+mkdir -p "$(dirname "$PLUGIN_ROOT")" && ln -sfn "${latest%/}" "$PLUGIN_ROOT"
+```
+
+Then retire the old labels and load the new ones. `bootout` stops a job and
+`disable` stops it reloading at login; both ignore a label that is not loaded. Run
+this only after the plugin install in step 5 succeeded:
+
+```bash
+uid=$(id -u)
+for n in drain forget idle maintenance synthesis; do
+  launchctl bootout "gui/$uid/com.reflect.$n" 2>/dev/null
+  launchctl disable "gui/$uid/com.reflect.$n"
+done
+for n in drain forget idle maintenance synthesis; do
+  sed "s|{{PLUGIN_ROOT}}|$PLUGIN_ROOT|g" "$PLUGIN_ROOT/launchd/com.plugly-memory.$n.plist" \
+    > ~/Library/LaunchAgents/com.plugly-memory.$n.plist
+  launchctl bootstrap "gui/$uid" ~/Library/LaunchAgents/com.plugly-memory.$n.plist
+done
+```
+
+After a plugin update, rerun the three `PLUGIN_ROOT` lines; the rendered plists do not
+change. Check with `launchctl print gui/$uid/com.plugly-memory.maintenance`.
 
 Rollback snapshots are integrity checked before any live path is replaced. Interrupted rollback remains journaled and can be retried with the same transaction ID. Close harness sessions before applying or restoring. Snapshots can contain private skill/configuration content and remain in a private directory; do not commit or upload them.
 
