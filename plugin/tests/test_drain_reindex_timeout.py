@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -44,7 +45,8 @@ def _drain_with_reindex_rc(tmp_path: Path, rc: int):
     _exe(tmp_path / "bin" / "timeout",
          f'if [[ "$*" == *" reindex"* ]]; then echo "$*" >> {seen}; exit {rc}; fi\n'
          f'exec {_REAL_TIMEOUT} "$@"\n')
-    reflect = _exe(tmp_path / "bin" / "reflect", "exit 0\n")
+    ledger = tmp_path / "errors-ledger"
+    reflect = _exe(tmp_path / "bin" / "reflect", f'echo "$*" >> {ledger}\nexit 0\n')
     # The drain's guards (graphml repair etc.) are best-effort; only the rc path matters.
     subprocess.run(["bash", str(Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh")],
                    timeout=180, capture_output=True, check=False, env={
@@ -60,7 +62,7 @@ def _drain_with_reindex_rc(tmp_path: Path, rc: int):
         "REFLECT_QUOTA_GATE": "0",
     })
     logs = "\n".join(p.read_text() for p in d.state.rglob("*.log"))
-    errors = "\n".join(p.read_text() for p in d.state.rglob("*.jsonl") if "error" in p.name)
+    errors = ledger.read_text() if ledger.exists() else ""     # what emit_error appended
     return seen, logs, errors
 
 
@@ -70,7 +72,7 @@ def test_rc_124_is_incomplete_not_a_reindex_failure(tmp_path):
 
     assert seen.exists(), f"drain never reached the reindex step:\n{logs[-1500:]}"
     assert "reindex incomplete" in logs
-    assert "reindex_fail" not in errors and "reindex returned non-zero" not in logs
+    assert "--kind reindex_fail" not in errors and "reindex returned non-zero" not in logs
 
 
 @pytest.mark.skipif(not _REAL_TIMEOUT, reason="needs GNU timeout")
@@ -82,6 +84,49 @@ def test_reindex_timeout_sends_kill_after_term(tmp_path):
 
 @pytest.mark.skipif(not _REAL_TIMEOUT, reason="needs GNU timeout")
 def test_other_nonzero_rc_is_still_a_failure(tmp_path):
-    _seen, logs, _errors = _drain_with_reindex_rc(tmp_path, 1)
+    _seen, logs, errors = _drain_with_reindex_rc(tmp_path, 1)
 
     assert "reindex returned non-zero" in logs
+    assert "--kind reindex_fail" in errors               # structured, not just log copy
+
+
+# ── no timeout binary: the pure-bash watchdog must enforce the same contract ──
+
+def _watchdog_run(tmp_path: Path, call: str, stdin: str | None = None):
+    """Run `_to` from the real script with neither `timeout` nor `gtimeout` on PATH."""
+    script = (Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh").read_text()
+    body = script[script.index("_to() {"):script.index("# Run a reflect_kb.errors subcommand")]
+    bindir = tmp_path / "nobin"
+    bindir.mkdir(exist_ok=True)
+    for tool in ("bash", "sleep", "cat", "echo", "rm"):
+        found = shutil.which(tool)
+        if found and not (bindir / tool).exists():
+            (bindir / tool).symlink_to(found)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(body + "\n" + call + "\n")
+    assert not shutil.which("timeout", path=str(bindir))
+    assert not shutil.which("gtimeout", path=str(bindir))
+    t0 = time.monotonic()
+    out = subprocess.run([shutil.which("bash"), str(harness)], capture_output=True, text=True, check=False,
+                         input=stdin, timeout=60, env={"PATH": str(bindir)})
+    return out, time.monotonic() - t0
+
+
+def test_watchdog_kills_a_child_that_ignores_term(tmp_path):
+    out, took = _watchdog_run(tmp_path, """_to -k 1 1 bash -c 'trap "" TERM; while :; do sleep 0.2; done'; echo "rc=$?" """)
+
+    assert "rc=137" in out.stdout, out
+    assert took < 15
+
+
+def test_watchdog_reports_124_when_the_child_exits_75_after_term(tmp_path):
+    out, _ = _watchdog_run(tmp_path, """_to -k 5 1 bash -c 'trap "exit 75" TERM; while :; do sleep 0.2; done'; echo "rc=$?" """)
+
+    assert "rc=124" in out.stdout, out
+
+
+def test_watchdog_passes_through_a_fast_childs_rc_and_stdin_and_does_not_wait(tmp_path):
+    out, took = _watchdog_run(tmp_path, """_to 30 bash -c 'exit 3'; echo "rc=$?"; echo hi | _to 30 cat""")
+
+    assert "rc=3" in out.stdout and "hi" in out.stdout, out
+    assert took < 10
