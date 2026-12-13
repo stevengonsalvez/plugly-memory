@@ -8,6 +8,8 @@ For search queries, uses only_need_context=True so the calling Claude
 session can synthesize results itself.
 """
 
+import hashlib
+import json
 import logging
 import shutil
 from collections import deque
@@ -34,11 +36,14 @@ logger = logging.getLogger(__name__)
 # works; a model swap requires a fresh reindex (vectors are dim-specific).
 # The name lives in model_daemon (single source shared with the daemon key
 # and the daemon's own loader) and is re-exported here for callers.
+from reflect_kb.device import embedding_device
 from reflect_kb.model_daemon import EMBEDDING_MODEL_NAME
 # Cap inputs so giant chunks don't waste tokenizer time (mirrors
 # cross_encoder._MAX_CANDIDATE_CHARS). 2000 chars ≈ 512 tokens, the window
 # of mpnet and the bge/gte/e5 family alike.
 _MAX_EMBED_CHARS = 2000
+_EMBED_MAX_ASYNC = 2
+_EMBED_BATCH_NUM = 16
 
 # Minimal placeholder entity for docs without sidecars.
 # Ensures nano-graphrag's insert() doesn't abort before persisting
@@ -69,6 +74,8 @@ class LearningsGraphEngine:
         self._model = None
         self._pending_entities: Optional[str] = None
         self._entity_queue: deque = deque()
+        # False = always embed in-process (see `reflect reindex` on macOS).
+        self.use_daemon = True
         # Opt-in shared Postgres backend (reflect_kb.postgres). When BOTH a DSN
         # and a workspace id resolve, nano-graphrag's graph / vectors / community
         # reports live in shared Postgres instead of per-machine local files, so
@@ -119,7 +126,9 @@ class LearningsGraphEngine:
             try:
                 from sentence_transformers import SentenceTransformer
 
-                self._model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+                self._model = SentenceTransformer(
+                    EMBEDDING_MODEL_NAME, device=embedding_device()
+                )
             except ImportError:
                 release_singleflight()  # a failed load must not hold the cap
                 raise GraphEngineError(
@@ -152,7 +161,7 @@ class LearningsGraphEngine:
         # Truncate client-side so the daemon needs no policy (and giant
         # chunks don't cross the socket just to be sliced on arrival).
         capped = [t[:_MAX_EMBED_CHARS] for t in texts]
-        vectors = daemon_embed(capped)
+        vectors = daemon_embed(capped) if self.use_daemon else None
         if vectors is not None:
             return vectors
         model = self._load_embedding_model()
@@ -177,7 +186,7 @@ class LearningsGraphEngine:
         # getter was renamed in newer sentence-transformers, so fall back
         # across both names.
         if getattr(self, "_embed_dim", None) is None:
-            probe = daemon_embed(["x"])
+            probe = daemon_embed(["x"]) if engine.use_daemon else None
             if probe:
                 self._embed_dim = len(probe[0])
             else:
@@ -191,7 +200,11 @@ class LearningsGraphEngine:
             # nano-graphrag runs this under asyncio.gather alongside LLM
             # calls — the socket round-trip (and the in-proc encode) are
             # blocking, so push them off the event loop.
-            vecs = await asyncio.to_thread(daemon_embed, list(texts))
+            vecs = (
+                await asyncio.to_thread(daemon_embed, list(texts))
+                if engine.use_daemon
+                else None
+            )
             if vecs is not None:
                 # float32 like model.encode, so daemon-served and in-proc
                 # batches land in the index with the same dtype.
@@ -280,12 +293,28 @@ class LearningsGraphEngine:
                 "Run: uv pip install nano-graphrag"
             )
 
+        # Plain closure, NOT the bound method: nano-graphrag runs
+        # dataclasses.asdict(self) (deepcopy) on every insert, and deepcopy of
+        # a bound method copies its __self__ -- this engine, torch model
+        # included (~4 GiB transient RSS, minutes of copy time per insert).
+        engine = self
+
+        async def llm_func(prompt, system_prompt=None, history_messages=[], **kwargs):
+            return await engine._llm_complete(
+                prompt, system_prompt, history_messages, **kwargs
+            )
+
         graphrag_kwargs = dict(
             working_dir=str(self._cache_dir),
             embedding_func=self._get_embedding_func(),
-            best_model_func=self._llm_complete,
-            cheap_model_func=self._llm_complete,
+            best_model_func=llm_func,
+            cheap_model_func=llm_func,
             enable_naive_rag=True,
+            # nano-graphrag defaults (16 concurrent x 32 texts) put 16 encode
+            # batches in flight at once; in-process torch is already
+            # multi-threaded, so that only multiplies activation memory.
+            embedding_func_max_async=_EMBED_MAX_ASYNC,
+            embedding_batch_num=_EMBED_BATCH_NUM,
         )
 
         # Shared Postgres backend (opt-in): hand nano-graphrag the reflect_kb.
@@ -367,6 +396,25 @@ class LearningsGraphEngine:
         finally:
             self._entity_queue.clear()
             self._pending_entities = None
+
+    @staticmethod
+    def doc_key(text: str) -> str:
+        """nano-graphrag's full_docs key for ``text`` (compute_mdhash_id)."""
+        return "doc-" + hashlib.md5(text.strip().encode()).hexdigest()
+
+    @staticmethod
+    def indexed_doc_keys(cache_dir: str | Path) -> set:
+        """Keys of documents already committed to the index under ``cache_dir``.
+
+        Reads full_docs straight from disk, so a no-op incremental reindex
+        never loads the embedding model. nano-graphrag writes a doc to
+        full_docs only after its chunks, entities and vectors are committed.
+        """
+        try:
+            with open(Path(cache_dir) / "kv_store_full_docs.json", encoding="utf-8") as f:
+                return set(json.load(f))
+        except (OSError, ValueError):
+            return set()
 
     def search(
         self,

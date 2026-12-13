@@ -53,8 +53,9 @@ class FakeSentenceTransformer:
 
     instances: list["FakeSentenceTransformer"] = []
 
-    def __init__(self, model_name):
+    def __init__(self, model_name, device=None):
         self.model_name = model_name
+        self.device = device
         FakeSentenceTransformer.instances.append(self)
 
     def encode(self, texts, normalize_embeddings=False):
