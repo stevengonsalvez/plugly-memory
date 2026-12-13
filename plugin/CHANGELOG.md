@@ -72,6 +72,12 @@ rewritten in place.
 
 ### Fixed
 
+- **Model daemon on Apple Silicon.** The daemon loaded its embedder and
+  cross-encoder on mps, and Metal aborts the process (rc 134) when `encode`
+  runs on the request worker thread, so it died on its first request and every
+  caller fell back to a ~70 s in-process load. Both models now load on the
+  device from `embedding_device()` (cpu), and the daemon's stderr goes to a
+  private, size-bounded log in its runtime dir instead of `/dev/null`.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now
