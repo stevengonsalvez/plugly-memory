@@ -100,7 +100,7 @@ packages = ["src/reflect_kb", "src/plugly_memory"]
 "plugin" = "reflect_kb/_plugin"
 
 [tool.pytest.ini_options]
-pythonpath = ["src", "plugin/scripts"]
+pythonpath = ["src", "plugin/scripts", "tests"]
 # Behavioral proofs live in tests/eval/behavioral/proofs/proof_*.py — their test
 # FUNCTIONS are named test_* (default), but the FILE glob must include proof_*
 # so a plain `pytest tests/eval/behavioral/` discovers them. Additive: no other

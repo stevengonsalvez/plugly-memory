@@ -94,15 +94,19 @@ class CrossEncoderReranker:
                 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
                 from sentence_transformers import CrossEncoder
 
+                from reflect_kb.device import embedding_device
+
+                # Scoring may run off the main thread (the daemon): no mps.
+                device = embedding_device(encode_threaded=True)
                 try:
                     # Newer sentence-transformers take an explicit cache dir.
                     self._model = CrossEncoder(
-                        self.model_name, cache_folder=str(cache)
+                        self.model_name, cache_folder=str(cache), device=device
                     )
                 except TypeError:
                     # Older builds (<=2.x) don't take cache_folder — they
                     # fall back to the HF_* env vars set above.
-                    self._model = CrossEncoder(self.model_name)
+                    self._model = CrossEncoder(self.model_name, device=device)
             except Exception:
                 release_singleflight()  # a failed load must not hold the cap
                 raise

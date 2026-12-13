@@ -22,6 +22,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import procgroup
 import pytest
 
 HERE = Path(__file__).resolve().parent
@@ -56,7 +57,7 @@ def _run(state_dir: Path, **env_overrides) -> subprocess.CompletedProcess:
         }
     )
     env.update({k: str(v) for k, v in env_overrides.items()})
-    return subprocess.run(
+    return procgroup.run(
         ["bash", str(DRAIN)], env=env, capture_output=True, text=True, timeout=60
     )
 
@@ -112,7 +113,7 @@ def test_live_lock_owner_blocks_new_drain(tmp_path):
     state = tmp_path / "state"
     _make_queue(state)
     # Hold the lock with a live process.
-    holder = subprocess.Popen(["sleep", "30"])
+    holder = procgroup.spawn(["sleep", "30"])
     try:
         lock = state / "drain.lock.d"
         lock.mkdir(parents=True)

@@ -15,6 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import procgroup
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -310,7 +311,7 @@ def test_refuses_to_replace_a_real_directory_at_the_plugin_link(env: Env) -> Non
 def hold_lock(path: Path) -> subprocess.Popen:
     """Hold the same kernel flock the script uses, from another process."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    p = subprocess.Popen(
+    p = procgroup.spawn(
         ["perl", "-e", 'use Fcntl ":flock"; open($f, ">>", shift); flock($f, LOCK_EX) or die; $|=1; print "held\\n"; sleep 60',
          str(path)], stdout=subprocess.PIPE, text=True)
     assert p.stdout is not None and p.stdout.readline().strip() == "held"

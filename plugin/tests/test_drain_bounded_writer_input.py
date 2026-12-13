@@ -20,6 +20,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import procgroup
 import pytest
 
 _DRAIN = Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh"
@@ -134,7 +135,7 @@ def _run(state: Path, stub: Path, seen_log: Path, **env_overrides):
         "STUB_SEEN_LOG": str(seen_log),
     })
     env.update({k: str(v) for k, v in env_overrides.items()})
-    return subprocess.run(["bash", str(_DRAIN)], env=env, capture_output=True,
+    return procgroup.run(["bash", str(_DRAIN)], env=env, capture_output=True,
                           text=True, timeout=180)
 
 

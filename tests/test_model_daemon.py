@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 
+import procgroup
 import pytest
 
 from reflect_kb import model_daemon
@@ -170,7 +172,7 @@ def test_busy_daemon_not_replaced(tmp_path, monkeypatch):
 def _spawn_serve(tmp_path, idle: str) -> subprocess.Popen:
     env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": idle}
     env.pop("REFLECT_NO_DAEMON", None)
-    return subprocess.Popen(
+    return procgroup.spawn(
         [sys.executable, "-c", "from reflect_kb.model_daemon import serve; serve()"],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -195,9 +197,7 @@ def serve_env(tmp_path, monkeypatch):
     procs: list[subprocess.Popen] = []
     yield tmp_path, procs
     for p in procs:
-        if p.poll() is None:
-            p.terminate()
-            p.wait(timeout=10)
+        procgroup.reap(p)
 
 
 def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
@@ -308,7 +308,7 @@ def _poll(cond, timeout: float) -> bool:
 def _spawn_script(tmp_path, src: str, idle: str = "120", **extra_env) -> subprocess.Popen:
     env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": idle, **extra_env}
     env.pop("REFLECT_NO_DAEMON", None)
-    return subprocess.Popen(
+    return procgroup.spawn(
         [sys.executable, "-c", src],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -1005,13 +1005,13 @@ def test_singleflight_serializes(tmp_path):
         "print(f'ACQ {time.time():.3f}', flush=True)\n"
         "time.sleep(float(sys.argv[1]))\n"
     )
-    p1 = subprocess.Popen(
+    p1 = procgroup.spawn(
         [sys.executable, "-c", helper, "1.2"], stdout=subprocess.PIPE, text=True
     )
     # Deterministic: wait until p1 REPORTS holding the lock (no fixed sleep —
     # interpreter startup time on a loaded box must not skew the test).
     acq1 = float(p1.stdout.readline().split()[1])
-    p2 = subprocess.Popen(
+    p2 = procgroup.spawn(
         [sys.executable, "-c", helper, "0.0"], stdout=subprocess.PIPE, text=True
     )
     p1.wait(timeout=30)
@@ -1100,7 +1100,7 @@ def test_gate_ram_cap_parallel(isolated_daemon_env):
         "import time; time.sleep(3)\n"  # stay alive for the RSS sample
     )
     procs = [
-        subprocess.Popen(
+        procgroup.spawn(
             [sys.executable, "-c", client_src, str(i)],
             stdout=subprocess.PIPE,
             text=True,
@@ -1139,3 +1139,142 @@ def test_idle_timeout_exits(tmp_path, monkeypatch):
         time.sleep(0.5)
     assert not sp.exists(), "daemon did not idle out and unlink its socket"
     assert model_daemon._request({"op": "ping"}, timeout=1.0) is None
+
+
+# ---------------------------------------------------------------------------
+# mps abort + crash visibility (no real models)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def fake_st(monkeypatch, tmp_path):
+    """Stand-in sentence_transformers that records the device each loader
+    passes. No torch, no downloads."""
+    import types
+
+    seen: dict = {}
+
+    class _Model:
+        def __init__(self, name, **kw):
+            seen.setdefault("calls", []).append((type(self).__name__, kw.get("device")))
+
+    class SentenceTransformer(_Model):
+        pass
+
+    class CrossEncoder(_Model):
+        pass
+
+    mod = types.ModuleType("sentence_transformers")
+    mod.SentenceTransformer = SentenceTransformer
+    mod.CrossEncoder = CrossEncoder
+    monkeypatch.setitem(sys.modules, "sentence_transformers", mod)
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    return seen
+
+
+@pytest.mark.parametrize("how", ["env-mps", "darwin"])
+def test_daemon_loaders_never_pick_mps(fake_st, monkeypatch, how):
+    """The daemon encodes on a worker thread, where Metal aborts the process
+    (rc 134, NSInvalidArgumentException in _mps_linear). Both loaders must
+    pass the cpu device the helper reports for threaded-mps."""
+    from reflect_kb import device
+
+    if how == "env-mps":
+        monkeypatch.setenv("REFLECT_EMBED_DEVICE", "mps")
+    else:
+        monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+        monkeypatch.setattr(device.sys, "platform", "darwin")
+    srv = model_daemon._Server()
+    srv._load_embedder()
+    srv._load_reranker()
+    assert fake_st["calls"] == [
+        ("SentenceTransformer", "cpu"),
+        ("CrossEncoder", "cpu"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("env", "want"), [(None, None), ("cuda", "cuda")], ids=["library-default", "env-cuda"]
+)
+def test_linux_loaders_keep_cuda_choice(fake_st, monkeypatch, env, want):
+    """Off macOS nothing is forced to cpu: the loaders hand the library its own
+    pick (None: CUDA when present) or the user's explicit device."""
+    from reflect_kb import device
+
+    monkeypatch.setattr(device.sys, "platform", "linux")
+    if env:
+        monkeypatch.setenv("REFLECT_EMBED_DEVICE", env)
+    else:
+        monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+    srv = model_daemon._Server()
+    srv._load_embedder()
+    srv._load_reranker()
+    assert fake_st["calls"] == [("SentenceTransformer", want), ("CrossEncoder", want)]
+
+
+class _LogWritingSpawner(_FakeSpawner):
+    """Fake Popen whose 'child' writes to whatever stderr it was handed."""
+
+    def __call__(self, args, **kw):
+        err = kw["stderr"]
+        assert err != subprocess.DEVNULL, "daemon stderr is discarded"
+        os.write(err, b"Abort trap: 6 boom\n")
+        return super().__call__(args, **kw)
+
+
+def test_daemon_stderr_lands_in_private_bounded_log(serve_env, monkeypatch):
+    log = model_daemon._runtime_path(".log")
+    log.write_bytes(b"x" * (model_daemon._LOG_MAX_BYTES + 1))  # stale, oversized
+    fake = _LogWritingSpawner()
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", fake)
+    monkeypatch.setattr(model_daemon, "_SPAWN_HANDOFF_S", 0.3)
+    try:
+        model_daemon._spawn_daemon(time.monotonic() + 1.0)
+    finally:
+        fake.close()
+    assert log.read_bytes() == b"Abort trap: 6 boom\n"  # truncated, then written
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+# ---- daemon log: safe open (POSIX: dir_fd, O_NOFOLLOW, hard links, FIFOs) ----
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file semantics")
+
+
+@posix_only
+def test_log_with_a_second_hard_link_is_refused(serve_env):
+    log = model_daemon._runtime_path(".log")
+    other = log.parent / "elsewhere"
+    other.write_bytes(b"y" * (model_daemon._LOG_MAX_BYTES + 5))
+    other.chmod(0o644)
+    os.link(other, log)
+    assert model_daemon._open_daemon_log() == subprocess.DEVNULL
+    assert other.stat().st_size == model_daemon._LOG_MAX_BYTES + 5  # not truncated
+    assert stat.S_IMODE(other.stat().st_mode) == 0o644  # not chmodded
+
+
+@posix_only
+def test_log_that_is_a_fifo_is_refused_without_blocking(serve_env):
+    """Run in a subprocess with a timeout: a regression that opens the FIFO
+    blocking would hang forever, and must fail this test instead of the run."""
+    log = model_daemon._runtime_path(".log")
+    os.mkfifo(log)
+    src = (
+        "import subprocess\n"
+        "from reflect_kb import model_daemon\n"
+        "print(model_daemon._open_daemon_log() == subprocess.DEVNULL)\n"
+    )
+    done = procgroup.run(
+        [sys.executable, "-c", src], capture_output=True, text=True, timeout=20, check=False
+    )
+    assert done.stdout.strip() == "True", done.stderr
+
+
+@posix_only
+def test_log_that_is_a_symlink_is_refused(serve_env):
+    log = model_daemon._runtime_path(".log")
+    target = log.parent / "target"
+    target.write_bytes(b"keep")
+    log.symlink_to(target)
+    assert model_daemon._open_daemon_log() == subprocess.DEVNULL
+    assert target.read_bytes() == b"keep"
