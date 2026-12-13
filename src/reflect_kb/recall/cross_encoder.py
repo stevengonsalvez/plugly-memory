@@ -97,7 +97,7 @@ class CrossEncoderReranker:
                 from reflect_kb.device import embedding_device
 
                 # Scoring may run off the main thread (the daemon): no mps.
-                device = embedding_device()
+                device = embedding_device(encode_threaded=True)
                 try:
                     # Newer sentence-transformers take an explicit cache dir.
                     self._model = CrossEncoder(

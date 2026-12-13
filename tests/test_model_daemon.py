@@ -1193,6 +1193,25 @@ def test_daemon_loaders_never_pick_mps(fake_st, monkeypatch, how):
     ]
 
 
+@pytest.mark.parametrize(
+    ("env", "want"), [(None, None), ("cuda", "cuda")], ids=["library-default", "env-cuda"]
+)
+def test_linux_loaders_keep_cuda_choice(fake_st, monkeypatch, env, want):
+    """Off macOS nothing is forced to cpu: the loaders hand the library its own
+    pick (None: CUDA when present) or the user's explicit device."""
+    from reflect_kb import device
+
+    monkeypatch.setattr(device.sys, "platform", "linux")
+    if env:
+        monkeypatch.setenv("REFLECT_EMBED_DEVICE", env)
+    else:
+        monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+    srv = model_daemon._Server()
+    srv._load_embedder()
+    srv._load_reranker()
+    assert fake_st["calls"] == [("SentenceTransformer", want), ("CrossEncoder", want)]
+
+
 class _LogWritingSpawner(_FakeSpawner):
     """Fake Popen whose 'child' writes to whatever stderr it was handed."""
 
@@ -1215,3 +1234,60 @@ def test_daemon_stderr_lands_in_private_bounded_log(serve_env, monkeypatch):
         fake.close()
     assert log.read_bytes() == b"Abort trap: 6 boom\n"  # truncated, then written
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+# ---- daemon log: safe open, bytes capped while running ----------------------
+
+
+def test_log_with_a_second_hard_link_is_refused(serve_env):
+    log = model_daemon._runtime_path(".log")
+    other = log.parent / "elsewhere"
+    other.write_bytes(b"y" * (model_daemon._LOG_MAX_BYTES + 5))
+    other.chmod(0o644)
+    os.link(other, log)
+    assert model_daemon._open_daemon_log() == subprocess.DEVNULL
+    assert other.stat().st_size == model_daemon._LOG_MAX_BYTES + 5  # not truncated
+    assert stat.S_IMODE(other.stat().st_mode) == 0o644  # not chmodded
+
+
+def test_log_that_is_a_fifo_is_refused_without_blocking(serve_env):
+    log = model_daemon._runtime_path(".log")
+    os.mkfifo(log)
+    start = time.monotonic()
+    assert model_daemon._open_daemon_log() == subprocess.DEVNULL
+    assert time.monotonic() - start < 2.0
+
+
+def test_log_that_is_a_symlink_is_refused(serve_env):
+    log = model_daemon._runtime_path(".log")
+    target = log.parent / "target"
+    target.write_bytes(b"keep")
+    log.symlink_to(target)
+    assert model_daemon._open_daemon_log() == subprocess.DEVNULL
+    assert target.read_bytes() == b"keep"
+
+
+def test_stderr_writer_stops_at_the_cap_and_keeps_draining(tmp_path):
+    """One writer pushing far past 64 KiB leaves the log at exactly the cap and
+    is never blocked by the pipe filling up."""
+    log = tmp_path / "daemon.log"
+    src = (
+        "import os, sys\n"
+        "from reflect_kb import model_daemon\n"
+        "t = model_daemon._cap_stderr()\n"
+        "assert t is not None\n"
+        "sys.stderr.write('a' * 300000)\n"  # one writer, >4x the cap
+        "sys.stderr.flush()\n"
+        "os.write(2, b'b' * 100000)\n"
+        "os.close(2)\n"
+        "t.join(timeout=20)\n"
+        "assert not t.is_alive()\n"
+    )
+    with open(log, "ab") as f:
+        done = procgroup.run(
+            [sys.executable, "-c", src], stderr=f, timeout=60, check=False,
+            capture_output=False,
+        )
+    assert done.returncode == 0
+    assert log.stat().st_size == model_daemon._LOG_MAX_BYTES == 65536
+    assert set(log.read_bytes()) == {ord("a")}  # the first bytes, not the last
