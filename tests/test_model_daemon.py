@@ -31,6 +31,12 @@ needs_models = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_client_backoff(monkeypatch):
+    """A failed spawn/wait backs the client off; don't leak that across tests."""
+    monkeypatch.setattr(model_daemon, "_CLIENT_RETRY_AT", 0.0)
+
+
 @pytest.fixture()
 def isolated_daemon_env(tmp_path, monkeypatch):
     """Point sockets/locks at a private TMPDIR so tests never touch a real
@@ -224,14 +230,16 @@ def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
     busy.listen(1)  # never accepts
     fillers = []
     try:
-        while True:  # fill the backlog until connect() would block
+        for _ in range(1024):  # fill the backlog until connect() stops succeeding
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c.setblocking(False)
             fillers.append(c)
             try:
                 c.connect(str(sp))
-            except BlockingIOError:
+            except (BlockingIOError, ConnectionRefusedError):  # Linux / BSD
                 break
+        else:
+            raise AssertionError("backlog never filled in 1024 connects")
         assert not model_daemon._connectable(), "precondition: daemon looks dead"
         ino = os.stat(sp).st_ino
 
@@ -243,6 +251,65 @@ def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
             c.close()
         busy.close()
         lock.close()
+
+
+def test_parallel_cold_clients_spawn_one_daemon(serve_env, monkeypatch):
+    """N clients racing a cold start spawn exactly one daemon: the spawn lock
+    stays held until the child owns the daemon lock, so a late client sees a
+    running daemon instead of spawning its own."""
+    import threading
+
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    monkeypatch.setenv("REFLECT_IDLE_TIMEOUT", "120")
+    real_popen = subprocess.Popen
+    spawned: list = []
+
+    def spy(*a, **k):
+        spawned.append(a)
+        return real_popen(*a, **k)
+
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", spy)
+
+    n = 16
+    barrier = threading.Barrier(n)
+    results: list = []
+
+    def client():
+        barrier.wait()
+        results.append(model_daemon._ensure_daemon())
+
+    threads = [threading.Thread(target=client) for _ in range(n)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert len(results) == n and all(results), results
+        assert len(spawned) == 1, f"{len(spawned)} daemons spawned for {n} clients"
+    finally:
+        model_daemon._request({"op": "shutdown"}, timeout=5.0)
+
+
+def test_idle_exit_waits_for_in_flight_request(serve_env):
+    """A request that outlasts the idle limit still gets its reply: the
+    watchdog skips idle exit while a handler is running."""
+    tmp_path, procs = serve_env
+    src = (
+        "import time\n"
+        "from reflect_kb import model_daemon as m\n"
+        "m._Server.handle = lambda self, req: (time.sleep(4), {'ok': True})[1]\n"
+        "m.serve()\n"
+    )
+    env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": "1"}
+    env.pop("REFLECT_NO_DAEMON", None)
+    d = subprocess.Popen([sys.executable, "-c", src], env=env)
+    procs.append(d)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not model_daemon._connectable():
+        time.sleep(0.1)
+    assert model_daemon._request({"op": "embed", "texts": []}, timeout=20.0), (
+        "daemon idled out mid-request"
+    )
 
 
 def test_orphaned_daemon_exits(serve_env):
