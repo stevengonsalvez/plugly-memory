@@ -7,6 +7,7 @@ daemon's own tests (tests/test_model_daemon.py) explicitly re-enable it.
 """
 
 import pytest
+from procgroup import _reap_spawned_groups  # noqa: F401  (autouse: kills spawned process groups)
 
 
 @pytest.fixture(autouse=True)
