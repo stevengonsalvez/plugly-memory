@@ -4,23 +4,9 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
-## [6.0.0] - 2026-11-11
-
-### Changed
-
-- Canonical plugin, marketplace and base skill name is `plugly-memory`.
-  Namespaced commands use `plugly-memory:recall` and sibling names.
-  `/reflect` remains a compatibility skill without its own lifecycle hooks.
-- Adapters deploy shared runtime under `skills/plugly-memory` and
-  recognize legacy `reflect-kb/adapters/*` ownership during upgrades.
-  Codex replaces exact legacy hook commands; Copilot replaces recognized
-  `reflect.json` registrations with `plugly-memory.json`.
-- Hooks honor `PLUGLY_MEMORY_*` before legacy `REFLECT_*` settings.
-  Existing state directories, database, queue and lock filenames stay shared.
-- Agentic capture invokes the canonical skill; recursion detection accepts
-  both skill identities. CLI lookup prefers `plugly-memory`, then `reflect`.
-
 ## [Unreleased]
+
+## [6.0.1] - 2026-12-13
 
 ### Learning notes are Open Knowledge Format (OKF) v0.2 concepts
 
@@ -59,8 +45,15 @@ such pairs. Notes whose closing fence is glued to the last value (written by
 `/reflect` without PyYAML before this release) are still read, but are not
 rewritten in place.
 
+### Changed
+
+- Learning notes are written as Open Knowledge Format (OKF) v0.2 concepts (details above).
+- Install and update hints in the cost, export, ingest and status skills and the learnings CLI now point at the `plugly-memory` marketplace and repository.
+- The release workflow compares SemVer numbers by digit count, so very large identifiers no longer compare equal.
+
 ### Added
 
+- **macOS launchd migration.** `plugin/launchd/migrate-launchd.sh` replaces the legacy `com.reflect.*` jobs with `com.plugly-memory.*` transactionally, keeps disabled jobs disabled, and undoes the move with `--rollback`.
 - **APM distribution channel.** `scripts/build_apm_package.py` generates a
   Microsoft APM (apm-cli 0.33.0) package from `plugin/` into `build/apm/reflect`:
   the 10 skills, one hook file per agent (Claude 13 events, Codex 10, Copilot 13,
@@ -90,6 +83,30 @@ rewritten in place.
   ON, so `arms_on` and `arms_off` ran identical retrieval. `arms_off` now
   exports `=0` for every arm. Stored results from the old pair are not a valid
   ablation and must be re-run.
+- **Model daemon is a singleton.** One daemon runs per user, model pair and `TMPDIR`; a busy daemon no longer spawns an orphan, and orphaned or idle daemons exit on their own.
+- **Reindex no longer wipes or exhausts memory.** It runs in resumable batches, never replaces the live index with a failed or partial build, and no longer copies the embedding model on every insert (about 4.5 GiB for a 60-document reindex).
+- **Reindex timeout is enforced.** The drain stops reindex cleanly at its time limit (exit 75) and treats a timeout as incomplete rather than failed, with or without a `timeout` binary.
+- **`reflect add` no longer loses a note during a reindex.** It waits for the reindex lock before writing the live cache.
+- **Embeddings run on CPU on macOS.** Metal aborted the process when encoding ran on a worker thread; `REFLECT_EMBED_DEVICE` overrides.
+- **Windows job cleanup and launcher detection.** The adapter starts suspended inside its job so no grandchild escapes, the job handle always closes, and only a recognised absolute `env` shebang resolves Python.
+- **Workspace root is resolved once.** Settings and project-scope filtering no longer disagree about the project directory.
+- **Copilot install refusal explains the fix.** It says how to keep custom hooks by renaming the file to another `.json` drop-in.
+
+## [6.0.0] - 2026-11-11
+
+### Changed
+
+- Canonical plugin, marketplace and base skill name is `plugly-memory`.
+  Namespaced commands use `plugly-memory:recall` and sibling names.
+  `/reflect` remains a compatibility skill without its own lifecycle hooks.
+- Adapters deploy shared runtime under `skills/plugly-memory` and
+  recognize legacy `reflect-kb/adapters/*` ownership during upgrades.
+  Codex replaces exact legacy hook commands; Copilot replaces recognized
+  `reflect.json` registrations with `plugly-memory.json`.
+- Hooks honor `PLUGLY_MEMORY_*` before legacy `REFLECT_*` settings.
+  Existing state directories, database, queue and lock filenames stay shared.
+- Agentic capture invokes the canonical skill; recursion detection accepts
+  both skill identities. CLI lookup prefers `plugly-memory`, then `reflect`.
 
 ## [5.2.5] - 2026-08-11 - Single-shot extract is the default writer
 
