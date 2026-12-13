@@ -11,6 +11,7 @@ All writes go to tmp dirs; nothing touches ~/.learnings or a real qmd index.
 from __future__ import annotations
 
 import json
+import locale
 import math
 import os
 import shutil
@@ -719,9 +720,9 @@ def _fail_restore_after(step, m, live, archived_sidecar, marker):
         real_write = KnowledgeBase._atomic_write
         writes = []
 
-        def write_once(path, text):
+        def write_once(path, *args):
             writes.append(path)
-            return real_write(path, text) if len(writes) == 1 else fail()
+            return real_write(path, *args) if len(writes) == 1 else fail()
 
         m.setattr(KnowledgeBase, "_atomic_write", staticmethod(write_once))
         m.setattr(KnowledgeBase, "_move_pair", staticmethod(fail))
@@ -857,19 +858,20 @@ def test_serve_restore_retry_succeeds_when_nothing_is_left_in_the_archive(
     assert live.read_text() == original and not list(adir.iterdir())
 
 
-def _emulate_windows_text_io(monkeypatch):
-    """Default text I/O as on Windows: cp1252 locale codec, LF written as CRLF."""
+def _emulate_windows_text_io(monkeypatch, codec="cp1252"):
+    """Default text I/O as on Windows: a legacy locale codec, LF written as CRLF."""
     real_read_text, real_write_text = Path.read_text, Path.write_text
 
     def read_text(self, encoding=None, errors=None):  # no `newline` before Python 3.13
-        return real_read_text(self, encoding or "cp1252", errors)
+        return real_read_text(self, encoding or codec, errors)
 
     def write_text(self, data, encoding=None, errors=None, newline=None):
-        return real_write_text(self, data, encoding or "cp1252", errors,
+        return real_write_text(self, data, encoding or codec, errors,
                                "\r\n" if newline is None else newline)
 
     monkeypatch.setattr(Path, "read_text", read_text)
     monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: codec)
 
 
 def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
@@ -878,7 +880,8 @@ def test_serve_archive_and_restore_keep_a_non_utf8_note(tmp_path, monkeypatch):
     kb_root = tmp_path / "kb"
     (kb_root / "documents").mkdir(parents=True)
     live = kb_root / "documents" / "lrn-cafe.md"
-    original = b"---\ntype: learning\nid: lrn-cafe\ntitle: caf\xe9\n---\n\nbody\n"
+    # `status: active` is outside OKF's vocabulary, so archive leaves the bytes alone.
+    original = b"---\ntype: learning\nid: lrn-cafe\nstatus: active\ntitle: caf\xe9\n---\n\nbody\n"
     live.write_bytes(original)
     kb = KnowledgeBase(kb_root)
 
@@ -906,6 +909,49 @@ def test_serve_archive_and_restore_keep_utf8_and_lf_under_a_windows_locale(tmp_p
     assert b"\r" not in archived
     kb.restore("lrn-legacy-abc123")
     assert live.read_bytes() == original
+
+
+@pytest.mark.parametrize("codec,old,new", [
+    ("cp1252", "cost --- benefit", "café --- benefit"),
+    ("latin-1", "A body line", "A body line \x81\x8d\x8f\x90\x9d"),
+])
+def test_serve_keeps_a_legacy_note_in_its_own_codec(tmp_path, monkeypatch, codec, old, new):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    original = okf.normalize_note(LEGACY_NOTE.replace(old, new), actor="a/1").encode(codec)
+    live.write_bytes(original)
+    _emulate_windows_text_io(monkeypatch, codec)
+    kb = KnowledgeBase(kb_root)
+
+    kb.archive("lrn-legacy-abc123")
+    archived = (kb_root / "archived" / live.name).read_bytes()
+    assert okf.parse_note(archived.decode(codec))[0]["status"] == "deprecated"
+    kb.restore("lrn-legacy-abc123")
+    assert live.read_bytes() == original
+
+    kb.set_confidence("lrn-legacy-abc123", "low")
+    edited = live.read_bytes()
+    assert edited == original.replace(b"confidence: high", b"confidence: low")
+    with pytest.raises(UnicodeDecodeError):
+        edited.decode("utf-8")
+
+
+def test_serve_loads_and_edits_a_utf8_note_holding_bytes_cp1252_cannot_decode(tmp_path, monkeypatch):
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    live = kb_root / "documents" / "lrn-legacy-abc123.md"
+    note = okf.normalize_note(LEGACY_NOTE.replace("cost --- benefit", "ÁÍÏÐÝ é --- benefit"), actor="a/1")
+    original = note.encode("utf-8")
+    assert all(b in original for b in (b"\x81", b"\x8d", b"\x8f", b"\x90", b"\x9d"))
+    live.write_bytes(original)
+    _emulate_windows_text_io(monkeypatch)
+    kb = KnowledgeBase(kb_root)
+
+    assert any(m["id"] == "lrn-legacy-abc123" for m in kb.memories())
+    kb.set_confidence("lrn-legacy-abc123", "low")
+    assert live.read_bytes() == original.replace(b"confidence: high", b"confidence: low")
 
 
 def _kb_with_stale_marker(tmp_path, monkeypatch):

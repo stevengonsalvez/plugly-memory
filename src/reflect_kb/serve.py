@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import locale
 import math
 import re
 import threading
@@ -62,6 +63,24 @@ _ARCHIVE_DIRNAME = "archived"
 _COMPRESS_QUEUE_FILE = "compress-queue.yaml"
 _COMPRESS_QUEUE_VERSION = 1
 _VALID_CONFIDENCE = ("high", "medium", "low")
+
+
+def _decode_note(raw: bytes) -> tuple[str, str]:
+    """Text and codec of a file: UTF-8, else the locale codec legacy notes were written in."""
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        legacy = locale.getpreferredencoding(False)
+        return raw.decode(legacy), legacy
+
+
+def _universal_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_text(path: Path) -> str:
+    """`Path.read_text` with `_decode_note`'s codec choice."""
+    return _universal_newlines(_decode_note(path.read_bytes())[0])
 
 
 class MutationError(Exception):
@@ -193,7 +212,7 @@ class KnowledgeBase:
 
         for path in sorted(docs_dir.glob("*.md")):
             try:
-                fm, body = parse_frontmatter(path.read_text())
+                fm, body = parse_frontmatter(_read_text(path))
             except Exception:
                 continue
             doc_id = str(fm.get("id") or path.stem)
@@ -205,7 +224,7 @@ class KnowledgeBase:
             relationships: List[Dict[str, Any]] = []
             if sidecar.exists():
                 try:
-                    side = yaml.safe_load(sidecar.read_text()) or {}
+                    side = yaml.safe_load(_read_text(sidecar)) or {}
                     entities = side.get("entities") or []
                     relationships = side.get("relationships") or []
                 except Exception:
@@ -406,10 +425,10 @@ class KnowledgeBase:
         return None
 
     @staticmethod
-    def _atomic_write(path: Path, text: str) -> None:
+    def _atomic_write(path: Path, text: str, encoding: str = "utf-8") -> None:
         """Write via a temp file + os.replace so a reader never sees a half file."""
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8", newline="")  # no locale codec or CRLF translation
+        tmp.write_text(text, encoding=encoding, newline="")  # no CRLF translation
         tmp.replace(path)
 
     @staticmethod
@@ -472,7 +491,7 @@ class KnowledgeBase:
         and a stamp failure is logged to the reflect error sink instead.
         """
         try:
-            text = md.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
+            text, codec = _decode_note(md.read_bytes())  # bytes: keep CRLF intact
             status = okf.parse_note(text)[0].get("status")
             if status == "deprecated" or (status is not None and status not in okf.STATUSES):
                 return
@@ -480,7 +499,7 @@ class KnowledgeBase:
             # Marker before the note: if the note write fails, restore
             # still resets to the prior value (a no-op on disk).
             marker.write_text(status or "")
-            cls._atomic_write(md, updated)
+            cls._atomic_write(md, updated, codec)
         except Exception as exc:  # noqa: BLE001 (post-move: must not fail the mutation)
             cls._log_stamp_failure(md, exc, archived=True)
 
@@ -547,19 +566,20 @@ class KnowledgeBase:
         """Put back the prior status, then move the note and its sidecar live."""
         if dst.exists():
             raise MutationError(f"a live note already occupies {src.name}")
-        archived_text = restored_text = None  # unmarked notes move as raw bytes (may not be UTF-8)
+        archived_text = restored_text = None  # unmarked notes move as raw bytes
+        codec = "utf-8"
         if marker.exists():
-            archived_text = src.read_bytes().decode("utf-8")  # bytes: keep CRLF intact
+            archived_text, codec = _decode_note(src.read_bytes())  # bytes: keep CRLF intact
             prior = marker.read_text().strip() or None
             restored_text = okf.set_lifecycle_fields(archived_text, status=prior)
         # Status first, marker last: a failure before the move lands leaves the archived state.
         if restored_text != archived_text:
-            cls._atomic_write(src, restored_text)
+            cls._atomic_write(src, restored_text, codec)
         try:
             cls._move_pair(src, dst, sidecar, live_sidecar)
         except BaseException:
             if restored_text != archived_text and src.exists():
-                cls._atomic_write(src, archived_text)
+                cls._atomic_write(src, archived_text, codec)
             raise
 
     def restore(self, doc_id: str) -> Dict[str, Any]:
@@ -574,7 +594,7 @@ class KnowledgeBase:
             src = None
             for p in adir.glob("*.md"):
                 try:
-                    fm, _ = parse_frontmatter(p.read_text())
+                    fm, _ = parse_frontmatter(_read_text(p))
                 except Exception:
                     continue
                 if str(fm.get("id") or p.stem) == doc_id:
@@ -625,7 +645,8 @@ class KnowledgeBase:
             if not paths:
                 raise MutationError(f"unknown memory: {doc_id}")
             md = paths[0]
-            split = _split_frontmatter(md.read_text(encoding="utf-8"))  # _atomic_write writes UTF-8
+            text, codec = _decode_note(md.read_bytes())
+            split = _split_frontmatter(_universal_newlines(text))
             if split is None:
                 raise MutationError("note has no frontmatter to edit")
             fm_text, body = split
@@ -638,7 +659,7 @@ class KnowledgeBase:
                     break
             if not replaced:
                 lines.append(f"confidence: {value}")
-            self._atomic_write(md, "---\n" + "\n".join(lines) + "\n---\n" + body)
+            self._atomic_write(md, "---\n" + "\n".join(lines) + "\n---\n" + body, codec)
             self._invalidate()
         return {"ok": True, "id": doc_id, "confidence": value, "graph_index_stale": True}
 
@@ -666,7 +687,7 @@ class KnowledgeBase:
         out = []
         for p in sorted(adir.glob("*.md")):
             try:
-                fm, body = parse_frontmatter(p.read_text())
+                fm, body = parse_frontmatter(_read_text(p))
             except Exception:
                 continue
             out.append({
@@ -686,7 +707,7 @@ class KnowledgeBase:
         if not path.exists():
             return {"version": _COMPRESS_QUEUE_VERSION, "groups": []}
         try:
-            data = yaml.safe_load(path.read_text())
+            data = yaml.safe_load(_read_text(path))
         except yaml.YAMLError as e:
             # Fail loud rather than silently overwrite an existing-but-malformed
             # queue on the next write.
