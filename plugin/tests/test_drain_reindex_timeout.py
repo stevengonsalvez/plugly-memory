@@ -18,6 +18,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import procgroup
 import pytest
 from test_drain_silent_success import Drain
 
@@ -48,7 +49,7 @@ def _drain_with_reindex_rc(tmp_path: Path, rc: int):
     ledger = tmp_path / "errors-ledger"
     reflect = _exe(tmp_path / "bin" / "reflect", f'echo "$*" >> {ledger}\nexit 0\n')
     # The drain's guards (graphml repair etc.) are best-effort; only the rc path matters.
-    subprocess.run(["bash", str(Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh")],
+    procgroup.run(["bash", str(Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh")],
                    timeout=180, capture_output=True, check=False, env={
         **os.environ,
         "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
@@ -107,7 +108,7 @@ def _watchdog_run(tmp_path: Path, call: str, stdin: str | None = None):
     assert not shutil.which("timeout", path=str(bindir))
     assert not shutil.which("gtimeout", path=str(bindir))
     t0 = time.monotonic()
-    out = subprocess.run([shutil.which("bash"), str(harness)], capture_output=True, text=True, check=False,
+    out = procgroup.run([shutil.which("bash"), str(harness)], capture_output=True, text=True, check=False,
                          input=stdin, timeout=60, env={"PATH": str(bindir)})
     return out, time.monotonic() - t0
 

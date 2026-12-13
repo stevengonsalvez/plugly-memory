@@ -127,7 +127,8 @@ class LearningsGraphEngine:
                 from sentence_transformers import SentenceTransformer
 
                 self._model = SentenceTransformer(
-                    EMBEDDING_MODEL_NAME, device=embedding_device()
+                    EMBEDDING_MODEL_NAME,
+                    device=embedding_device(encode_threaded=True),
                 )
             except ImportError:
                 release_singleflight()  # a failed load must not hold the cap

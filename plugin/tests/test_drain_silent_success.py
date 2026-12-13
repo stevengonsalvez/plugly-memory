@@ -20,6 +20,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import procgroup
 import pytest
 
 _DRAIN = Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh"
@@ -83,7 +84,7 @@ class Drain:
         }) + "\n")
 
     def run(self) -> None:
-        subprocess.run(["bash", str(_DRAIN)], timeout=180, capture_output=True, env={
+        procgroup.run(["bash", str(_DRAIN)], timeout=180, capture_output=True, env={
             **os.environ,
             "REFLECT_STATE_DIR": str(self.state),
             "REFLECT_DRAIN_DRY_RUN": "0",

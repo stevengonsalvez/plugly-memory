@@ -21,6 +21,7 @@ import types
 from pathlib import Path
 from typing import ClassVar
 
+import procgroup
 import pytest
 
 from reflect_kb import _filelock
@@ -241,7 +242,7 @@ def test_sigkilled_run_resumes_and_finishes(tmp_path):
     FakeEngine.batches, FakeEngine.seen = [], []
     marker = tmp_path / "marker"
 
-    child = subprocess.Popen([
+    child = procgroup.spawn([
         sys.executable, "-c",
         _KILLED_CHILD.format(tests_dir=str(Path(__file__).parent), marker=str(marker), live=str(live)),
     ])
@@ -254,8 +255,7 @@ def test_sigkilled_run_resumes_and_finishes(tmp_path):
         child.kill()
         child.wait()
     finally:
-        if child.poll() is None:
-            child.kill()
+        procgroup.reap(child)
 
     # Killed mid-run: the live index is exactly what it was, recall still works.
     assert live_keys(live) == previous
@@ -315,7 +315,7 @@ def test_kill_after_full_docs_is_not_trusted_on_resume(tmp_path):
     """SIGKILL between nano-graphrag's full_docs write and its vdb write leaves
     docs in full_docs with no vectors. Resume must re-index them, not skip them."""
     live = tmp_path / "cache"
-    child = subprocess.run([
+    child = procgroup.run([
         sys.executable, "-c",
         _TORN_CHILD.format(tests_dir=str(Path(__file__).parent), live=str(live)),
     ], check=False)
@@ -776,7 +776,7 @@ _HUNG_CHILD = textwrap.dedent("""
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM semantics")
 def test_second_sigterm_kills_a_hung_batch(tmp_path):
     marker = tmp_path / "marker"
-    child = subprocess.Popen([
+    child = procgroup.spawn([
         sys.executable, "-c",
         _HUNG_CHILD.format(tests_dir=str(Path(__file__).parent), marker=str(marker), live=str(tmp_path / "cache")),
     ])
@@ -792,9 +792,7 @@ def test_second_sigterm_kills_a_hung_batch(tmp_path):
         child.send_signal(signal.SIGTERM)             # 2nd: default action
         assert child.wait(timeout=10) == -signal.SIGTERM
     finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
+        procgroup.reap(child)
 
 
 def test_time_budget_stops_between_batches(tmp_path, monkeypatch):
