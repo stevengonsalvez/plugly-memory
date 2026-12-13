@@ -39,6 +39,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import okf_profile  # stdlib-only OKF v0.2 note profile (vendored from reflect_kb)
 from reflect_config import get_config
 
 try:
@@ -299,6 +300,13 @@ def create_knowledge_note(
         session_id=session_id,
         content_hash=content_hash,
     )
+    # OKF v0.2 profile: `type`, description, generated, sources join the
+    # reflect keys (which stay untouched as OKF extension keys).
+    frontmatter = okf_profile.to_okf(
+        frontmatter, problem,
+        actor=okf_profile.actor("reflect-skill",
+                                okf_profile.manifest_version(_SCRIPTS_DIR.parent)),
+    )
 
     def _render_note() -> str:
         """Serialize the current ``frontmatter`` + body to the note text.
@@ -308,26 +316,11 @@ def create_knowledge_note(
         pyyaml and the manual-fallback path — not only when pyyaml is present.
         """
         if yaml:
-            fm = yaml.dump(frontmatter, default_flow_style=False, sort_keys=False)
+            dumped = yaml.dump(frontmatter, default_flow_style=False, sort_keys=False)
+            fm = f"---\n{dumped}---\n"
         else:
-            # Fallback: manual YAML
-            fm_lines = []
-            for k, v in frontmatter.items():
-                if isinstance(v, list):
-                    if any(isinstance(i, (dict, list)) for i in v):
-                        # S1: causal_relations is a list of dicts — JSON is valid
-                        # YAML, unlike str() of a python dict.
-                        fm_lines.append(f"{k}: {json.dumps(v)}")
-                    else:
-                        fm_lines.append(f"{k}: [{', '.join(str(i) for i in v)}]")
-                elif isinstance(v, dict):
-                    fm_lines.append(f"{k}:")
-                    for dk, dv in v.items():
-                        fm_lines.append(f'  {dk}: "{dv}"' if isinstance(dv, str) else f"  {dk}: {dv}")
-                else:
-                    fm_lines.append(f'{k}: "{v}"' if isinstance(v, str) else f"{k}: {v}")
-            fm = '\n'.join(fm_lines)
-        out = f"---\n{fm}---\n\n## Problem\n\n{problem}\n\n## Solution\n\n{solution}\n"
+            fm = okf_profile.render_frontmatter(frontmatter)
+        out = f"{fm}\n## Problem\n\n{problem}\n\n## Solution\n\n{solution}\n"
         if context:
             out += f"\n## Context\n\n{context}\n"
         return out

@@ -27,7 +27,9 @@ Endpoints:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import locale
 import math
 import re
 import threading
@@ -41,6 +43,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import yaml
 
+from reflect_kb import errors as _err
+from reflect_kb import okf
 from reflect_kb.cli.learnings_cli import (
     CACHE_DIR,
     DOCUMENTS_DIR,
@@ -59,6 +63,24 @@ _ARCHIVE_DIRNAME = "archived"
 _COMPRESS_QUEUE_FILE = "compress-queue.yaml"
 _COMPRESS_QUEUE_VERSION = 1
 _VALID_CONFIDENCE = ("high", "medium", "low")
+
+
+def _decode_note(raw: bytes) -> tuple[str, str]:
+    """Text and codec of a file: UTF-8, else the locale codec legacy notes were written in."""
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        legacy = locale.getpreferredencoding(False)
+        return raw.decode(legacy), legacy
+
+
+def _universal_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_text(path: Path) -> str:
+    """`Path.read_text` with `_decode_note`'s codec choice."""
+    return _universal_newlines(_decode_note(path.read_bytes())[0])
 
 
 class MutationError(Exception):
@@ -119,15 +141,16 @@ def _split_frontmatter(text: str) -> Optional[tuple[str, str]]:
     """Split a note into (frontmatter_text, body) on `---` DELIMITER LINES.
 
     Unlike ``str.split("---", 2)``, this only treats a line that is exactly
-    ``---`` as a delimiter, so a frontmatter *value* containing ``---`` (e.g.
-    ``title: cost --- benefit``) can't truncate the frontmatter and corrupt the
-    note on write-back. Returns None when there is no frontmatter block.
+    ``---`` at column 0 as a delimiter, so a frontmatter *value* containing
+    ``---`` (e.g. ``title: cost --- benefit``) or an indented ``---`` inside a
+    block scalar can't truncate the frontmatter and corrupt the note on
+    write-back. Returns None when there is no frontmatter block.
     """
     lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         return None
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if lines[i].rstrip(" \t\r") == "---":
             return "\n".join(lines[1:i]), "\n".join(lines[i + 1:])
     return None
 
@@ -189,7 +212,7 @@ class KnowledgeBase:
 
         for path in sorted(docs_dir.glob("*.md")):
             try:
-                fm, body = parse_frontmatter(path.read_text())
+                fm, body = parse_frontmatter(_read_text(path))
             except Exception:
                 continue
             doc_id = str(fm.get("id") or path.stem)
@@ -201,7 +224,7 @@ class KnowledgeBase:
             relationships: List[Dict[str, Any]] = []
             if sidecar.exists():
                 try:
-                    side = yaml.safe_load(sidecar.read_text()) or {}
+                    side = yaml.safe_load(_read_text(sidecar)) or {}
                     entities = side.get("entities") or []
                     relationships = side.get("relationships") or []
                 except Exception:
@@ -402,10 +425,10 @@ class KnowledgeBase:
         return None
 
     @staticmethod
-    def _atomic_write(path: Path, text: str) -> None:
+    def _atomic_write(path: Path, text: str, encoding: str = "utf-8") -> None:
         """Write via a temp file + os.replace so a reader never sees a half file."""
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(text)
+        tmp.write_text(text, encoding=encoding, newline="")  # no CRLF translation
         tmp.replace(path)
 
     @staticmethod
@@ -430,6 +453,64 @@ class KnowledgeBase:
                 md_dst.replace(md_src)
                 raise
 
+    @staticmethod
+    def _status_marker(archive_dir: Path, stem: str) -> Path:
+        """Archive-side record that archive set `status: deprecated`.
+
+        Holds the note's prior OKF status ("" when it had none), so restore
+        undoes exactly what archive did and nothing else. Lives in archived/
+        only (not *.md, so archive listings ignore it).
+        """
+        return archive_dir / f"{stem}.okf-prior-status"
+
+    @staticmethod
+    def _sidecar_owner(archive_dir: Path, stem: str) -> Path:
+        """Archive-side record of the note (id, sha256) an archived sidecar belongs to."""
+        return archive_dir / f"{stem}.sidecar-owner.json"
+
+    @staticmethod
+    def _owns_sidecar(owner: Path, doc_id: str, live_md: Path) -> bool:
+        """True only when the live note is the one archived with the sidecar."""
+        try:
+            rec = json.loads(owner.read_text(encoding="utf-8"))
+            digest = hashlib.sha256(live_md.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            return False
+        return isinstance(rec, dict) and rec.get("id") == doc_id and rec.get("sha256") == digest
+
+    @classmethod
+    def _stamp_archived(cls, md: Path, marker: Path) -> None:
+        """Mirror an archive into OKF `status` via the Rule S9 carve-out.
+
+        Sets `status: deprecated` and records the prior value in `marker` so
+        restore undoes exactly this. A note that was already deprecated, or
+        carries a status outside OKF's vocabulary (observations use
+        `active|retired`), is left untouched and gets no marker.
+
+        Runs AFTER the move, so nothing may escape: the move is the archive,
+        and a stamp failure is logged to the reflect error sink instead.
+        """
+        try:
+            text, codec = _decode_note(md.read_bytes())  # bytes: keep CRLF intact
+            status = okf.parse_note(text)[0].get("status")
+            if status == "deprecated" or (status is not None and status not in okf.STATUSES):
+                return
+            updated = okf.set_lifecycle_fields(text, status="deprecated")
+            # Marker before the note: if the note write fails, restore
+            # still resets to the prior value (a no-op on disk).
+            marker.write_text(status or "")
+            cls._atomic_write(md, updated, codec)
+        except Exception as exc:  # noqa: BLE001 (post-move: must not fail the mutation)
+            cls._log_stamp_failure(md, exc, archived=True)
+
+    @staticmethod
+    def _log_stamp_failure(md: Path, exc: Exception, *, archived: bool) -> None:
+        try:
+            _err.append("warn", "serve", "okf_status_stamp_failed",
+                        f"{md.name}: {exc}", {"archived": archived})
+        except Exception:  # noqa: BLE001, S110 (the error sink is best-effort)
+            pass
+
     def archive(self, doc_id: str) -> Dict[str, Any]:
         """Soft-archive: move note + sidecar out of documents/ into archived/.
 
@@ -449,34 +530,103 @@ class KnowledgeBase:
             dest_dir.mkdir(parents=True, exist_ok=True)
             if (dest_dir / md.name).exists():
                 raise MutationError(f"archive already contains {md.name}")
+            marker = self._status_marker(dest_dir, md.stem)
+            owner = self._sidecar_owner(dest_dir, md.stem)
+            try:  # stale records would misdirect a later restore
+                marker.unlink(missing_ok=True)
+                owner.unlink(missing_ok=True)
+                if sidecar is not None:
+                    digest = hashlib.sha256(md.read_bytes()).hexdigest()
+                    owner.write_text(json.dumps({"id": doc_id, "sha256": digest}), encoding="utf-8")
+            except OSError as exc:
+                raise MutationError(f"cannot prepare archive records for {md.name}: {exc}") from exc
             self._move_pair(md, dest_dir / md.name,
                             sidecar, dest_dir / (md.stem + ".entities.yaml"))
+            self._stamp_archived(dest_dir / md.name, marker)
             self._dequeue_from_compress(doc_id)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": True, "graph_index_stale": True}
 
+    def _interrupted_restore(self, adir: Path, doc_id: str) -> Optional[Path]:
+        """Archive path of a live note whose restore left its sidecar or marker
+        behind, or None when the note is live with no archive files left."""
+        self._invalidate()  # the failed restore may have moved the note without a reload
+        live = self._doc_paths(doc_id)
+        if live is None:
+            raise MutationError(f"not in archive: {doc_id}")
+        src = adir / live[0].name
+        leftovers = (self._status_marker(adir, src.stem), adir / (src.stem + ".entities.yaml"))
+        if src.exists():  # that archived name belongs to another note
+            return None
+        return src if any(p.exists() for p in leftovers) else None
+
+    @classmethod
+    def _restore_note(cls, src: Path, dst: Path, sidecar: Path, live_sidecar: Path,
+                      marker: Path) -> None:
+        """Put back the prior status, then move the note and its sidecar live."""
+        if dst.exists():
+            raise MutationError(f"a live note already occupies {src.name}")
+        archived_text = restored_text = None  # unmarked notes move as raw bytes
+        codec = "utf-8"
+        if marker.exists():
+            archived_text, codec = _decode_note(src.read_bytes())  # bytes: keep CRLF intact
+            prior = marker.read_text().strip() or None
+            restored_text = okf.set_lifecycle_fields(archived_text, status=prior)
+        # Status first, marker last: a failure before the move lands leaves the archived state.
+        if restored_text != archived_text:
+            cls._atomic_write(src, restored_text, codec)
+        try:
+            cls._move_pair(src, dst, sidecar, live_sidecar)
+        except BaseException:
+            if restored_text != archived_text and src.exists():
+                cls._atomic_write(src, archived_text, codec)
+            raise
+
     def restore(self, doc_id: str) -> Dict[str, Any]:
-        """Reverse an archive: move note + sidecar back into documents/."""
+        """Reverse an archive: move note + sidecar back into documents/.
+
+        Re-runnable: each step is skipped once done, so a restore interrupted
+        after any step (note moved without its sidecar, marker left behind)
+        finishes on the next call.
+        """
         with self._mut_lock:
             adir = self._archive_dir()
             src = None
             for p in adir.glob("*.md"):
                 try:
-                    fm, _ = parse_frontmatter(p.read_text())
+                    fm, _ = parse_frontmatter(_read_text(p))
                 except Exception:
                     continue
                 if str(fm.get("id") or p.stem) == doc_id:
                     src = p
                     break
             if src is None:
-                raise MutationError(f"not in archive: {doc_id}")
+                src = self._interrupted_restore(adir, doc_id)
+            if src is None:  # a retry after the last step: nothing left to do
+                return {"ok": True, "id": doc_id, "archived": False,
+                        "already_restored": True, "graph_index_stale": True}
             docs_dir = self._repo / DOCUMENTS_DIR
             docs_dir.mkdir(parents=True, exist_ok=True)
-            if (docs_dir / src.name).exists():
-                raise MutationError(f"a live note already occupies {src.name}")
             sidecar = adir / (src.stem + ".entities.yaml")
-            self._move_pair(src, docs_dir / src.name,
-                            sidecar, docs_dir / (src.stem + ".entities.yaml"))
+            live_sidecar = docs_dir / sidecar.name
+            marker = self._status_marker(adir, src.stem)
+            owner = self._sidecar_owner(adir, src.stem)
+            if src.exists():
+                self._restore_note(src, docs_dir / src.name, sidecar, live_sidecar, marker)
+            elif sidecar.exists():
+                if not self._owns_sidecar(owner, doc_id, docs_dir / src.name):
+                    return {"ok": True, "id": doc_id, "archived": False, "graph_index_stale": True,
+                            "orphan_sidecar": f"{_ARCHIVE_DIRNAME}/{sidecar.name}",
+                            "warning": "sidecar left in the archive: the live note is not "
+                                       "the one it was archived with"}
+                if live_sidecar.exists():
+                    raise MutationError(f"a live sidecar already occupies {sidecar.name}")
+                sidecar.replace(live_sidecar)
+            for record in (owner, marker):  # marker last: a crash between leaves it for a retry
+                try:
+                    record.unlink(missing_ok=True)
+                except OSError as exc:  # restored already; a re-run or the next archive clears it
+                    self._log_stamp_failure(src, exc, archived=False)
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": False, "graph_index_stale": True}
 
@@ -495,7 +645,8 @@ class KnowledgeBase:
             if not paths:
                 raise MutationError(f"unknown memory: {doc_id}")
             md = paths[0]
-            split = _split_frontmatter(md.read_text())
+            text, codec = _decode_note(md.read_bytes())
+            split = _split_frontmatter(_universal_newlines(text))
             if split is None:
                 raise MutationError("note has no frontmatter to edit")
             fm_text, body = split
@@ -508,7 +659,7 @@ class KnowledgeBase:
                     break
             if not replaced:
                 lines.append(f"confidence: {value}")
-            self._atomic_write(md, "---\n" + "\n".join(lines) + "\n---\n" + body)
+            self._atomic_write(md, "---\n" + "\n".join(lines) + "\n---\n" + body, codec)
             self._invalidate()
         return {"ok": True, "id": doc_id, "confidence": value, "graph_index_stale": True}
 
@@ -536,7 +687,7 @@ class KnowledgeBase:
         out = []
         for p in sorted(adir.glob("*.md")):
             try:
-                fm, body = parse_frontmatter(p.read_text())
+                fm, body = parse_frontmatter(_read_text(p))
             except Exception:
                 continue
             out.append({
@@ -556,7 +707,7 @@ class KnowledgeBase:
         if not path.exists():
             return {"version": _COMPRESS_QUEUE_VERSION, "groups": []}
         try:
-            data = yaml.safe_load(path.read_text())
+            data = yaml.safe_load(_read_text(path))
         except yaml.YAMLError as e:
             # Fail loud rather than silently overwrite an existing-but-malformed
             # queue on the next write.
