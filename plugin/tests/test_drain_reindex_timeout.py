@@ -15,11 +15,10 @@ import os
 import shutil
 import stat
 import subprocess
-
-import procgroup
 import time
 from pathlib import Path
 
+import procgroup
 import pytest
 from test_drain_silent_success import Drain
 

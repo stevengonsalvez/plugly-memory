@@ -22,11 +22,10 @@ import json
 import os
 import shutil
 import subprocess
-
-import procgroup
 from datetime import datetime, timezone
 from pathlib import Path
 
+import procgroup
 import pytest
 
 _DRAIN = Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh"

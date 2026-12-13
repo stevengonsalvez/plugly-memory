@@ -19,11 +19,10 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-
-import procgroup
 import time
 from pathlib import Path
 
+import procgroup
 import pytest
 
 HERE = Path(__file__).resolve().parent
