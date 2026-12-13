@@ -25,23 +25,31 @@ pytestmark = pytest.mark.skipif(
     sys.platform == "win32"
     or shutil.which("bash") is None
     or shutil.which("awk") is None
+    or shutil.which("perl") is None
     or not (shutil.which("shasum") or shutil.which("sha256sum")),
-    reason="needs bash, awk and a sha256 tool",
+    reason="needs bash, awk, perl and a sha256 tool",
 )
 
 LAUNCHCTL = r"""#!/usr/bin/env bash
-S="$STUB_STATE"; mkdir -p "$S/loaded" "$S/disabled"
+S="$STUB_STATE"; mkdir -p "$S/loaded" "$S/disabled" "$S/enabled"
 echo "launchctl $*" >> "$S/log"
 label_of() { grep -A1 '<key>Label</key>' "$1" | sed -n 's|.*<string>\(.*\)</string>.*|\1|p' | head -1; }
 case "$1" in
-  print) [ -e "$S/loaded/${2##*/}" ] ;;
+  print)
+    [ -e "$S/fail_print/${2##*/}" ] && { echo "launchctl: print failed" >&2; exit 1; }
+    [ -e "$S/loaded/${2##*/}" ] && exit 0
+    echo "Could not find service \"${2##*/}\" in domain for user gui: 501" >&2; exit 113 ;;
   print-disabled)
     [ -e "$S/fail_print_disabled" ] && { echo "launchctl: print-disabled failed" >&2; exit 1; }
     echo "disabled services = {"
     for f in "$S/disabled"/*; do [ -e "$f" ] && echo "    \"$(basename "$f")\" => disabled"; done
+    for f in "$S/enabled"/*; do [ -e "$f" ] && echo "    \"$(basename "$f")\"   =>   enabled"; done
     echo "}" ;;
   bootout)
-    [ -e "$S/fail_bootout/${2##*/}" ] && { echo "Boot-out failed: 5: Input/output error" >&2; exit 5; }
+    if [ -e "$S/fail_bootout/${2##*/}" ]; then
+      [ -e "$S/print_breaks_after_failed_bootout" ] && mkdir -p "$S/fail_print" && touch "$S/fail_print/${2##*/}"
+      echo "Boot-out failed: 5: Input/output error" >&2; exit 5
+    fi
     rm -f "$S/loaded/${2##*/}" ;;
   bootstrap)
     [ -f "$3" ] || { echo "Bootstrap failed: no such plist" >&2; exit 5; }
@@ -49,8 +57,8 @@ case "$1" in
     [ -e "$S/fail_bootstrap/$l" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
     [ -e "$S/disabled/$l" ] && { echo "service is disabled" >&2; exit 5; }
     touch "$S/loaded/$l" ;;
-  enable) rm -f "$S/disabled/${2##*/}" ;;
-  disable) touch "$S/disabled/${2##*/}" ;;
+  enable) rm -f "$S/disabled/${2##*/}"; mkdir -p "$S/enabled"; touch "$S/enabled/${2##*/}" ;;
+  disable) rm -f "$S/enabled/${2##*/}"; touch "$S/disabled/${2##*/}" ;;
   *) exit 64 ;;
 esac
 """
@@ -68,7 +76,7 @@ class Env:
         self.state = tmp / "state"
         self.la = tmp / "LaunchAgents"
         self.bak = tmp / "bak"
-        self.lock = tmp / ".migrate-launchd.lock"
+        self.lockfile = tmp / "home" / ".plugly-memory" / ".migrate-launchd.501.lock"
         self.link = tmp / "home" / "plugin-root"
         self.root = tmp / "cache" / "plugly-memory" / "plugly-memory" / "6.1.0"
         shim = tmp / "shims"
@@ -80,6 +88,12 @@ class Env:
         for name, body in (("launchctl", LAUNCHCTL), ("plutil", PLUTIL)):
             (shim / name).write_text(body)
             (shim / name).chmod(0o755)
+        real = shutil.which("sha256sum")
+        body = (f'#!/usr/bin/env bash\n[ -e "$STUB_STATE/fail_hash" ] && exit 1\n[ -e "$STUB_STATE/garbage_hash" ] && {{ echo; exit 0; }}\nshift 2\nexec {real} "$@"\n'
+                if real else
+                f'#!/usr/bin/env bash\n[ -e "$STUB_STATE/fail_hash" ] && exit 1\n[ -e "$STUB_STATE/garbage_hash" ] && {{ echo; exit 0; }}\nexec {shutil.which("shasum")} "$@"\n')
+        (shim / "shasum").write_text(body)
+        (shim / "shasum").chmod(0o755)
         self.shim = shim
 
     # --- fixtures -----------------------------------------------------------
@@ -159,7 +173,7 @@ def env(tmp_path: Path) -> Env:
 
 def untouched(env: Env) -> None:
     assert env.mutating_calls() == []
-    assert not env.bak.exists() and not env.link.exists() and not env.lock.exists()
+    assert not env.bak.exists() and not env.link.exists()
 
 
 # --- discovery and rendering -------------------------------------------------------
@@ -178,7 +192,6 @@ def test_drain_only_replaces_only_drain(env: Env) -> None:
     assert env.loaded() == ["com.plugly-memory.drain"]
     assert (env.bak / "com.reflect.drain.plist").exists()
     assert env.link.is_symlink() and env.link.resolve() == env.root.resolve()
-    assert not env.lock.exists()  # lock released
     rendered = plistlib.loads((env.la / "com.plugly-memory.drain.plist").read_bytes())
     assert rendered["Label"] == "com.plugly-memory.drain"
     assert rendered["ProgramArguments"][1] == f"{env.link}/hooks/reflect-drain-bg.sh"
@@ -294,24 +307,29 @@ def test_refuses_to_replace_a_real_directory_at_the_plugin_link(env: Env) -> Non
 # --- locking -----------------------------------------------------------------------
 
 
-def test_second_run_is_refused_while_the_lock_is_held(env: Env) -> None:
-    env.legacy("drain")
-    env.lock.mkdir()
-    (env.lock / "pid").write_text(f"{os.getpid()}\n")  # a live process
-    assert env.migrate().returncode != 0
-    assert env.rollback().returncode != 0
-    assert env.la_files() == ["com.reflect.drain.plist"] and env.mutating_calls() == []
-    assert env.lock.exists()  # a refused run must not release someone else's lock
+def hold_lock(path: Path) -> subprocess.Popen:
+    """Hold the same kernel flock the script uses, from another process."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.Popen(
+        ["perl", "-e", 'use Fcntl ":flock"; open($f, ">>", shift); flock($f, LOCK_EX) or die; $|=1; print "held\\n"; sleep 60',
+         str(path)], stdout=subprocess.PIPE, text=True)
+    assert p.stdout is not None and p.stdout.readline().strip() == "held"
+    return p
 
 
-def test_stale_lock_is_reclaimed(env: Env) -> None:
+def test_second_run_is_refused_while_the_kernel_lock_is_held(env: Env) -> None:
     env.legacy("drain")
-    p = subprocess.Popen(["true"])
-    p.wait()
-    env.lock.mkdir()
-    (env.lock / "pid").write_text(f"{p.pid}\n")  # a dead process
-    assert env.migrate().returncode == 0
-    assert env.la_files() == ["com.plugly-memory.drain.plist"] and not env.lock.exists()
+    holder = hold_lock(env.lockfile)
+    try:
+        assert env.migrate().returncode != 0
+        assert env.rollback().returncode != 0
+        # a different --backup-dir does not escape the lock: it is keyed to the user domain
+        assert env.run("--plugin-root", str(env.root), "--backup-dir", str(env.tmp / "other")).returncode != 0
+        assert env.la_files() == ["com.reflect.drain.plist"] and env.mutating_calls() == []
+    finally:
+        holder.kill()
+        holder.wait()
+    assert env.migrate().returncode == 0  # the lock died with its holder: nothing stale to clean up
 
 
 # --- disabled / stopped state is preserved -----------------------------------------
@@ -349,7 +367,6 @@ def test_bootstrap_failure_restores_the_legacy_job_and_stops(env: Env) -> None:
         "com.plugly-memory.drain.plist", "com.reflect.idle.plist", "com.reflect.maintenance.plist"]
     assert env.loaded() == ["com.plugly-memory.drain", "com.reflect.idle", "com.reflect.maintenance"]
     assert env.manifest().exists()  # earlier label migrated: keep the journal for --rollback
-    assert not env.lock.exists()
 
 
 def test_bootstrap_failure_on_first_job_restores_everything_and_clears_the_journal(env: Env) -> None:
@@ -402,13 +419,16 @@ def test_rollback_round_trip(env: Env) -> None:
     before = env.la_bytes()
     assert env.migrate().returncode == 0
     assert "com.plugly-memory.idle.plist" in env.la_files()
+    canonical = {n: b for n, b in env.la_bytes().items() if n.startswith("com.plugly-memory.")}
 
     assert env.rollback().returncode == 0
     assert env.la_bytes() == before
     assert env.loaded() == ["com.reflect.drain", "com.reflect.synthesis"]  # idle stays off
     assert "com.reflect.idle" in env.disabled()
-    assert sorted(p.name for p in (env.bak / "canonical").iterdir() if p.name.startswith("com.plugly-memory.")) \
-        and not any(f.startswith("com.plugly-memory") for f in env.la_files())
+    archived = {p.name.rsplit(".plist", 1)[0]: p.read_bytes() for p in (env.bak / "canonical").iterdir()}
+    assert sorted(archived) == [f"com.plugly-memory.{n}" for n in ("drain", "idle", "synthesis")]
+    assert all(b == canonical[k + ".plist"] for k, b in archived.items())  # every plist, exact bytes
+    assert not any(f.startswith("com.plugly-memory") for f in env.la_files())
     assert not env.manifest().exists() and (env.bak / "manifest.rolled-back").exists()
     assert not env.link.exists()  # it did not exist before the migration
 
@@ -439,6 +459,7 @@ def test_rollback_after_partial_failure_restores_the_cut_over_set_and_leaves_the
     assert env.la_bytes() == before
     assert env.loaded() == ["com.reflect.drain", "com.reflect.idle", "com.reflect.maintenance"]
     assert not any("maintenance" in c for c in env.calls()[n:])  # never cut over: not touched
+    assert not any("idle" in c for c in env.calls()[n:])  # restored by recovery and journaled: skipped
 
 
 def test_rollback_without_manifest_changes_nothing(env: Env) -> None:
@@ -492,5 +513,187 @@ def test_rerun_after_migration_is_blocked_until_rollback(env: Env) -> None:
 def test_script_is_executable_and_bash32_safe() -> None:
     assert os.access(SCRIPT, os.X_OK)
     text = SCRIPT.read_text()
-    for banned in ("declare -A", "mapfile", "readarray", "${!", "sort -V", "&>>", "flock"):
+    for banned in ("declare -A", "mapfile", "readarray", "${!", "sort -V", "&>>", "flock -"):
         assert banned not in text, banned
+
+
+# --- round 4: manifest integrity, domain, hashing, query failures, overrides ---------
+
+
+def test_tab_in_a_path_is_refused_before_anything_happens(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate(link=env.tmp / "home" / "a\tb").returncode != 0
+    assert env.la_files() == ["com.reflect.drain.plist"]
+    untouched(env)
+
+
+def test_rollback_refuses_a_manifest_with_shifted_or_unknown_fields(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0
+    good = env.manifest().read_text()
+    n = len(env.calls())
+    for bad in (
+        good.replace("\tpending\t", "\tbogus\t").replace("\tdone\t", "\tbogus\t"),
+        good.replace("L\t", "L\tX\t", 1),  # field shift
+        good + "Z\textra\n",
+        good.replace("V\t2", "V\t9"),
+    ):
+        env.manifest().write_text(bad)
+        r = env.rollback()
+        assert r.returncode == 3, bad
+        assert env.manifest().read_text() == bad  # kept untouched
+        assert env.la_files() == ["com.plugly-memory.drain.plist"]
+    assert not any(c.split()[1] in ("bootout", "bootstrap", "enable", "disable") for c in env.calls()[n:])
+
+
+def test_rollback_with_an_old_format_manifest_keeps_it_and_changes_nothing(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0
+    env.manifest().write_text("drain active\n")  # what the first version of the script wrote
+    n = len(env.calls())
+    assert env.rollback().returncode == 3
+    assert env.manifest().read_text() == "drain active\n"
+    assert env.la_files() == ["com.plugly-memory.drain.plist"]
+    assert not any(c.split()[1] in ("bootout", "bootstrap", "enable", "disable") for c in env.calls()[n:])
+
+
+def test_backup_dir_may_not_alias_launch_agents(env: Env) -> None:
+    env.legacy("drain")
+    before = env.la_bytes()
+    alias = env.tmp / "alias"
+    os.symlink(env.la, alias)
+    inside = env.la / "backup"
+    for bak in (env.la, alias, inside):
+        r = env.run("--plugin-root", str(env.root), "--backup-dir", str(bak))
+        assert r.returncode != 0, bak
+        assert env.la_bytes() == before  # nothing written, nothing removed (no backup dir inside it either)
+    assert env.mutating_calls() == []
+
+
+def test_rollback_with_another_uid_is_refused(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0
+    n = len(env.calls())
+    assert env.run("--rollback", "--uid", "502").returncode != 0
+    assert env.manifest().exists() and env.la_files() == ["com.plugly-memory.drain.plist"]
+    assert not any(c.split()[1] in ("bootout", "bootstrap", "enable", "disable") for c in env.calls()[n:])
+
+
+def test_hash_failure_aborts_migration_before_any_change(env: Env) -> None:
+    env.legacy("drain")
+    env.flag("fail_hash")
+    assert env.migrate().returncode != 0
+    assert env.la_files() == ["com.reflect.drain.plist"] and env.loaded() == ["com.reflect.drain"]
+    assert env.mutating_calls() == [] and not env.manifest().exists()
+
+
+def test_hash_failure_cannot_pass_rollback_verification(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0
+    env.flag("fail_hash")
+    n = len(env.calls())
+    assert env.rollback().returncode != 0
+    assert env.la_files() == ["com.plugly-memory.drain.plist"] and env.manifest().exists()
+    assert not any(c.split()[1] in ("bootout", "bootstrap", "enable", "disable") for c in env.calls()[n:])
+
+
+def test_a_failed_launchctl_print_is_not_read_as_unloaded(env: Env) -> None:
+    env.legacy("drain")
+    env.flag("fail_print/com.reflect.drain")
+    assert env.migrate().returncode != 0
+    assert env.la_files() == ["com.reflect.drain.plist"]
+    untouched(env)
+    env.unflag("fail_print/com.reflect.drain")
+    env.flag("fail_print/com.plugly-memory.drain")  # canonical state unknown: also refused
+    assert env.migrate().returncode != 0
+    assert env.la_files() == ["com.reflect.drain.plist"] and env.mutating_calls() == []
+
+
+def test_plain_migration_and_rollback_never_write_overrides_that_did_not_exist(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0 and env.rollback().returncode == 0
+    assert not any(c.split()[1] in ("enable", "disable") for c in env.calls())  # unset stays unset
+
+
+def test_stopped_enabled_legacy_with_a_disabled_canonical_label_gets_an_enabled_replacement(env: Env) -> None:
+    env.legacy("idle", loaded=False)
+    env.flag("disabled/com.plugly-memory.idle")
+    assert env.migrate().returncode == 0
+    assert "com.plugly-memory.idle" not in env.disabled()  # mirrors the enabled legacy job
+    assert env.loaded() == []  # but it was stopped, so it is not started
+    assert env.rollback().returncode == 0
+    assert "com.plugly-memory.idle" in env.disabled()  # snapshot restored
+
+
+def test_explicitly_enabled_canonical_override_is_restored_as_enabled(env: Env) -> None:
+    env.legacy("drain")
+    env.flag("enabled/com.plugly-memory.drain")
+    env.flag("disabled/com.reflect.drain")  # legacy disabled: replacement must end up disabled
+    assert env.migrate().returncode == 0
+    assert "com.plugly-memory.drain" in env.disabled()
+    assert env.rollback().returncode == 0
+    assert "com.plugly-memory.drain" not in env.disabled()
+    assert "com.reflect.drain" in env.disabled()
+
+
+def test_a_restored_label_is_not_touched_again_by_a_retried_rollback(env: Env) -> None:
+    env.legacy("drain")
+    env.legacy("idle")
+    assert env.migrate().returncode == 0
+    env.flag("fail_bootout/com.plugly-memory.idle")
+    assert env.rollback().returncode == 3  # drain restored, idle stuck
+    assert env.loaded() == ["com.plugly-memory.idle", "com.reflect.drain"]
+    env.unflag("fail_bootout/com.plugly-memory.idle")
+    n = len(env.calls())
+    assert env.rollback().returncode == 0
+    assert not any("drain" in c for c in env.calls()[n:])  # skipped: already restored
+    assert env.loaded() == ["com.reflect.drain", "com.reflect.idle"]
+
+
+def test_rollback_refuses_symlinked_backup_or_canonical_directories(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0
+    n = len(env.calls())
+    elsewhere = env.tmp / "elsewhere"
+    elsewhere.mkdir()
+    os.symlink(elsewhere, env.bak / "canonical")
+    assert env.rollback().returncode != 0
+    assert list(elsewhere.iterdir()) == [] and env.la_files() == ["com.plugly-memory.drain.plist"]
+    (env.bak / "canonical").unlink()
+    real = env.tmp / "bak.real"
+    env.bak.rename(real)
+    os.symlink(real, env.bak)
+    assert env.rollback().returncode != 0
+    assert list(elsewhere.iterdir()) == [] and env.la_files() == ["com.plugly-memory.drain.plist"]
+    assert not any(c.split()[1] in ("bootout", "bootstrap", "enable", "disable") for c in env.calls()[n:])
+
+
+def test_rollback_does_not_clobber_a_link_someone_else_repointed(env: Env) -> None:
+    env.legacy("drain")
+    assert env.migrate().returncode == 0
+    mine = env.tmp / "someone-elses-root"
+    mine.mkdir()
+    env.link.unlink()
+    os.symlink(mine, env.link)
+    assert env.rollback().returncode == 0
+    assert env.link.resolve() == mine.resolve()
+
+
+def test_a_hash_tool_that_succeeds_with_no_digest_is_not_trusted(env: Env) -> None:
+    env.legacy("drain")
+    env.flag("garbage_hash")
+    assert env.migrate().returncode != 0
+    assert env.la_files() == ["com.reflect.drain.plist"] and env.loaded() == ["com.reflect.drain"]
+    assert env.mutating_calls() == [] and not env.manifest().exists()
+
+
+def test_failed_unload_followed_by_a_failed_query_does_not_count_as_unloaded(env: Env) -> None:
+    env.legacy("drain")
+    before = env.la_bytes()
+    env.flag("fail_bootout/com.reflect.drain")
+    env.flag("print_breaks_after_failed_bootout")
+    r = env.migrate()
+    assert r.returncode == 3  # recovery cannot verify the legacy job: manifest kept, loud failure
+    assert env.la_bytes() == before  # its plist was never removed, no replacement installed
+    assert env.manifest().exists()
+    assert not any(c.startswith("launchctl bootstrap") for c in env.calls())
