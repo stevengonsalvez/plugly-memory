@@ -24,16 +24,27 @@ versioning.
 
 ### Fixed
 
-- **Several model daemons per host.** A busy daemon (cold model load, full
+- **Several model daemons per key.** A busy daemon (cold model load, full
   backlog) failed the client's connect(), so the client unlinked its socket and
   spawned another; the orphan never idled out. The daemon now holds an exclusive
-  flock on `.daemonlock` for its life (a second start exits at once), clients
-  wait instead of replacing a live daemon, and a watchdog thread exits an
-  orphaned daemon (socket path no longer its inode) or an idle one. Idle exit
-  never fires mid-request, and a client that failed to reach a daemon retries
-  after 60 s instead of for the life of the process. Daemons from older
-  versions hold no lock, so a host running mixed versions can briefly have two
-  daemons; it settles within one idle period.
+  flock on `.daemonlock` for its life (a second start exits at once) and only
+  the lock holder binds or unlinks the socket. Clients wait while the lock is
+  held and start a replacement the moment it clears; a spawned child confirms it
+  owns the lock over a pipe before the spawn lock is released, and a child that
+  stays silent is killed. A watchdog thread exits an orphaned daemon (socket
+  path no longer its inode) or an idle one; request admission and that decision
+  share one mutex, so idle exit never kills an admitted request, and a request
+  can hold it off for at most 10x the idle limit. `serve()` stops the watchdog
+  and releases the lock on every return path. Where `flock` is unavailable
+  (NFS or FUSE `TMPDIR`) there is no daemon and calls run in-process. A client
+  that failed to reach a daemon retries after 60 s instead of for the life of
+  the process.
+  The singleton is per key, not per host: the key is (UID, embedding model,
+  cross-encoder model, `TMPDIR`), so another user, model pair or `TMPDIR` gets
+  its own daemon. The socket and locks are versioned (`-v2` in the file name):
+  daemons from older versions use the unversioned names and never share them
+  with this code, so a host running mixed versions can have one old and one new
+  daemon per key until each idles out.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now
