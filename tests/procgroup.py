@@ -8,13 +8,14 @@ kills that group (SIGTERM, short wait, SIGKILL) when the test ends, pass or
 fail. On Windows there are no process groups to signal: the direct child is
 terminated, then killed.
 
-Safety: a pgid is only signalled while the leader is still unreaped (a zombie
-leader pins the id) or while the group still has live members (POSIX forbids
-reusing a pid that is in use as a pgid). A reaped leader with an empty group
-is never signalled, so a recycled pid cannot hit an unrelated group.
+Safety: a pgid is signalled only while its leader is unreaped (even as a
+zombie the leader pins the id): signal, wait for the group to empty, then reap
+the leader. Once the leader has been reaped the id may be recycled by an
+unrelated process, so nothing is ever signalled after that.
 
-Limit: a descendant that calls setpgid itself (GNU `timeout` does) leaves the
-group and is not reaped here.
+Limits: a descendant that calls setpgid itself (GNU `timeout` does) leaves the
+group and is not reaped here; and children that outlive a leader somebody
+already waited on (run() returning normally, child.wait()) are not reaped.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ def run(*args, timeout=None, input=None, check=False, capture_output=False, **kw
         except Exception:
             pass  # never mask the timeout / interrupt that got us here
         raise
-    reap(p)  # the leader exited; its background children may not have
+    reap(p)  # leader already reaped by communicate(): unregisters, closes pipes
     cp = subprocess.CompletedProcess(p.args, p.returncode, out, err)
     if check:
         cp.check_returncode()
@@ -85,12 +86,9 @@ def _signal_group(pgid: int, sig: int) -> None:
 
 
 def _reap_group(p: subprocess.Popen, grace: float) -> None:
-    pgid = p.pid
-    # Leader unreaped (returncode None): even as a zombie it pins pgid, so the
-    # group is ours. Reaped: only a non-empty group is provably ours.
-    pinned = p.returncode is None
-    if not pinned and not group_members(pgid):
-        return
+    if p.returncode is not None:
+        return  # leader reaped: its pgid may be recycled, never signal it
+    pgid = p.pid  # unreaped leader (even a zombie) pins the id
     _signal_group(pgid, signal.SIGTERM)
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline and group_members(pgid):

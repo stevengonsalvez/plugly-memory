@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import textwrap
@@ -65,42 +64,37 @@ def test_real_conftest_fixture_kills_the_whole_group(tmp_path, conftest):
         "PG_PGID": str(pgid_file),
         "PYTHONPATH": os.pathsep.join([str(TESTS), os.environ.get("PYTHONPATH", "")]),
     }
-    try:
-        done = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-c", "/dev/null",
-             "--rootdir", str(tmp_path), str(tmp_path / "test_inner.py")],
-            env=env, capture_output=True, text=True, timeout=60, cwd=tmp_path, check=False,
-        )
-        assert done.returncode == 0, done.stdout + done.stderr
-        pgid = int(pgid_file.read_text())
-        assert marker.exists(), "the trap loop never started"
-        assert _wait_group_gone(pgid) == [], "a process in the group outlived teardown"
-    finally:
-        if pgid_file.exists():  # safety net so a failing assert cannot leak the loop
-            try:
-                os.killpg(int(pgid_file.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-
-def test_run_reaps_a_background_child_that_outlives_its_leader():
-    cp = procgroup.run(
-        ["bash", "-c",
-         'trap "" TERM; (trap "" TERM; while :; do sleep 0.2; done) >/dev/null 2>&1 & echo $$'],
-        capture_output=True, text=True, timeout=30,
+    done = procgroup.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-c", "/dev/null",
+         "--rootdir", str(tmp_path), str(tmp_path / "test_inner.py")],
+        env=env, capture_output=True, text=True, timeout=60, cwd=tmp_path, check=False,
     )
-    assert _wait_group_gone(int(cp.stdout)) == []
+    assert done.returncode == 0, done.stdout + done.stderr
+    pgid = int(pgid_file.read_text())
+    assert marker.exists(), "the trap loop never started"
+    assert _wait_group_gone(pgid) == [], "a process in the group outlived teardown"
 
 
-def test_reap_never_signals_a_reaped_leaders_empty_group(monkeypatch):
-    """pid reuse: once the leader is reaped and nobody is left in the group,
-    its id may belong to an unrelated process, so nothing may be signalled."""
-    p = procgroup.spawn(["true"])
+def test_run_timeout_reaps_a_trap_term_group(tmp_path):
+    """On timeout the leader is still unreaped, so the group is signalled:
+    TERM is ignored by both loops, so only the SIGKILL stage can end them."""
+    pid_file = tmp_path / "leader"
+    loop = 'trap "" TERM; (trap "" TERM; while :; do sleep 0.2; done) & wait'
+    with pytest.raises(subprocess.TimeoutExpired):
+        procgroup.run(["bash", "-c", f"echo $$ > {pid_file}; {loop}"], timeout=1.5)
+    assert _wait_group_gone(int(pid_file.read_text())) == []
+
+
+def test_reap_never_signals_after_the_leader_was_reaped(monkeypatch):
+    """pid reuse: once the leader is reaped its id may belong to an unrelated
+    process, so nothing may be signalled, even if the group still has a member
+    (here a 2 s sleeper that ends by itself)."""
+    p = procgroup.spawn(["bash", "-c", "sleep 2 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE)
     p.wait()
-    assert _wait_group_gone(p.pid) == []
+    assert procgroup.group_members(p.pid), "sleeper should still be in the group"
 
     def boom(*_a):
-        raise AssertionError("killpg on a reaped leader with an empty group")
+        raise AssertionError("killpg after the leader was reaped")
 
     monkeypatch.setattr(procgroup.os, "killpg", boom)
     procgroup.reap(p)
