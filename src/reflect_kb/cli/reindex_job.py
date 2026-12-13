@@ -202,20 +202,38 @@ def run_reindex(
     ``prepare(doc)`` returns ``(text, entities)`` for one document.
     Raises ``ReindexBusy`` when another reindex holds the cache.
     """
+    with reindex_lock(live) as locked_live:
+        return _run_locked(
+            locked_live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
+            force, max(1, int(batch_size)), max_seconds, log,
+        )
+
+
+@contextmanager
+def reindex_lock(live: Path, wait: float = 0.0) -> Iterator[Path]:
+    """Hold the exclusive reindex lock for ``live``; ``ReindexBusy`` after ``wait`` seconds.
+
+    Anything that writes the live cache (a reindex's final swap, ``reflect add``)
+    must hold this, or one of them silently overwrites the other's work.
+    """
     live = Path(live)
     live.parent.mkdir(parents=True, exist_ok=True)
-    with open(live.with_name(live.name + ".reindex.lock"), "a+") as lock_handle:
+    deadline = None
+    with open(live.with_name(live.name + ".reindex.lock"), "a+") as handle:
+        while True:
+            try:
+                _filelock.lock(handle, blocking=False)
+                break
+            except (BlockingIOError, OSError):
+                now = time.monotonic()
+                deadline = now + wait if deadline is None else deadline
+                if now >= deadline:
+                    raise ReindexBusy(str(live)) from None
+                time.sleep(0.1)
         try:
-            _filelock.lock(lock_handle, blocking=False)
-        except (BlockingIOError, OSError):
-            raise ReindexBusy(str(live)) from None
-        try:
-            return _run_locked(
-                live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
-                force, max(1, int(batch_size)), max_seconds, log,
-            )
+            yield live
         finally:
-            _filelock.unlock(lock_handle)
+            _filelock.unlock(handle)
 
 
 def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,

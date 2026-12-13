@@ -24,6 +24,7 @@ from rich.panel import Panel
 
 from reflect_kb import __version__
 from reflect_kb import okf
+from reflect_kb.cli import reindex_job
 from reflect_kb.metrics import write_metric
 from reflect_kb import errors as _err
 
@@ -141,6 +142,9 @@ def iter_documents():
 
 def get_all_documents() -> List[Dict[str, Any]]:
     return list(iter_documents())
+
+
+ADD_LOCK_WAIT_S = 10.0  # how long `add` waits on a running reindex before deferring to it
 
 
 def _get_graph_engine():
@@ -523,12 +527,21 @@ def add(file_path: str, entities: Optional[str], force: bool):
         except Exception as e:
             console.print(f"[yellow]Warning: Auto-extraction failed: {e}[/yellow]")
 
-    # Insert into graph
+    # Insert into graph. The reindex lock keeps a concurrent reindex's final
+    # swap from replacing the cache under us and dropping this doc; if a
+    # reindex holds it past the wait, the doc is already saved and that run
+    # (or the next incremental one) indexes it.
     try:
-        engine = _get_graph_engine()
-        with console.status("[bold green]Indexing document..."):
-            engine.insert_document(content, entities_formatted=entities_formatted)
+        with reindex_job.reindex_lock(repo / CACHE_DIR, wait=ADD_LOCK_WAIT_S):
+            engine = _get_graph_engine()
+            with console.status("[bold green]Indexing document..."):
+                engine.insert_document(content, entities_formatted=entities_formatted)
         console.print(f"[green]Indexed into graph[/green]")
+    except reindex_job.ReindexBusy:
+        console.print(
+            "[yellow]A reindex is running; document saved, it will be indexed "
+            "by that run or the next 'reflect reindex'.[/yellow]"
+        )
     except Exception as e:
         console.print(f"[yellow]Warning: Graph indexing failed: {e}[/yellow]")
         console.print("[dim]Document saved. Run 'learnings reindex' to retry.[/dim]")
@@ -638,7 +651,6 @@ def reindex(force: bool, batch_size: Optional[int] = None, max_seconds: Optional
         learnings reindex --force
         learnings reindex --max-seconds 240
     """
-    from reflect_kb.cli import reindex_job
     from reflect_kb.cli.graph_engine import LearningsGraphEngine
 
     repo = get_repo_path()

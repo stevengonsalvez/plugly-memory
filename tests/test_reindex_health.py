@@ -480,6 +480,60 @@ def test_concurrent_reindex_is_refused(tmp_path):
             reindex(live, make_docs(2))
 
 
+# ── `reflect add` must not race a reindex swap ──────────────────────────────
+
+def _add_env(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from reflect_kb.cli import learnings_cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(tmp_path / ".learnings"))
+    monkeypatch.setattr(learnings_cli, "_sync_qmd", lambda: None)
+    note = tmp_path / "note.md"
+    note.write_text("---\ntitle: T\ncategory: patterns\nkey_insight: k\n---\n\nbody\n")
+    calls = {}
+
+    class Engine:
+        def insert_document(self, content, entities_formatted=None):
+            with open(tmp_path / ".learnings" / "nano_graphrag_cache.reindex.lock", "a+") as probe:
+                try:
+                    _filelock.lock(probe, blocking=False)
+                    calls["lock_held_during_insert"] = False
+                except (BlockingIOError, OSError):
+                    calls["lock_held_during_insert"] = True
+
+    monkeypatch.setattr(learnings_cli, "_get_graph_engine", lambda: Engine())
+    run = lambda: CliRunner().invoke(learnings_cli.cli, ["add", str(note), "--force"])
+    return learnings_cli, run, calls
+
+
+def test_add_indexes_while_holding_the_reindex_lock(tmp_path, monkeypatch):
+    _, run, calls = _add_env(tmp_path, monkeypatch)
+
+    result = run()
+
+    assert result.exit_code == 0, result.output
+    assert calls == {"lock_held_during_insert": True}
+    assert "Indexed into graph" in result.output
+
+
+def test_add_defers_to_a_running_reindex_instead_of_writing_live(tmp_path, monkeypatch):
+    learnings_cli, run, calls = _add_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(learnings_cli, "ADD_LOCK_WAIT_S", 0.2)
+    cache = tmp_path / ".learnings" / "nano_graphrag_cache"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(cache.with_name(cache.name + ".reindex.lock"), "a+") as held:
+        _filelock.lock(held)                      # a reindex is running
+        result = run()
+
+    assert result.exit_code == 0, result.output
+    assert calls == {}                            # live cache untouched
+    assert "document saved" in result.output
+    assert list((tmp_path / ".learnings" / "documents").glob("*.md"))   # doc is on disk for reindex
+
+
 # ── device policy ───────────────────────────────────────────────────────────
 
 def test_macos_defaults_to_cpu(monkeypatch):
