@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -1139,3 +1140,79 @@ def test_idle_timeout_exits(tmp_path, monkeypatch):
         time.sleep(0.5)
     assert not sp.exists(), "daemon did not idle out and unlink its socket"
     assert model_daemon._request({"op": "ping"}, timeout=1.0) is None
+
+
+# ---------------------------------------------------------------------------
+# mps abort + crash visibility (no real models)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def fake_st(monkeypatch, tmp_path):
+    """Stand-in sentence_transformers that records the device each loader
+    passes. No torch, no downloads."""
+    import types
+
+    seen: dict = {}
+
+    class _Model:
+        def __init__(self, name, **kw):
+            seen.setdefault("calls", []).append((type(self).__name__, kw.get("device")))
+
+    class SentenceTransformer(_Model):
+        pass
+
+    class CrossEncoder(_Model):
+        pass
+
+    mod = types.ModuleType("sentence_transformers")
+    mod.SentenceTransformer = SentenceTransformer
+    mod.CrossEncoder = CrossEncoder
+    monkeypatch.setitem(sys.modules, "sentence_transformers", mod)
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    return seen
+
+
+@pytest.mark.parametrize("how", ["env-mps", "darwin"])
+def test_daemon_loaders_never_pick_mps(fake_st, monkeypatch, how):
+    """The daemon encodes on a worker thread, where Metal aborts the process
+    (rc 134, NSInvalidArgumentException in _mps_linear). Both loaders must
+    pass the cpu device the helper reports for threaded-mps."""
+    from reflect_kb import device
+
+    if how == "env-mps":
+        monkeypatch.setenv("REFLECT_EMBED_DEVICE", "mps")
+    else:
+        monkeypatch.delenv("REFLECT_EMBED_DEVICE", raising=False)
+        monkeypatch.setattr(device.sys, "platform", "darwin")
+    srv = model_daemon._Server()
+    srv._load_embedder()
+    srv._load_reranker()
+    assert fake_st["calls"] == [
+        ("SentenceTransformer", "cpu"),
+        ("CrossEncoder", "cpu"),
+    ]
+
+
+class _LogWritingSpawner(_FakeSpawner):
+    """Fake Popen whose 'child' writes to whatever stderr it was handed."""
+
+    def __call__(self, args, **kw):
+        err = kw["stderr"]
+        assert err != subprocess.DEVNULL, "daemon stderr is discarded"
+        os.write(err, b"Abort trap: 6 boom\n")
+        return super().__call__(args, **kw)
+
+
+def test_daemon_stderr_lands_in_private_bounded_log(serve_env, monkeypatch):
+    log = model_daemon._runtime_path(".log")
+    log.write_bytes(b"x" * (model_daemon._LOG_MAX_BYTES + 1))  # stale, oversized
+    fake = _LogWritingSpawner()
+    monkeypatch.setattr(model_daemon.subprocess, "Popen", fake)
+    monkeypatch.setattr(model_daemon, "_SPAWN_HANDOFF_S", 0.3)
+    try:
+        model_daemon._spawn_daemon(time.monotonic() + 1.0)
+    finally:
+        fake.close()
+    assert log.read_bytes() == b"Abort trap: 6 boom\n"  # truncated, then written
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600

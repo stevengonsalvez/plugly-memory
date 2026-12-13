@@ -94,6 +94,7 @@ import time
 from pathlib import Path
 from typing import Optional, Sequence
 
+from reflect_kb.device import embedding_device
 from reflect_kb.identity import getenv
 
 # Model names are read from the env ONCE, here. The embedding model is
@@ -395,6 +396,35 @@ def _await_ack(read_fd: int, proc, timeout: float) -> bool:
     return False
 
 
+# The daemon's stderr is kept (not DEVNULL) so a crash is diagnosable; it is
+# truncated at spawn once past this size, so it cannot grow without bound.
+_LOG_MAX_BYTES = 64 * 1024
+
+
+def _open_daemon_log() -> int:
+    """fd of the daemon's private (0600) stderr log in the runtime dir, or
+    DEVNULL when it cannot be opened safely."""
+    try:
+        fd = os.open(
+            _runtime_path(".log"),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError:
+        return subprocess.DEVNULL
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError("unsafe daemon log")
+        os.fchmod(fd, 0o600)  # a pre-existing file keeps its old mode otherwise
+        if st.st_size > _LOG_MAX_BYTES:
+            os.ftruncate(fd, 0)
+        return fd
+    except OSError:
+        os.close(fd)
+        return subprocess.DEVNULL
+
+
 def _spawn_daemon(deadline: float) -> bool:
     """Start one daemon under the spawn lock. True when a daemon owns (or is
     taking) the daemon lock afterwards; False when the child failed.
@@ -420,6 +450,7 @@ def _spawn_daemon(deadline: float) -> bool:
         if _connectable(deadline) or _daemon_running():
             return True  # another client got there first
         read_fd, write_fd = os.pipe()
+        log_fd = _open_daemon_log()
         try:
             try:
                 proc = subprocess.Popen(
@@ -435,12 +466,14 @@ def _spawn_daemon(deadline: float) -> bool:
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=log_fd,
                     pass_fds=(write_fd,),
                     start_new_session=True,  # detach: survives this CLI's exit
                 )
             finally:
                 os.close(write_fd)  # the child keeps its copy: EOF = child gone
+                if log_fd != subprocess.DEVNULL:
+                    os.close(log_fd)
             # The child gets the handoff window or what is left of the budget.
             return _await_ack(read_fd, proc, min(_SPAWN_HANDOFF_S, deadline - time.monotonic()))
         finally:
@@ -585,7 +618,10 @@ class _Server:
             try:
                 from sentence_transformers import SentenceTransformer
 
-                self._embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+                # encode runs on the request worker thread: mps would abort.
+                self._embedder = SentenceTransformer(
+                    EMBEDDING_MODEL_NAME, device=embedding_device()
+                )
             finally:
                 release_singleflight()
         return self._embedder
