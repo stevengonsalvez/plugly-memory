@@ -15,10 +15,14 @@ claude sessions → OOM. This module fixes that:
   is a pure optimization, never a blocker.
 
 All runtime files live in a per-user 0700 directory (``reflect-md-<uid>``
-under TMPDIR, or /tmp when the socket path would be too long): it is
-created owner-only, and a directory that is not ours, not 0700 or a
-symlink disables the daemon. A client also checks the listener's peer uid
-before trusting a socket. Liveness is judged by the daemon lock, never by
+under TMPDIR, or /tmp when the socket path would be too long, or TMPDIR
+could be renamed over by another user). The directory must be exactly
+0700 and ours, and no ancestor may be replaceable by another user
+(group/other-writable without the sticky bit); lock files open with
+O_NOFOLLOW and are checked on the opened fd. Anything else disables the
+daemon. A client only trusts a listener whose peer uid it could read and
+found to be its own: a failed lookup rejects, and platforms with no
+lookup (anything but Linux and macOS) run in-process. Liveness is judged by the daemon lock, never by
 response latency: the
 server is serial, so a request issued during a cold model load waits its
 turn (a busy daemon must NOT be mistaken for a dead one and replaced).
@@ -41,12 +45,14 @@ The daemon exits when its socket path stops resolving to the inode it
 bound (orphan; only on confirmed path loss or an inode mismatch, never on
 a stat() error) or after the idle timeout, both decided by a watchdog
 thread so a stuck handler can't keep it alive. Request admission and the
-idle decision share one mutex, so a request is either admitted before the
-decision (and then protects the daemon) or refused after it (the client
-sees a dropped connection and retries). The watchdog never kills an
-admitted request. A request that outlives 10x the idle limit gets a
-"deadline exceeded" reply, admission closes and serve() returns; the
-client falls back in-process.
+exit decision share one mutex, so a request is either admitted before the
+decision or refused after it (the client sees a dropped connection and
+retries). The watchdog never kills an admitted request: an orphaned
+daemon with one in flight closes admission and drains (serve() returns
+once the request has its reply). A request that outlives the client's own
+timeout (REFLECT_DAEMON_TIMEOUT) gets a "deadline exceeded" reply and the
+daemon stops, whether or not the reply could be written; the client falls
+back in-process.
 
 If flock is unavailable (ENOLCK on NFS/FUSE TMPDIR, an unwritable TMPDIR)
 there is no safe singleton: the daemon refuses to start and clients run
@@ -105,7 +111,6 @@ _CONNECT_TIMEOUT_S = 2.0  # connect() to a bound socket is instant unless its ba
 _WATCH_INTERVAL_S = 1.0  # daemon watchdog: orphan + idle check period
 _SPAWN_HANDOFF_S = 5.0  # a spawned child gets this long to acknowledge it owns the daemon lock
 _MAX_SPAWNS = 2  # one _ensure_daemon() call starts at most this many daemons
-_BUSY_CAP_FACTOR = 10  # a request may run this many idle limits before it gets a deadline reply
 _MAX_SOCK_PATH = 100  # bytes; AF_UNIX sun_path is 104 (macOS) / 108 (Linux) incl. NUL
 _PROTO = "v2"  # bump when the wire protocol or runtime-file layout changes
 _RETRY_AFTER_S = 60.0  # client retries the daemon this long after a failed spawn/wait
@@ -137,38 +142,83 @@ def _key() -> str:
 
 def _private_dir(d: Path) -> None:
     """Create ``d`` owner-only, or verify an existing one is ours. OSError if
-    it is a symlink, not a directory, owned by someone else, or group/other
-    accessible: a directory another user can write would let them plant a
-    socket or hold our locks."""
+    it is a symlink, not a directory, owned by someone else or not exactly
+    0700. Checked on an fd opened with O_NOFOLLOW."""
     try:
         os.mkdir(d, 0o700)
     except FileExistsError:
         pass
-    st = os.lstat(d)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
         raise PermissionError(f"unsafe model daemon runtime dir: {d}")
 
 
-def _runtime_path(suffix: str, versioned: bool = True) -> Path:
-    """A runtime file. Socket and daemon/spawn locks (versioned) live in a
-    per-user 0700 directory in TMPDIR, falling back to /tmp when the path
-    would pass AF_UNIX's sun_path limit (macOS ~104 BYTES, not characters).
-    TMPDIR is part of the key, so the fallback stays collision-free. Raises
-    OSError when no safe location exists: callers then run in-process.
+def _replace_proof(path: Path) -> bool:
+    """True when no other user can rename or replace ``path`` or any ancestor:
+    each is owned by us or root and is not group/other-writable, or is
+    sticky. Otherwise a check on the runtime dir could be raced (swap in a
+    symlink after the check, before a later open)."""
+    real = Path(os.path.realpath(path))
+    for q in (real, *real.parents):
+        try:
+            st = os.lstat(q)
+        except OSError:
+            return False
+        if st.st_uid not in (0, os.getuid()):
+            return False
+        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return False
+    return True
 
-    Versioned names keep pre-lock daemons and clients (unversioned names)
-    off this code's socket. The single-flight load lock stays unversioned,
-    in TMPDIR: it caps RAM across every version."""
-    tmpdir = Path(os.environ.get("TMPDIR", "/tmp"))
-    if not versioned:
-        return tmpdir / f"reflect-md-{_key()}{suffix}"
-    name = f"reflect-md-{_key()}-{_PROTO}{suffix}"
-    for base in (tmpdir, Path("/tmp")):
+
+def _runtime_dir() -> Path:
+    """The per-user 0700 runtime directory, chosen ONCE for every file (by the
+    socket's path, the one with a length limit): TMPDIR, else /tmp when the
+    socket path would pass AF_UNIX's sun_path limit (macOS ~104 BYTES, not
+    characters) or TMPDIR could be replaced under us. TMPDIR is part of the
+    key, so the fallback stays collision-free. Raises OSError when no safe
+    location exists: callers then run in-process."""
+    sock_name = f"reflect-md-{_key()}-{_PROTO}.sock"
+    for base in (Path(os.environ.get("TMPDIR", "/tmp")), Path("/tmp")):
         d = base / f"reflect-md-{os.getuid()}"
-        if len(os.fsencode(d / name)) <= _MAX_SOCK_PATH:
+        if len(os.fsencode(d / sock_name)) <= _MAX_SOCK_PATH and _replace_proof(base):
             _private_dir(d)
-            return d / name
-    raise OSError("model daemon runtime path too long")
+            return d
+    raise OSError("no safe runtime directory for the model daemon")
+
+
+def _runtime_path(suffix: str, versioned: bool = True) -> Path:
+    """A runtime file. Socket and daemon/spawn locks (versioned) live in the
+    private runtime dir; the names keep pre-lock daemons and clients
+    (unversioned names) off this code's socket.
+
+    The single-flight load lock caps RAM across EVERY version, so it keeps
+    the legacy name and legacy path choice exactly (TMPDIR, else /tmp past
+    100 characters): a mixed-version host must agree on one lock."""
+    if versioned:
+        return _runtime_dir() / f"reflect-md-{_key()}-{_PROTO}{suffix}"
+    candidate = Path(os.environ.get("TMPDIR", "/tmp")) / f"reflect-md-{_key()}{suffix}"
+    if len(str(candidate)) > 100:
+        candidate = Path("/tmp") / f"reflect-md-{_key()}{suffix}"
+    return candidate
+
+
+def _open_lock(path: Path):
+    """Open (creating, never truncating) a lock file without following a
+    symlink, and verify the opened fd is a regular file that is ours."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"unsafe lock file: {path}")
+        return os.fdopen(fd, "r+")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def socket_path() -> Path:
@@ -200,7 +250,7 @@ def acquire_singleflight(timeout: Optional[float] = None) -> bool:
     try:
         import fcntl
 
-        fd = open(_runtime_path(".lock", versioned=False), "w")
+        fd = _open_lock(_runtime_path(".lock", versioned=False))
         if timeout is None:
             fcntl.flock(fd, fcntl.LOCK_EX)  # blocks; released on process exit
         else:
@@ -243,7 +293,7 @@ def release_singleflight() -> None:
 
 def _client_enabled() -> bool:
     return (
-        os.name == "posix"
+        sys.platform.startswith(("linux", "darwin"))  # peer uid must be readable
         and not _DAEMON_DISABLED
         and time.monotonic() >= _CLIENT_RETRY_AT
         and getenv("REFLECT_NO_DAEMON") != "1"
@@ -252,12 +302,12 @@ def _client_enabled() -> bool:
 
 def _peer_uid(sock: socket.socket) -> Optional[int]:
     """uid of the process at the other end of a connected unix socket, or
-    None where the platform gives no way to ask (then the 0700 runtime
-    directory is the only guard)."""
+    None when it cannot be read (unsupported platform, failed query)."""
     try:
         if sys.platform.startswith("linux"):
+            # struct ucred { pid_t pid (signed); uid_t uid; gid_t gid } (unsigned)
             _, uid, _ = struct.unpack(
-                "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                "iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
             )
             return uid
         if sys.platform == "darwin":
@@ -270,8 +320,9 @@ def _peer_uid(sock: socket.socket) -> Optional[int]:
 
 
 def _trusted_peer(sock: socket.socket) -> bool:
+    """Fails closed: an unreadable peer uid is not trusted."""
     uid = _peer_uid(sock)
-    return uid is None or uid == os.getuid()
+    return uid is not None and uid == os.getuid()
 
 
 def _request(payload: dict, timeout: float) -> Optional[dict]:
@@ -295,10 +346,15 @@ def _request(payload: dict, timeout: float) -> Optional[dict]:
         return None
 
 
-def _connectable() -> bool:
+def _connectable(deadline: Optional[float] = None) -> bool:
+    """True when a trusted listener accepts. ``deadline`` (monotonic) caps the
+    connect wait so a probe cannot overrun the caller's startup budget."""
+    timeout = _CONNECT_TIMEOUT_S
+    if deadline is not None:
+        timeout = min(timeout, max(deadline - time.monotonic(), 0.01))
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(_CONNECT_TIMEOUT_S)
+            sock.settimeout(timeout)
             sock.connect(str(socket_path()))
             return _trusted_peer(sock)
     except Exception:
@@ -309,7 +365,7 @@ def _daemon_running() -> bool:
     """True while a daemon holds the per-key daemon lock (busy is not dead)."""
     import fcntl
 
-    with open(_runtime_path(".daemonlock"), "a") as fd:
+    with _open_lock(_runtime_path(".daemonlock")) as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -317,16 +373,16 @@ def _daemon_running() -> bool:
         return False  # closing fd releases our probe lock
 
 
-def _await_ack(read_fd: int, proc) -> bool:
+def _await_ack(read_fd: int, proc, timeout: float) -> bool:
     """Wait for the spawned child to report it owns the daemon lock. A child
     that exits without reporting lost the lock to another daemon (or died);
     one that stays silent past the handoff window is killed and reaped."""
-    ready, _, _ = select.select([read_fd], [], [], _SPAWN_HANDOFF_S)
+    ready, _, _ = select.select([read_fd], [], [], max(timeout, 0.0))
     if ready and os.read(read_fd, 1) == b"1":
         return True
     if ready:  # EOF: the child is exiting
         try:
-            proc.wait(timeout=_SPAWN_HANDOFF_S)
+            proc.wait(timeout=max(timeout, 0.1))
             return proc.returncode == 0  # clean exit = another daemon owns the lock
         except subprocess.TimeoutExpired:
             pass
@@ -346,16 +402,18 @@ def _spawn_daemon(deadline: float) -> bool:
     is bounded by the caller's startup ``deadline``: False when it passes."""
     import fcntl
 
-    with open(_runtime_path(".spawnlock"), "w") as lock_fd:
+    with _open_lock(_runtime_path(".spawnlock")) as lock_fd:
         while True:
+            if time.monotonic() >= deadline:  # checked BEFORE every attempt
+                return False
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    return False
                 time.sleep(0.05)
-        if _connectable() or _daemon_running():
+        if time.monotonic() >= deadline:
+            return False  # got the lock after the budget ran out
+        if _connectable(deadline) or _daemon_running():
             return True  # another client got there first
         read_fd, write_fd = os.pipe()
         try:
@@ -379,7 +437,8 @@ def _spawn_daemon(deadline: float) -> bool:
                 )
             finally:
                 os.close(write_fd)  # the child keeps its copy: EOF = child gone
-            return _await_ack(read_fd, proc)
+            # The child gets the handoff window or what is left of the budget.
+            return _await_ack(read_fd, proc, min(_SPAWN_HANDOFF_S, deadline - time.monotonic()))
         finally:
             os.close(read_fd)
 
@@ -400,7 +459,7 @@ def _ensure_daemon() -> bool:
     spawns = 0
     try:
         while True:
-            if _connectable():
+            if _connectable(deadline):
                 return True
             if time.monotonic() >= deadline:
                 break
@@ -492,20 +551,23 @@ class _Server:
             self.busy = False
             self.last_used = time.monotonic()
 
-    def decide_exit(self, idle_limit: float, orphan: bool, now: Optional[float] = None) -> bool:
-        """True (and admission closes for good) when the daemon should exit.
-        A request in flight always holds off idle exit: the watchdog never
-        kills an admitted request (a runaway one hits the request deadline
-        in the serving loop instead)."""
+    def decide_exit(
+        self, idle_limit: float, orphan: bool, now: Optional[float] = None
+    ) -> Optional[str]:
+        """Decide whether the daemon leaves; admission closes for good once it
+        does. None: stay. "exit": nothing in flight, the process may end now.
+        "drain": orphaned with a request admitted, which must be allowed to
+        reach its reply (or its deadline) first. Idle exit never happens while
+        a request is in flight, so only an orphan can drain."""
         now = time.monotonic() if now is None else now
         with self.mu:
             if self.closing:
-                return False
+                return None
             idle = idle_limit > 0 and not self.busy and now - self.last_used > idle_limit
             if not (orphan or idle):
-                return False
+                return None
             self.closing = True
-            return True
+            return "drain" if self.busy else "exit"
 
     def shutdown(self) -> None:
         """Stop admitting and release the watchdog (serve() is returning)."""
@@ -567,7 +629,7 @@ def _take_daemon_lock() -> bool:
     import fcntl
 
     try:
-        fd = open(_runtime_path(".daemonlock"), "a")
+        fd = _open_lock(_runtime_path(".daemonlock"))
     except OSError:
         return False
     for _ in range(5):
@@ -637,14 +699,16 @@ def _watchdog(state: _Server, sp: Path, own_ino: int, idle_limit: float) -> None
     idle. Runs off the serving thread so a handler stuck in a model load or
     a stalled client can't keep an unreachable daemon alive.
 
-    Orphan exit deliberately does not wait for an in-flight request: the
-    path no longer reaches this daemon (confirmed, see _is_orphan), so no
-    new client will, and the in-flight client sees a dropped connection and
-    falls back in-proc."""
+    An orphan (path confirmed lost, see _is_orphan) is unreachable for new
+    clients, but a request already admitted keeps its connection: it drains
+    to its reply instead of dying under os._exit."""
     while not state.stop.wait(_WATCH_INTERVAL_S):
-        if state.decide_exit(idle_limit, _is_orphan(sp, own_ino)):
+        verdict = state.decide_exit(idle_limit, _is_orphan(sp, own_ino))
+        if verdict == "exit":
             _unlink_if_owned(sp, own_ino)
             os._exit(0)
+        if verdict == "drain":
+            return  # admission is closed; serve() returns once the request is answered
 
 
 def _ack(ack_fd: Optional[int], owned: bool) -> None:
@@ -704,7 +768,10 @@ def _serve_locked() -> None:
 
     state = _Server()
     idle_limit = _env_float("REFLECT_IDLE_TIMEOUT", 1800.0)
-    deadline = idle_limit * _BUSY_CAP_FACTOR if idle_limit > 0 else None
+    # One deadline for a request: the client's own timeout. Past it the client
+    # has given up, so running on only keeps a second handler off the models.
+    deadline = _env_float("REFLECT_DAEMON_TIMEOUT", 120.0)
+    deadline = deadline if deadline > 0 else None
     watchdog = threading.Thread(
         name="reflect-md-watchdog",
         target=_watchdog,
@@ -723,28 +790,29 @@ def _serve_locked() -> None:
                 with conn, conn.makefile("rwb") as f:
                     conn.settimeout(60.0)
                     line = f.readline()
-                    if not line:
-                        continue  # a liveness probe
-                    if not state.begin():
-                        continue  # idle exit already decided: drop, client retries
-                    try:
+                    # An empty line is a liveness probe; begin() refuses once
+                    # the daemon has decided to leave (client retries).
+                    if line and state.begin():
                         try:
-                            resp = _handle_with_deadline(state, json.loads(line), deadline)
-                        except Exception as e:  # bad request must never kill the daemon
-                            resp = {"ok": False, "error": str(e)}
-                        if resp is None:
-                            # Runaway handler: answer the client, close
-                            # admission and stop serving. Never os._exit.
-                            resp = {"ok": False, "error": "deadline exceeded"}
-                            bye = True
-                        bye = bye or bool(resp.get("bye"))
-                        f.write(json.dumps(resp).encode() + b"\n")
-                        f.flush()
-                    finally:
-                        state.end()
+                            try:
+                                resp = _handle_with_deadline(state, json.loads(line), deadline)
+                            except Exception as e:  # bad request must never kill the daemon
+                                resp = {"ok": False, "error": str(e)}
+                            if resp is None:
+                                # Runaway handler: stop BEFORE any reply I/O, so
+                                # a hung-up client cannot leave admission open
+                                # beside the abandoned handler.
+                                resp = {"ok": False, "error": "deadline exceeded"}
+                                bye = True
+                                state.shutdown()
+                            bye = bye or bool(resp.get("bye"))
+                            f.write(json.dumps(resp).encode() + b"\n")
+                            f.flush()
+                        finally:
+                            state.end()
             except Exception:
-                continue  # client vanished mid-request; keep serving
-            if bye:
+                pass  # client vanished mid-request; keep serving
+            if bye or state.closing:  # shutdown op, deadline, or an orphan drained
                 return
     finally:
         # Stop the watchdog BEFORE unlinking: left running it would see the
