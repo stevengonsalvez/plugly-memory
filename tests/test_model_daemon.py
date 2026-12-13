@@ -24,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 
+import procgroup
 import pytest
 
 from reflect_kb import model_daemon
@@ -171,7 +172,7 @@ def test_busy_daemon_not_replaced(tmp_path, monkeypatch):
 def _spawn_serve(tmp_path, idle: str) -> subprocess.Popen:
     env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": idle}
     env.pop("REFLECT_NO_DAEMON", None)
-    return subprocess.Popen(
+    return procgroup.spawn(
         [sys.executable, "-c", "from reflect_kb.model_daemon import serve; serve()"],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -196,9 +197,7 @@ def serve_env(tmp_path, monkeypatch):
     procs: list[subprocess.Popen] = []
     yield tmp_path, procs
     for p in procs:
-        if p.poll() is None:
-            p.terminate()
-            p.wait(timeout=10)
+        procgroup.reap(p)
 
 
 def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
@@ -309,7 +308,7 @@ def _poll(cond, timeout: float) -> bool:
 def _spawn_script(tmp_path, src: str, idle: str = "120", **extra_env) -> subprocess.Popen:
     env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": idle, **extra_env}
     env.pop("REFLECT_NO_DAEMON", None)
-    return subprocess.Popen(
+    return procgroup.spawn(
         [sys.executable, "-c", src],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -1006,13 +1005,13 @@ def test_singleflight_serializes(tmp_path):
         "print(f'ACQ {time.time():.3f}', flush=True)\n"
         "time.sleep(float(sys.argv[1]))\n"
     )
-    p1 = subprocess.Popen(
+    p1 = procgroup.spawn(
         [sys.executable, "-c", helper, "1.2"], stdout=subprocess.PIPE, text=True
     )
     # Deterministic: wait until p1 REPORTS holding the lock (no fixed sleep —
     # interpreter startup time on a loaded box must not skew the test).
     acq1 = float(p1.stdout.readline().split()[1])
-    p2 = subprocess.Popen(
+    p2 = procgroup.spawn(
         [sys.executable, "-c", helper, "0.0"], stdout=subprocess.PIPE, text=True
     )
     p1.wait(timeout=30)
@@ -1101,7 +1100,7 @@ def test_gate_ram_cap_parallel(isolated_daemon_env):
         "import time; time.sleep(3)\n"  # stay alive for the RSS sample
     )
     procs = [
-        subprocess.Popen(
+        procgroup.spawn(
             [sys.executable, "-c", client_src, str(i)],
             stdout=subprocess.PIPE,
             text=True,

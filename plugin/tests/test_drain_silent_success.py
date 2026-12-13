@@ -18,6 +18,8 @@ import json
 import os
 import shutil
 import subprocess
+
+import procgroup
 from pathlib import Path
 
 import pytest
@@ -83,7 +85,7 @@ class Drain:
         }) + "\n")
 
     def run(self) -> None:
-        subprocess.run(["bash", str(_DRAIN)], timeout=180, capture_output=True, env={
+        procgroup.run(["bash", str(_DRAIN)], timeout=180, capture_output=True, env={
             **os.environ,
             "REFLECT_STATE_DIR": str(self.state),
             "REFLECT_DRAIN_DRY_RUN": "0",

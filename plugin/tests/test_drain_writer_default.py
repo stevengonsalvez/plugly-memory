@@ -18,6 +18,8 @@ import json
 import os
 import shutil
 import subprocess
+
+import procgroup
 from pathlib import Path
 
 import pytest
@@ -85,7 +87,7 @@ def _run(state: Path, stub: Path, transcript: Path, **env_overrides):
     })
     env.pop("REFLECT_DRAIN_WRITER", None)
     env.update({k: str(v) for k, v in env_overrides.items()})
-    subprocess.run(["bash", str(_DRAIN)], env=env, capture_output=True,
+    procgroup.run(["bash", str(_DRAIN)], env=env, capture_output=True,
                    text=True, timeout=180)
     return (state / "drain.log").read_text()
 

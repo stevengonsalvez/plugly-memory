@@ -22,6 +22,8 @@ import json
 import os
 import shutil
 import subprocess
+
+import procgroup
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -122,7 +124,7 @@ def _run(state: Path, stub: Path, **env_overrides) -> subprocess.CompletedProces
         "REFLECT_DRAIN_MAX_RETRIES": "10",
     })
     env.update({k: str(v) for k, v in env_overrides.items()})
-    return subprocess.run(["bash", str(_DRAIN)], env=env, capture_output=True,
+    return procgroup.run(["bash", str(_DRAIN)], env=env, capture_output=True,
                           text=True, timeout=120)
 
 

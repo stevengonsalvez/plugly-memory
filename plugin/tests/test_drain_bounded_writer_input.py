@@ -18,6 +18,8 @@ import json
 import os
 import shutil
 import subprocess
+
+import procgroup
 from pathlib import Path
 
 import pytest
@@ -134,7 +136,7 @@ def _run(state: Path, stub: Path, seen_log: Path, **env_overrides):
         "STUB_SEEN_LOG": str(seen_log),
     })
     env.update({k: str(v) for k, v in env_overrides.items()})
-    return subprocess.run(["bash", str(_DRAIN)], env=env, capture_output=True,
+    return procgroup.run(["bash", str(_DRAIN)], env=env, capture_output=True,
                           text=True, timeout=180)
 
 
