@@ -151,6 +151,131 @@ def test_busy_daemon_not_replaced(tmp_path, monkeypatch):
             pass
 
 
+def _spawn_serve(tmp_path, idle: str) -> subprocess.Popen:
+    env = {**os.environ, "TMPDIR": str(tmp_path), "REFLECT_IDLE_TIMEOUT": idle}
+    env.pop("REFLECT_NO_DAEMON", None)
+    return subprocess.Popen(
+        [sys.executable, "-c", "from reflect_kb.model_daemon import serve; serve()"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _wait_ping(timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if model_daemon._request({"op": "ping"}, timeout=2.0):
+            return
+        time.sleep(0.1)
+    raise AssertionError("daemon never answered ping")
+
+
+@pytest.fixture()
+def serve_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.delenv("REFLECT_NO_DAEMON", raising=False)
+    procs: list[subprocess.Popen] = []
+    yield tmp_path, procs
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+            p.wait(timeout=10)
+
+
+def test_second_daemon_exits_first_keeps_serving(serve_env):
+    """The per-key daemon lock makes serve() a singleton: a second start
+    exits at once and leaves the first one's socket and service intact."""
+    tmp_path, procs = serve_env
+    first = _spawn_serve(tmp_path, "120")
+    procs.append(first)
+    _wait_ping()
+    ino = os.stat(model_daemon.socket_path()).st_ino
+
+    second = _spawn_serve(tmp_path, "120")
+    procs.append(second)
+    assert second.wait(timeout=10) == 0
+
+    assert first.poll() is None
+    assert os.stat(model_daemon.socket_path()).st_ino == ino
+    assert model_daemon._request({"op": "ping"}, timeout=2.0)
+
+
+def test_client_does_not_replace_busy_daemon(serve_env, monkeypatch):
+    """A daemon that holds the lock but can't accept (backlog full: connect()
+    times out) is busy, not dead: the client waits then falls back, without
+    unlinking its socket or spawning a second daemon."""
+    import fcntl
+
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    monkeypatch.setattr(model_daemon, "_SPAWN_WAIT_S", 1.0)
+    monkeypatch.setattr(model_daemon, "_CONNECT_TIMEOUT_S", 0.3)
+    spawned: list = []
+    monkeypatch.setattr(
+        model_daemon.subprocess, "Popen", lambda *a, **k: spawned.append(a)
+    )
+
+    lock = open(model_daemon._runtime_path(".daemonlock"), "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sp = model_daemon.socket_path()
+    busy = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    busy.bind(str(sp))
+    busy.listen(1)  # never accepts
+    fillers = []
+    try:
+        while True:  # fill the backlog until connect() would block
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.setblocking(False)
+            fillers.append(c)
+            try:
+                c.connect(str(sp))
+            except BlockingIOError:
+                break
+        assert not model_daemon._connectable(), "precondition: daemon looks dead"
+        ino = os.stat(sp).st_ino
+
+        assert model_daemon._ensure_daemon() is False  # waited, then fell back
+        assert spawned == [], "client spawned a second daemon over a busy one"
+        assert os.stat(sp).st_ino == ino, "client replaced the busy daemon's socket"
+    finally:
+        for c in fillers:
+            c.close()
+        busy.close()
+        lock.close()
+
+
+def test_orphaned_daemon_exits(serve_env):
+    """A daemon whose socket path was unlinked (unreachable) exits on its
+    own, even with idle-exit disabled."""
+    tmp_path, procs = serve_env
+    d = _spawn_serve(tmp_path, "0")
+    procs.append(d)
+    _wait_ping()
+    model_daemon.socket_path().unlink()
+    assert d.wait(timeout=15) == 0
+
+
+@pytest.mark.parametrize("stalled_client", [False, True])
+def test_idle_exit_fires_without_traffic(serve_env, stalled_client):
+    """Idle exit needs no accept() activity: it fires with no traffic, and
+    even while the serving thread is stuck on a client that sent nothing."""
+    tmp_path, procs = serve_env
+    d = _spawn_serve(tmp_path, "2")
+    procs.append(d)
+    _wait_ping()
+    stall = None
+    if stalled_client:
+        stall = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stall.connect(str(model_daemon.socket_path()))  # no request line sent
+    try:
+        assert d.wait(timeout=20) == 0
+    finally:
+        if stall:
+            stall.close()
+    assert not model_daemon.socket_path().exists()
+
+
 def test_singleflight_serializes(tmp_path):
     """Two processes taking the lock run one-after-another, not overlapped."""
     helper = (
