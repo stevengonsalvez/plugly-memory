@@ -12,16 +12,16 @@ build-backend = "hatchling.build"
 # (tests/test_distribution_bridge.py enforces it).
 [project]
 name = "reflect-kb"
-version = "0.4.0"
+version = "0.4.1"
 description = "Transitional name for plugly-memory: installs it, ships no files of its own"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-dependencies = ["plugly-memory==0.4.0"]
+dependencies = ["plugly-memory==0.4.1"]
 
 [project.optional-dependencies]
-graph = ["plugly-memory[graph]==0.4.0"]
-postgres = ["plugly-memory[postgres]==0.4.0"]
-dev = ["plugly-memory[dev]==0.4.0"]
+graph = ["plugly-memory[graph]==0.4.1"]
+postgres = ["plugly-memory[postgres]==0.4.1"]
+dev = ["plugly-memory[dev]==0.4.1"]
 
 [tool.hatch.build.targets.wheel]
 bypass-selection = true

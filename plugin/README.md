@@ -377,7 +377,7 @@ uv tool install --force --upgrade --torch-backend cpu \
 ## Verify it's working
 
 ```bash
-# Should list plugly-memory@plugly-memory, version 6.0.0
+# Should list plugly-memory@plugly-memory, version 6.0.1
 claude plugin list
 
 # Should print pending reflections, KB stats, sidecar coverage
