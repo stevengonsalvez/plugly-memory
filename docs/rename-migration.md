@@ -219,30 +219,40 @@ A version-pinned `PLUGIN_ROOT` breaks on every plugin update: the old version
 directory goes away and the job exits 127 (a legacy maintenance job pinned to an old
 version was found doing exactly this). Render `PLUGIN_ROOT` through a stable path
 instead, here a symlink you repoint after each plugin update (alternatively, resolve
-the newest version directory at job start):
+the newest version directory at job start). Choose the newest by version sort, not
+mtime:
 
 ```bash
 PLUGIN_ROOT="$HOME/.plugly-memory/plugin-root"
-latest=$(ls -td ~/.claude/plugins/cache/plugly-memory/plugly-memory/*/ | head -1)
+latest=$(ls -d ~/.claude/plugins/cache/plugly-memory/plugly-memory/*/ | sort -V | tail -1)
 mkdir -p "$(dirname "$PLUGIN_ROOT")" && ln -sfn "${latest%/}" "$PLUGIN_ROOT"
 ```
 
-Then retire the old labels and load the new ones. `bootout` stops a job and
-`disable` stops it reloading at login; both ignore a label that is not loaded. Run
-this only after the plugin install in step 5 succeeded:
+Then replace only the jobs this machine actually ran. For each old label that exists
+(its plist is in `~/Library/LaunchAgents`, or `launchctl print` finds it), `bootout`
+and `disable` the old label so it does not reload at login, move its plist out of
+`LaunchAgents` (the copy is kept), then render and `bootstrap` the matching
+`com.plugly-memory.<name>` only. Never load a canonical job whose legacy twin was not
+in use: that would switch on jobs (`synthesis`, `idle`, `forget`) the operator never
+ran. Run this only after the plugin install in step 5 succeeded:
 
 ```bash
-uid=$(id -u)
+uid=$(id -u); la=~/Library/LaunchAgents; bak=~/.plugly-memory/launchd-legacy
+mkdir -p "$bak"
 for n in drain forget idle maintenance synthesis; do
-  launchctl bootout "gui/$uid/com.reflect.$n" 2>/dev/null
-  launchctl disable "gui/$uid/com.reflect.$n"
-done
-for n in drain forget idle maintenance synthesis; do
-  sed "s|{{PLUGIN_ROOT}}|$PLUGIN_ROOT|g" "$PLUGIN_ROOT/launchd/com.plugly-memory.$n.plist" \
-    > ~/Library/LaunchAgents/com.plugly-memory.$n.plist
-  launchctl bootstrap "gui/$uid" ~/Library/LaunchAgents/com.plugly-memory.$n.plist
+  if [ -f "$la/com.reflect.$n.plist" ] || launchctl print "gui/$uid/com.reflect.$n" >/dev/null 2>&1; then
+    launchctl bootout "gui/$uid/com.reflect.$n" 2>/dev/null
+    launchctl disable "gui/$uid/com.reflect.$n"
+    if [ -f "$la/com.reflect.$n.plist" ]; then mv "$la/com.reflect.$n.plist" "$bak/"; fi
+    sed "s|{{PLUGIN_ROOT}}|$PLUGIN_ROOT|g" "$PLUGIN_ROOT/launchd/com.plugly-memory.$n.plist" \
+      > "$la/com.plugly-memory.$n.plist"
+    launchctl bootstrap "gui/$uid" "$la/com.plugly-memory.$n.plist"
+  fi
 done
 ```
+
+To roll back a job, `bootout` the new label, move its plist from `$bak` back to
+`LaunchAgents`, then `launchctl enable` and `bootstrap` the old label.
 
 After a plugin update, rerun the three `PLUGIN_ROOT` lines; the rendered plists do not
 change. Check with `launchctl print gui/$uid/com.plugly-memory.maintenance`.
