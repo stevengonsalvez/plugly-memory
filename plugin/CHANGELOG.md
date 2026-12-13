@@ -79,8 +79,8 @@ rewritten in place.
   cpu (`embedding_device()`, also used by the in-process cross-encoder
   reranker and the graph embedder); other platforms are unchanged (CUDA when
   present). The daemon's stderr goes to a private log in its runtime dir
-  instead of `/dev/null`, capped at 64 KiB: cut back at spawn, and the daemon
-  stops writing at the cap while running.
+  instead of `/dev/null`; the log is bounded at spawn (truncated to empty when
+  it is past 64 KiB as the next daemon starts), not while the daemon runs.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now

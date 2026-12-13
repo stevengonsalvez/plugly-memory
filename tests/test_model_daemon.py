@@ -1236,9 +1236,12 @@ def test_daemon_stderr_lands_in_private_bounded_log(serve_env, monkeypatch):
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
 
-# ---- daemon log: safe open, bytes capped while running ----------------------
+# ---- daemon log: safe open (POSIX: dir_fd, O_NOFOLLOW, hard links, FIFOs) ----
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file semantics")
 
 
+@posix_only
 def test_log_with_a_second_hard_link_is_refused(serve_env):
     log = model_daemon._runtime_path(".log")
     other = log.parent / "elsewhere"
@@ -1250,14 +1253,24 @@ def test_log_with_a_second_hard_link_is_refused(serve_env):
     assert stat.S_IMODE(other.stat().st_mode) == 0o644  # not chmodded
 
 
+@posix_only
 def test_log_that_is_a_fifo_is_refused_without_blocking(serve_env):
+    """Run in a subprocess with a timeout: a regression that opens the FIFO
+    blocking would hang forever, and must fail this test instead of the run."""
     log = model_daemon._runtime_path(".log")
     os.mkfifo(log)
-    start = time.monotonic()
-    assert model_daemon._open_daemon_log() == subprocess.DEVNULL
-    assert time.monotonic() - start < 2.0
+    src = (
+        "import subprocess\n"
+        "from reflect_kb import model_daemon\n"
+        "print(model_daemon._open_daemon_log() == subprocess.DEVNULL)\n"
+    )
+    done = procgroup.run(
+        [sys.executable, "-c", src], capture_output=True, text=True, timeout=20, check=False
+    )
+    assert done.stdout.strip() == "True", done.stderr
 
 
+@posix_only
 def test_log_that_is_a_symlink_is_refused(serve_env):
     log = model_daemon._runtime_path(".log")
     target = log.parent / "target"
@@ -1265,29 +1278,3 @@ def test_log_that_is_a_symlink_is_refused(serve_env):
     log.symlink_to(target)
     assert model_daemon._open_daemon_log() == subprocess.DEVNULL
     assert target.read_bytes() == b"keep"
-
-
-def test_stderr_writer_stops_at_the_cap_and_keeps_draining(tmp_path):
-    """One writer pushing far past 64 KiB leaves the log at exactly the cap and
-    is never blocked by the pipe filling up."""
-    log = tmp_path / "daemon.log"
-    src = (
-        "import os, sys\n"
-        "from reflect_kb import model_daemon\n"
-        "t = model_daemon._cap_stderr()\n"
-        "assert t is not None\n"
-        "sys.stderr.write('a' * 300000)\n"  # one writer, >4x the cap
-        "sys.stderr.flush()\n"
-        "os.write(2, b'b' * 100000)\n"
-        "os.close(2)\n"
-        "t.join(timeout=20)\n"
-        "assert not t.is_alive()\n"
-    )
-    with open(log, "ab") as f:
-        done = procgroup.run(
-            [sys.executable, "-c", src], stderr=f, timeout=60, check=False,
-            capture_output=False,
-        )
-    assert done.returncode == 0
-    assert log.stat().st_size == model_daemon._LOG_MAX_BYTES == 65536
-    assert set(log.read_bytes()) == {ord("a")}  # the first bytes, not the last

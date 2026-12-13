@@ -80,7 +80,6 @@ Env knobs:
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import os
@@ -397,15 +396,17 @@ def _await_ack(read_fd: int, proc, timeout: float) -> bool:
     return False
 
 
-# The daemon's stderr is kept (not DEVNULL) so a crash is diagnosable. The log
-# is cut back at spawn once past this size, and the daemon's own writer
-# (``_cap_stderr``) stops adding bytes at it, so it cannot grow without bound.
+# The daemon's stderr is kept (not DEVNULL) so a crash is diagnosable. The cap
+# is applied at spawn only: a log past this size is truncated when the next
+# daemon starts. One daemon run can therefore write more than this, but it is
+# one daemon per host, idle-exiting, so the file cannot grow without bound.
 _LOG_MAX_BYTES = 64 * 1024
 
 
 def _open_daemon_log() -> int:
     """fd of the daemon's private (0600) stderr log in the runtime dir, or
-    DEVNULL when it cannot be opened safely.
+    DEVNULL when it cannot be opened safely. A log past ``_LOG_MAX_BYTES`` is
+    truncated here, at spawn; the bound is not enforced while the daemon runs.
 
     Opened relative to the verified private directory, without following a
     symlink and without blocking on a FIFO, and only used when it is a
@@ -439,57 +440,6 @@ def _open_daemon_log() -> int:
     except OSError:
         os.close(fd)
         return subprocess.DEVNULL
-
-
-def _cap_stderr(limit: int = _LOG_MAX_BYTES) -> Optional[threading.Thread]:
-    """Bound the bytes this process adds to its stderr log.
-
-    Only when fd 2 is a regular file (the daemon's log): fd 2 is re-pointed at
-    a pipe, and a thread copies it to the log until the file reaches ``limit``,
-    then keeps draining and drops the rest so writers never block on a full
-    pipe. Returns the thread (it ends at EOF, when fd 2 is closed)."""
-    try:
-        if not stat.S_ISREG(os.fstat(2).st_mode):
-            return None
-        log_fd = os.dup(2)
-        read_fd, write_fd = os.pipe()
-        os.dup2(write_fd, 2)
-        os.close(write_fd)
-    except OSError:
-        return None
-
-    def pump() -> None:
-        with os.fdopen(read_fd, "rb", buffering=0) as src:
-            while True:
-                try:
-                    chunk = src.read(4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                try:
-                    room = limit - os.fstat(log_fd).st_size
-                    if room > 0:
-                        os.write(log_fd, chunk[:room])
-                except OSError:
-                    pass  # keep draining: a stalled pipe would block the daemon
-        os.close(log_fd)
-
-    t = threading.Thread(name="reflect-md-stderr", target=pump, daemon=True)
-    t.start()
-
-    def flush_at_exit() -> None:
-        # A crash traceback is written just before exit: close fd 2 so the
-        # pump sees EOF and copies what is still in the pipe.
-        try:
-            sys.stderr.flush()
-            os.close(2)
-        except (OSError, ValueError):
-            pass
-        t.join(timeout=2.0)
-
-    atexit.register(flush_at_exit)
-    return t
 
 
 def _spawn_daemon(deadline: float) -> bool:
@@ -844,7 +794,6 @@ def serve(ack_fd: Optional[int] = None) -> None:
     # themselves try the daemon first — disable the client in this process
     # or it would deadlock requesting itself while serving serially.
     _DAEMON_DISABLED = True
-    _cap_stderr()
     owned = _take_daemon_lock()
     _ack(ack_fd, owned)
     if not owned:
