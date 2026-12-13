@@ -507,16 +507,18 @@ class KnowledgeBase:
             self._invalidate()
         return {"ok": True, "id": doc_id, "archived": True, "graph_index_stale": True}
 
-    def _interrupted_restore(self, adir: Path, doc_id: str) -> Path:
-        """Archive path of a live note whose restore left its sidecar or marker behind."""
+    def _interrupted_restore(self, adir: Path, doc_id: str) -> Optional[Path]:
+        """Archive path of a live note whose restore left its sidecar or marker
+        behind, or None when the note is live with no archive files left."""
         self._invalidate()  # the failed restore may have moved the note without a reload
         live = self._doc_paths(doc_id)
-        if live is not None:
-            src = adir / live[0].name
-            leftovers = (self._status_marker(adir, src.stem), adir / (src.stem + ".entities.yaml"))
-            if not src.exists() and any(p.exists() for p in leftovers):
-                return src
-        raise MutationError(f"not in archive: {doc_id}")
+        if live is None:
+            raise MutationError(f"not in archive: {doc_id}")
+        src = adir / live[0].name
+        leftovers = (self._status_marker(adir, src.stem), adir / (src.stem + ".entities.yaml"))
+        if src.exists():  # that archived name belongs to another note
+            return None
+        return src if any(p.exists() for p in leftovers) else None
 
     @classmethod
     def _restore_note(cls, src: Path, dst: Path, sidecar: Path, live_sidecar: Path,
@@ -559,6 +561,9 @@ class KnowledgeBase:
                     break
             if src is None:
                 src = self._interrupted_restore(adir, doc_id)
+            if src is None:  # a retry after the last step: nothing left to do
+                return {"ok": True, "id": doc_id, "archived": False,
+                        "already_restored": True, "graph_index_stale": True}
             docs_dir = self._repo / DOCUMENTS_DIR
             docs_dir.mkdir(parents=True, exist_ok=True)
             sidecar = adir / (src.stem + ".entities.yaml")

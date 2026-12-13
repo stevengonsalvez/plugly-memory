@@ -772,6 +772,56 @@ def test_serve_restore_rerun_finishes_after_a_failure_at_any_step(
     assert not list(adir.iterdir())
 
 
+class _Crash(Exception):
+    """A process death: escapes every OSError handler in the code under test."""
+
+
+@pytest.mark.parametrize("note,crash_point", [
+    ("marked", "marker_deleted"),
+    ("observation", "note_moved"),
+])
+def test_serve_restore_retry_succeeds_when_nothing_is_left_in_the_archive(
+        tmp_path, monkeypatch, note, crash_point):
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    kb_root = tmp_path / "kb"
+    (kb_root / "documents").mkdir(parents=True)
+    if note == "marked":
+        doc_id, original = "lrn-legacy-abc123", okf.set_lifecycle_fields(
+            okf.normalize_note(LEGACY_NOTE, actor="a/1"), status="stable")
+    else:
+        doc_id, original = "obs-team-prefers-rg", OBSERVATION
+    live = kb_root / "documents" / f"{doc_id}.md"
+    live.write_text(original)
+    kb = KnowledgeBase(kb_root)
+    kb.archive(doc_id)
+    adir = kb_root / "archived"
+
+    with monkeypatch.context() as m:
+        if crash_point == "marker_deleted":
+            real_unlink = Path.unlink
+
+            def unlink_then_crash(self, missing_ok=False):
+                real_unlink(self, missing_ok)
+                if self.suffix == ".okf-prior-status":
+                    raise _Crash
+
+            m.setattr(Path, "unlink", unlink_then_crash)
+        else:
+            real_move = KnowledgeBase._move_pair
+
+            def move_then_crash(*args):
+                real_move(*args)
+                raise _Crash
+
+            m.setattr(KnowledgeBase, "_move_pair", staticmethod(move_then_crash))
+        with pytest.raises(_Crash):
+            kb.restore(doc_id)
+    assert live.read_text() == original and not list(adir.iterdir())
+
+    assert kb.restore(doc_id)["already_restored"] is True
+    assert live.read_text() == original and not list(adir.iterdir())
+
+
 def _emulate_windows_text_io(monkeypatch):
     """Default text I/O as on Windows: cp1252 locale codec, LF written as CRLF."""
     real_read_text, real_write_text = Path.read_text, Path.write_text
