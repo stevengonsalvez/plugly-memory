@@ -36,7 +36,7 @@ On macOS, the stock `/bin/bash` is 3.2. For the statusline helpers: `brew instal
 
 ```bash
 # 1. Engine: the plugly-memory CLI plus the full GraphRAG stack (CPU torch, skips ~4 GB of CUDA wheels)
-uv tool install --force --upgrade --python 3.13 --torch-backend cpu \
+uv tool install --force --upgrade --python 3.13 --managed-python --torch-backend cpu \
   'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
 
 # 2. Plugin: hooks and skills
@@ -44,32 +44,27 @@ claude plugin marketplace add stevengonsalvez/plugly-memory
 claude plugin install plugly-memory@plugly-memory
 ```
 
-If `uv` rejects `--torch-backend` (uv 0.5.x fails with a usage error), update it (`uv self update`, the flag needs uv 0.6 or newer) or use the env form: `UV_TORCH_BACKEND=cpu uv tool install --force --upgrade --python 3.13 'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'`. On a GPU box that wants CUDA torch, drop the flag.
+This needs uv 0.6 or newer (`uv --version`). If `uv` rejects `--torch-backend` (older versions fail with a usage error), update it (`uv self update`) or use the env form: `UV_TORCH_BACKEND=cpu uv tool install --force --upgrade --python 3.13 --managed-python 'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'`. On a GPU box that wants CUDA torch, drop the flag.
 
 ### Platform notes
 
 Check these before installing, and before uninstalling an older `reflect-kb` ([rename migration](https://github.com/stevengonsalvez/plugly-memory/blob/main/docs/rename-migration.md#platform-install-notes)): if the install fails after the uninstall, the machine has no `reflect` command.
 
-- **Pass `--python 3.13`.** uv's default Python 3.14 has no `gensim` wheel and the build fails. A system Python 3.12 without headers fails building `hnswlib` (`Python.h` not found). `--python 3.13` makes uv use or download its own interpreter.
+- **Pass `--python 3.13 --managed-python`.** uv's default Python 3.14 has no `gensim` wheel and the build fails. `--python 3.13` alone may pick a matching system interpreter, and a system Python without headers fails building `hnswlib` (`Python.h` not found). `--managed-python` makes uv use or download its own interpreter.
 - **macOS Apple Silicon:** drop `--torch-backend cpu`; PyPI torch is the right build there.
 - **macOS Intel (x86_64):** torch stops at 2.2.x. Install with Python 3.12, no `--torch-backend`, and constraints, or `llvmlite` fails to build and `sentence-transformers` fails to import with `NameError: name 'nn' is not defined`:
 
   ```bash
-  cat > "${TMPDIR:-/tmp}/plugly-memory-constraints.txt" <<'EOF'
-  llvmlite<0.45
-  numba<0.62
-  transformers<4.48
-  numpy<2
-  EOF
-  uv tool install --upgrade --python 3.12 \
-    --constraints "${TMPDIR:-/tmp}/plugly-memory-constraints.txt" \
-    'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
+  c=$(mktemp) && printf '%s\n' 'llvmlite<0.45' 'numba<0.62' 'transformers<4.48' 'numpy<2' > "$c" &&
+    uv tool install --upgrade --python 3.12 --managed-python --constraints "$c" \
+      'git+https://github.com/stevengonsalvez/plugly-memory.git[graph]'
+  rm -f "$c"
   ```
 
-- **Verify the engine imports** (prints nothing on success):
+- **Verify the engine imports** (prints nothing on success; uses uv's own tool directory, so it works with a custom `UV_TOOL_DIR`; on Windows the interpreter is `Scripts\python.exe` there):
 
   ```bash
-  ~/.local/share/uv/tools/plugly-memory/bin/python -c 'import sentence_transformers, reflect_kb'
+  "$(uv tool dir)"/plugly-memory/bin/python -c 'import sentence_transformers, reflect_kb'
   ```
 
 Restart Claude Code (or start a new session) so the hooks load.
