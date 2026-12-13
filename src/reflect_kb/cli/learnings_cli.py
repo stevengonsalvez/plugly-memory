@@ -551,7 +551,13 @@ def add(file_path: str, entities: Optional[str], force: bool):
         with reindex_job.reindex_lock(live, wait=ADD_LOCK_WAIT_S):
             from reflect_kb.cli.graph_engine import LearningsGraphEngine
 
-            reindex_job.recover_interrupted_swap(live)
+            reindex_job.recover_interrupted_swap(live, LearningsGraphEngine.indexed_doc_keys)
+            if reindex_job.trusted_keys(
+                live, LearningsGraphEngine.indexed_doc_keys, NANO_GRAPHRAG_STORES
+            ) is None:
+                # An earlier add may have died after full_docs and before the vectors; nano-graphrag
+                # would skip this doc as a duplicate and we would certify it. Leave it to a rebuild.
+                raise reindex_job.ReindexError("the index cannot be extended safely")
             engine = _get_graph_engine()
             with console.status("[bold green]Indexing document..."):
                 engine.insert_document(content, entities_formatted=entities_formatted)
@@ -564,6 +570,11 @@ def add(file_path: str, entities: Optional[str], force: bool):
         console.print(
             "[yellow]A reindex is running; document saved, it will be indexed "
             "by that run or the next 'reflect reindex'.[/yellow]"
+        )
+    except reindex_job.ReindexError as e:
+        console.print(
+            f"[yellow]Not indexed now ({e}); document saved. "
+            "Run 'reflect reindex' to rebuild the index.[/yellow]"
         )
     except Exception as e:
         console.print(f"[yellow]Warning: Graph indexing failed: {e}[/yellow]")

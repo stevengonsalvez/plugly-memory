@@ -124,25 +124,29 @@ def _digest(keys) -> str:
     return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()
 
 
-def trusted_keys(cache: Path, indexed_keys: Callable[[Path], set]) -> set | None:
+def trusted_keys(cache: Path, indexed_keys: Callable[[Path], set],
+                 required_files: Sequence[str] = ()) -> set | None:
     """Keys proven fully committed in ``cache``, or ``None`` when it cannot be trusted.
 
-    ``full_docs`` alone is not proof (nano-graphrag writes it first), so a doc
-    counts only if the commit record (``PROGRESS_FILE``) lists it. ``None`` for
-    a cache that does not parse, has no record while holding docs (older
-    version, or an interrupted ``add``), or holds ``full_docs`` keys outside
-    its record (a batch that died mid-write). A missing or empty cache is
-    trusted as empty.
+    ``full_docs`` alone is not proof (nano-graphrag writes it first), so the
+    commit record (``PROGRESS_FILE``) must list exactly the ``full_docs`` keys.
+    ``None`` for a cache that does not parse, holds docs but lacks a store in
+    ``required_files``, has no record while holding docs (older version, or an
+    interrupted ``add``), or whose record and ``full_docs`` differ in either
+    direction (a batch that died mid-write, or a stale record). A missing or
+    empty cache is trusted as empty.
     """
     if not cache.is_dir():
         return set()
     if not cache_is_valid(cache):
         return None
     have = set(indexed_keys(cache))
+    if have and any(not (cache / n).is_file() for n in required_files):
+        return None
     rec = _read_progress(cache)
     committed = rec.get("committed") if rec else None
     if isinstance(committed, list):
-        return None if have - set(committed) else have
+        return have if have == set(committed) else None
     return None if have else set()
 
 
@@ -185,28 +189,46 @@ def _swap_in(live: Path, stage: Path) -> None:
     try:
         stage.rename(live)
     except BaseException:
-        if prev.exists() and not live.exists():
-            prev.rename(live)
+        # Something may have recreated an empty live between the renames (and
+        # Windows then refuses the rename onto it): clear only a verified-empty
+        # dir, never one that holds data, and put the old index back.
+        if prev.exists():
+            if live.is_dir() and not any(live.iterdir()):
+                live.rmdir()
+            if not live.exists():
+                prev.rename(live)
         raise
     shutil.rmtree(prev, ignore_errors=True)
 
 
-def recover_interrupted_swap(live: Path) -> None:
-    """Undo a crash between the two renames of ``_swap_in``.
+def recover_interrupted_swap(live: Path, indexed_keys: Callable[[Path], set]) -> None:
+    """Undo a crash between the two renames of ``_swap_in``; never delete data it cannot vouch for.
 
-    That leaves the old index in ``.prev`` and no live dir, or a live dir
-    something recreated empty (``add``, a mkdir) that holds no commit record.
-    A live dir that has the record is a published stage; ``.prev`` is leftovers.
+    * no live dir: the old index is in ``.prev``, restore it.
+    * live is an empty dir (something recreated it): replace it with ``.prev``.
+    * live carries the ``published`` mark and validates: it is the new index
+      and ``.prev`` is leftover, drop ``.prev``.
+    * anything else (live holds data of unknown origin) is ambiguous: keep both
+      and raise ``ReindexError`` so a person decides.
     """
     prev = _prev_dir(live)
     if not prev.exists():
         return
-    if (live / PROGRESS_FILE).is_file():
+    if not live.exists():
+        prev.rename(live)
+        return
+    if live.is_dir() and not any(live.iterdir()):
+        live.rmdir()
+        prev.rename(live)
+        return
+    rec = _read_progress(live)
+    if rec and rec.get("published") and trusted_keys(live, indexed_keys) is not None:
         shutil.rmtree(prev, ignore_errors=True)
         return
-    if live.exists():
-        shutil.rmtree(live)
-    prev.rename(live)
+    raise ReindexError(
+        f"both {live.name} and {prev.name} hold data and {live.name} is not a verified published "
+        f"index; neither was touched, move one aside (keep the one with more documents) and rerun"
+    )
 
 
 @contextmanager
@@ -333,19 +355,19 @@ def reindex_lock(live: Path, wait: float = 0.0) -> Iterator[Path]:
 def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
                 force, batch_size, max_seconds, log, required_files, source_errors) -> ReindexResult:
     stage = _stage_dir(live)
-    recover_interrupted_swap(live)
+    recover_interrupted_swap(live, indexed_keys)
     result = ReindexResult()
     engine = None  # lazily built: a run with nothing new never loads the model
 
     # live is only a base to extend when its commit record vouches for it.
-    live_trust = trusted_keys(live, indexed_keys)
+    live_trust = trusted_keys(live, indexed_keys, required_files)
     rebuild = force or live_trust is None
     if live_trust is None and not force:
         log("live index has no usable commit record (older version, or an interrupted add): rebuilding it once")
 
     # Base to continue from: an intact interrupted stage, else live (or nothing).
     progress = (_read_progress(stage) if stage.is_dir() else None) or {}
-    stage_trust = trusted_keys(stage, indexed_keys) if progress else None
+    stage_trust = trusted_keys(stage, indexed_keys, required_files) if progress else None
     resuming = (
         isinstance(progress.get("committed"), list)
         and stage_trust is not None
@@ -370,6 +392,7 @@ def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key
 
     stop = threading.Event()
     started = time.monotonic()
+    seen_keys: set = set()  # every source doc this run saw (stale-force-stage check)
     last_batch = 0.0  # slowest batch so far: do not start one that cannot finish in budget
     limit_heap_growth()
 
@@ -384,6 +407,8 @@ def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key
         with _stop_on_signal(stop):
             for chunk in batched(docs, batch_size):
                 result.total += len(chunk)
+                if mode == "force":
+                    seen_keys.update(doc_key(text_of(d)) for d in chunk)
                 fresh = [d for d in chunk if doc_key(text_of(d)) not in indexed]
                 result.skipped += len(chunk) - len(fresh)
                 if not fresh:
@@ -413,17 +438,24 @@ def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key
         # live is untouched, so drop the stage and retry from clean.
         shutil.rmtree(stage, ignore_errors=True)
         raise
-    if stage.is_dir():
+    problem = None
+    if mode == "force" and result.complete and source_errors:
+        problem = (f"{len(source_errors)} documents could not be read ({source_errors[0]}) "
+                   "and a rebuild would drop them from the index")
+    elif stage.is_dir():
         problem = _stage_problem(stage, indexed, indexed_keys, required_files)
-        if not problem and mode == "force" and result.complete and source_errors:
-            problem = (f"{len(source_errors)} documents could not be read ({source_errors[0]}) "
-                       "and a rebuild would drop them from the index")
-        if problem:
-            shutil.rmtree(stage, ignore_errors=True)
-            raise ReindexError(f"{problem}; the live index was left as it was")
-        if result.complete or mode == "incremental":
-            # the stage's record becomes live's commit record (no `base`: not a stage any more)
-            _write_progress(stage, mode=mode, committed=sorted(indexed), updated=time.time())
-            _swap_in(live, stage)
-            result.published = True
+        if not problem and mode == "force" and result.complete and indexed - seen_keys:
+            # resumed a force stage built from sources that have since changed
+            problem = (f"{len(indexed - seen_keys)} documents in the resumed rebuild no longer exist "
+                       "in the sources (deleted or edited since it started)")
+    if problem:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise ReindexError(f"{problem}; the live index was left as it was, rerun to rebuild")
+    if stage.is_dir() and (result.complete or mode == "incremental"):
+        # `published` marks the stage as a finished index for recover_interrupted_swap;
+        # `base` stays so a stage that dies before the rename is still resumable
+        _write_progress(stage, mode=mode, committed=sorted(indexed), base=base_digest,
+                        published=True, updated=time.time())
+        _swap_in(live, stage)
+        result.published = True
     return result

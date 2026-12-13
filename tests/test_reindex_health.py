@@ -447,7 +447,7 @@ def test_stale_prev_is_dropped_when_live_is_a_published_stage(tmp_path):
     (tmp_path / "cache.prev").mkdir()
     (tmp_path / "cache.prev" / FULL_DOCS).write_text(json.dumps({"doc-old": 1}))
 
-    reindex_job.recover_interrupted_swap(live)
+    reindex_job.recover_interrupted_swap(live, indexed_keys)
 
     assert live_keys(live) == keys_of(3) and not (tmp_path / "cache.prev").exists()
 
@@ -567,6 +567,169 @@ def test_batch_that_cannot_finish_inside_the_budget_is_not_started(tmp_path, mon
     assert live_keys(live) == keys_of(6)
 
 
+# ── final round: never delete what we cannot vouch for ─────────────────────
+
+def test_recovery_keeps_both_dirs_when_live_is_unmarked_but_holds_data(tmp_path):
+    """crash mid-swap, then `add` committed one doc into a recreated live: .prev holds the real KB."""
+    live = tmp_path / "cache"
+    reindex(live, make_docs(5), batch_size=5)
+    live.rename(tmp_path / "cache.prev")
+    live.mkdir()
+    (live / FULL_DOCS).write_text(json.dumps({"doc-new": 1}))
+    reindex_job.record_commit(live, "doc-new", indexed_keys)       # a valid record, but not `published`
+
+    with pytest.raises(reindex_job.ReindexError, match="neither was touched"):
+        reindex(live, make_docs(5), batch_size=5)
+
+    assert live_keys(live) == {"doc-new"}
+    assert indexed_keys(tmp_path / "cache.prev") == keys_of(5)       # the KB survives
+
+
+def test_recovery_does_not_trust_a_published_mark_on_a_torn_live(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(3), batch_size=3)
+    prev = tmp_path / "cache.prev"
+    prev.mkdir()
+    (prev / FULL_DOCS).write_text(json.dumps({"doc-old": 1}))
+    (live / FULL_DOCS).write_text(json.dumps({k: 1 for k in keys_of(3) | {"doc-extra"}}))   # not in record
+
+    with pytest.raises(reindex_job.ReindexError):
+        reindex_job.recover_interrupted_swap(live, indexed_keys)
+
+    assert prev.is_dir()
+
+
+def test_failed_swap_with_live_recreated_empty_restores_prev(tmp_path, monkeypatch):
+    """Windows: the second rename fails because something recreated an empty live in between."""
+    live = tmp_path / "cache"
+    reindex(live, make_docs(2), batch_size=2)
+    real_rename = Path.rename
+
+    def recreate_then_fail(self, target):
+        if self.name == "cache.build":
+            Path(target).mkdir()
+            raise OSError("target exists")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", recreate_then_fail)
+    with pytest.raises(OSError, match="target exists"):
+        reindex(live, make_docs(5), batch_size=5)
+    monkeypatch.undo()
+
+    assert live_keys(live) == keys_of(2)
+    assert not (tmp_path / "cache.prev").exists()
+
+
+def test_failed_swap_never_removes_a_live_that_holds_data(tmp_path, monkeypatch):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(2), batch_size=2)
+    real_rename = Path.rename
+
+    def fill_then_fail(self, target):
+        if self.name == "cache.build":
+            Path(target).mkdir()
+            (Path(target) / "x.json").write_text("{}")
+            raise OSError("target exists")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fill_then_fail)
+    with pytest.raises(OSError):
+        reindex(live, make_docs(5), batch_size=5)
+    monkeypatch.undo()
+
+    assert (live / "x.json").exists()
+    assert indexed_keys(tmp_path / "cache.prev") == keys_of(2)
+
+
+def test_resumed_force_stage_whose_sources_changed_is_not_published(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(2), batch_size=2)
+    # a forced rebuild that stopped cleanly after one batch of three docs left this stage
+    stage = tmp_path / "cache.build"
+    stage.mkdir()
+    (stage / FULL_DOCS).write_text(json.dumps({k: 1 for k in keys_of(3)}))
+    reindex_job._write_progress(stage, mode="force", committed=sorted(keys_of(3)), base=None, updated=0)
+
+    # note-0001 was deleted from the sources while the stage waited
+    sources = [d for d in make_docs(6) if d["text"] != "note-0001"]
+    with pytest.raises(reindex_job.ReindexError, match="no longer exist"):
+        reindex(live, sources, force=True, batch_size=3)
+
+    assert live_keys(live) == keys_of(2)                  # live untouched
+    assert not stage.exists()
+
+
+def test_force_run_where_every_source_is_unreadable_is_rejected(tmp_path):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(3), batch_size=3)
+
+    with pytest.raises(reindex_job.ReindexError, match="could not be read"):
+        reindex(live, [], force=True, batch_size=3, source_errors=["a.md: boom", "b.md: boom"])
+
+    assert live_keys(live) == keys_of(3)
+
+
+def test_commit_record_with_extra_keys_is_not_trusted(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / FULL_DOCS).write_text(json.dumps({"doc-a": 1}))
+    reindex_job._write_progress(cache, mode="incremental", committed=["doc-a", "doc-ghost"], updated=0)
+
+    assert reindex_job.trusted_keys(cache, indexed_keys) is None
+
+
+def test_cache_missing_a_required_store_is_not_trusted_as_a_seed(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / FULL_DOCS).write_text(json.dumps({"doc-a": 1}))
+    reindex_job._write_progress(cache, mode="incremental", committed=["doc-a"], updated=0)
+
+    assert reindex_job.trusted_keys(cache, indexed_keys) == {"doc-a"}
+    assert reindex_job.trusted_keys(cache, indexed_keys, ("vdb_chunks.json",)) is None
+
+
+def test_published_stage_keeps_base_so_a_failed_swap_is_still_resumable(tmp_path, monkeypatch):
+    live = tmp_path / "cache"
+    reindex(live, make_docs(2), batch_size=2)
+    real_rename = Path.rename
+
+    def fail(self, target):
+        if self.name == "cache.build":
+            raise OSError("no")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail)
+    with pytest.raises(OSError):
+        reindex(live, make_docs(4), batch_size=2)
+    monkeypatch.undo()
+
+    rec = json.loads((tmp_path / "cache.build" / reindex_job.PROGRESS_FILE).read_text())
+    assert rec["base"] == reindex_job._digest(keys_of(2))        # still tied to the generation it was cut from
+    FakeEngine.seen = []
+    result = reindex(live, make_docs(4), batch_size=2)
+    assert FakeEngine.seen == [] and result.resumed == 2          # nothing re-embedded
+    assert live_keys(live) == keys_of(4)
+
+
+def test_add_does_not_certify_a_torn_key_on_an_identical_retry(tmp_path, monkeypatch):
+    """A killed add left the doc in full_docs without vectors; retrying must not record it as committed."""
+    learnings_cli, run, calls = _add_env(tmp_path, monkeypatch)
+    cache = tmp_path / ".learnings" / "nano_graphrag_cache"
+    cache.mkdir(parents=True)
+    result = run()                                   # first add succeeds and is recorded
+    assert result.exit_code == 0
+    (cache / FULL_DOCS).write_text(json.dumps({"doc-torn": 1}))   # a later add died after full_docs: key, no record
+    calls.clear()
+
+    result = run()                                   # identical retry
+
+    assert result.exit_code == 0, result.output
+    assert calls == {}                               # never inserted into the untrusted cache
+    assert "document saved" in result.output or "Not indexed now" in result.output
+    rec = json.loads((cache / reindex_job.PROGRESS_FILE).read_text())
+    assert "doc-torn" not in rec["committed"]
+
+
 # ── graceful stop (drain timeout path) ──────────────────────────────────────
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM semantics")
@@ -680,6 +843,13 @@ def test_concurrent_reindex_is_refused(tmp_path):
 
 # ── `reflect add` must not race a reindex swap ──────────────────────────────
 
+def _E_key(tmp_path):
+    from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+    stored = next((tmp_path / ".learnings" / "documents").glob("*.md")).read_text()
+    return LearningsGraphEngine.doc_key(stored)
+
+
 def _add_env(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
@@ -694,6 +864,11 @@ def _add_env(tmp_path, monkeypatch):
 
     class Engine:
         def insert_document(self, content, entities_formatted=None):
+            from reflect_kb.cli.graph_engine import LearningsGraphEngine as _E
+
+            rec = tmp_path / ".learnings" / "nano_graphrag_cache" / reindex_job.PROGRESS_FILE
+            already = json.loads(rec.read_text())["committed"] if rec.exists() else []
+            calls["recorded_before_insert"] = _E.doc_key(content) in already
             with open(tmp_path / ".learnings" / "nano_graphrag_cache.reindex.lock", "a+") as probe:
                 try:
                     _filelock.lock(probe, blocking=False)
@@ -712,10 +887,10 @@ def test_add_indexes_while_holding_the_reindex_lock(tmp_path, monkeypatch):
     result = run()
 
     assert result.exit_code == 0, result.output
-    assert calls == {"lock_held_during_insert": True}
+    assert calls == {"lock_held_during_insert": True, "recorded_before_insert": False}
     assert "Indexed into graph" in result.output
     rec = json.loads((tmp_path / ".learnings" / "nano_graphrag_cache" / reindex_job.PROGRESS_FILE).read_text())
-    assert len(rec["committed"]) == 1          # the doc is recorded as committed only after insert
+    assert rec["committed"] == [_E_key(tmp_path)]   # exactly this doc, recorded only after the insert
 
 
 def test_add_restores_an_interrupted_swap_before_writing(tmp_path, monkeypatch):
