@@ -33,17 +33,24 @@ versioning.
   owns the lock over a pipe before the spawn lock is released, and a child that
   stays silent is killed. The wait for the spawn lock is bounded by the same
   startup deadline as everything else.
-  The socket and both locks live in a per-user `0700` directory
-  (`reflect-md-<uid>` under `TMPDIR`, or `/tmp` when the socket path would pass
-  the byte limit). A directory that is a symlink, not ours or not `0700`
-  disables the daemon, and a client checks the listener's peer uid before it
-  trusts a socket.
+  The socket and both locks live in a per-user directory,
+  `reflect-md-<uid>` under `TMPDIR` (or under `/tmp` when the socket path would
+  pass the byte limit, or `TMPDIR` is a directory other users can rename
+  entries in). It must be exactly `0700` and ours; a symlink or anything else
+  disables the daemon. Lock files open without following symlinks. A client
+  sends nothing to a listener unless it read the listener's uid and found it
+  to be its own; where that cannot be read (anything but Linux and macOS) it
+  runs in-process. Moving the files into this directory also separates this
+  code from earlier revisions of the daemon that put `-v2` files directly in
+  `TMPDIR`.
   A watchdog thread exits an orphaned daemon (socket path confirmed gone or
   pointing at another inode; a stat error alone does not count) or an idle one.
   Request admission and that decision share one mutex, so the watchdog never
-  kills an admitted request. A request that runs past 10x the idle limit gets a
-  `deadline exceeded` reply, admission closes and the daemon stops; the client
-  falls back in-process. `serve()` stops the watchdog and releases the lock on
+  kills an admitted request: an orphan with a request in flight closes
+  admission and drains. A request that runs past the client's own timeout
+  (`REFLECT_DAEMON_TIMEOUT`, default 120 s) gets a `deadline exceeded` reply
+  and the daemon stops, even if the client already hung up; the client falls
+  back in-process. `serve()` stops the watchdog and releases the lock on
   every return path. Where `flock` is unavailable (NFS or FUSE `TMPDIR`) there
   is no daemon and calls run in-process. A client that failed to reach a daemon
   runs the models in-process and tries the daemon again after 60 s.
