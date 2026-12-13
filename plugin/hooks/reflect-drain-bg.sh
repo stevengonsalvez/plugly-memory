@@ -216,13 +216,47 @@ log() {
     printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE"
 }
 
-# timeout wrapper: prefer `timeout`, fall back to coreutils' `gtimeout`, else
-# run with no limit. macOS Homebrew installs coreutils' timeout as `gtimeout`
-# and doesn't symlink `timeout` unless gnubin is on PATH.
+# timeout wrapper: prefer `timeout`, fall back to coreutils' `gtimeout`, else a
+# pure-bash watchdog with the same contract. macOS Homebrew installs coreutils'
+# timeout as `gtimeout` and doesn't symlink `timeout` unless gnubin is on PATH.
+#   _to [-k GRACE] SECS CMD...   rc 124 on timeout (137 if it needed the KILL)
 _to() {
     if command -v timeout >/dev/null 2>&1; then timeout "$@"
     elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$@"
-    else shift; "$@"; fi
+    else _to_watchdog "$@"
+    fi
+}
+
+# No timeout binary: TERM after SECS, KILL GRACE seconds later. Without this a
+# hung `reflect reindex` batch (which finishes its batch on SIGTERM and so
+# cannot be left to --max-seconds, checked only between batches) wedges the
+# drain. Polls once a second so no sleeper outlives the command.
+_to_watchdog() {
+    local grace=0
+    if [[ "${1:-}" == -k ]]; then grace="$2"; shift 2; fi
+    local secs="$1"; shift
+    local fired="${TMPDIR:-/tmp}/reflect-to.$$.$RANDOM"
+    "$@" <&0 &   # keep stdin: a bare `&` would replace it with /dev/null
+    local pid=$!
+    (
+        local i
+        for ((i = 0; i < secs; i++)); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 1; done
+        kill -0 "$pid" 2>/dev/null || exit 0
+        : > "$fired"
+        kill -TERM "$pid" 2>/dev/null
+        for ((i = 0; i < grace; i++)); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 1; done
+        kill -KILL "$pid" 2>/dev/null
+    ) &
+    local wd=$!
+    wait "$pid"
+    local rc=$?
+    kill "$wd" 2>/dev/null
+    wait "$wd" 2>/dev/null
+    if [[ -e "$fired" ]]; then
+        rm -f "$fired"
+        [[ $rc -eq 137 ]] || rc=124   # GNU timeout: 124 once it has signalled, even if the child then exits 75
+    fi
+    return $rc
 }
 
 # Run a reflect_kb.errors subcommand via the best available path: the installed
@@ -1194,8 +1228,24 @@ main() {
                 fi
             fi
             log "running reflect reindex (incremental)"
-            if _to 300 "$REFLECT_BIN" reindex >>"$LOG_FILE" 2>&1; then
+            # --max-seconds stops cleanly after the current batch (exit 75) a
+            # little before the hard timeout, so a big KB resumes next drain
+            # from a valid index instead of being killed mid-write. reindex
+            # finishes its batch on SIGTERM, so a hung batch needs -k: SIGKILL
+            # 30s after the TERM or the drain wedges. GNU timeout exits 124
+            # after signalling even when the child then exits 75, so 124 is
+            # "incomplete" like 75, not a failure.
+            _to -k 30 300 "$REFLECT_BIN" reindex --max-seconds 240 >>"$LOG_FILE" 2>&1
+            _reindex_rc=$?
+            if [[ $_reindex_rc -eq 2 ]]; then
+                # engine older than the plugin: no --max-seconds option
+                _to -k 30 300 "$REFLECT_BIN" reindex >>"$LOG_FILE" 2>&1
+                _reindex_rc=$?
+            fi
+            if [[ $_reindex_rc -eq 0 ]]; then
                 log "reindex OK"
+            elif [[ $_reindex_rc -eq 75 || $_reindex_rc -eq 124 ]]; then
+                log "reindex incomplete (time budget, rc $_reindex_rc); progress saved, resumes next drain"
             else
                 log "reindex returned non-zero (continuing; not fatal)"
                 _hint="$(python3 "$_IDENTITY_ENV" --distribution-conflict --launcher "$REFLECT_BIN" 2>/dev/null || true)"
