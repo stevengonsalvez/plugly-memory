@@ -122,8 +122,13 @@ def generate_document_id(title: str, body: str = "") -> str:
     return f"{slug}-{hash_suffix}"
 
 
-def iter_documents():
-    """Yield parsed documents one at a time (the KB is never held whole)."""
+def iter_documents(errors: Optional[List[str]] = None):
+    """Yield parsed documents one at a time (the KB is never held whole).
+
+    A document that cannot be read or parsed is skipped with a warning; when
+    ``errors`` is given the failure is also appended to it, so a caller that
+    would act on a partial listing (a forced rebuild) can refuse to.
+    """
     repo = get_repo_path()
     docs_dir = repo / DOCUMENTS_DIR
 
@@ -138,12 +143,22 @@ def iter_documents():
                 yield frontmatter
         except Exception as e:
             console.print(f"[yellow]Warning: Could not parse {doc_path}: {e}[/yellow]")
+            if errors is not None:
+                errors.append(f"{doc_path.name}: {e}")
 
 
 def get_all_documents() -> List[Dict[str, Any]]:
     return list(iter_documents())
 
 
+# Files a complete nano-graphrag index holds; a stage lacking one is not published.
+NANO_GRAPHRAG_STORES = (
+    "kv_store_full_docs.json",
+    "kv_store_text_chunks.json",
+    "vdb_chunks.json",
+    "vdb_entities.json",
+    "graph_chunk_entity_relation.graphml",
+)
 ADD_LOCK_WAIT_S = 10.0  # how long `add` waits on a running reindex before deferring to it
 
 
@@ -532,10 +547,18 @@ def add(file_path: str, entities: Optional[str], force: bool):
     # reindex holds it past the wait, the doc is already saved and that run
     # (or the next incremental one) indexes it.
     try:
-        with reindex_job.reindex_lock(repo / CACHE_DIR, wait=ADD_LOCK_WAIT_S):
+        live = repo / CACHE_DIR
+        with reindex_job.reindex_lock(live, wait=ADD_LOCK_WAIT_S):
+            from reflect_kb.cli.graph_engine import LearningsGraphEngine
+
+            reindex_job.recover_interrupted_swap(live)
             engine = _get_graph_engine()
             with console.status("[bold green]Indexing document..."):
                 engine.insert_document(content, entities_formatted=entities_formatted)
+            # only now is the doc committed: full_docs is written before its vectors
+            reindex_job.record_commit(
+                live, LearningsGraphEngine.doc_key(content), LearningsGraphEngine.indexed_doc_keys
+            )
         console.print(f"[green]Indexed into graph[/green]")
     except reindex_job.ReindexBusy:
         console.print(
@@ -668,10 +691,13 @@ def reindex(force: bool, batch_size: Optional[int] = None, max_seconds: Optional
         engine.use_daemon = sys.platform != "darwin"
         return engine
 
+    source_errors: List[str] = []
     try:
         result = reindex_job.run_reindex(
             live,
-            iter_documents(),
+            iter_documents(errors=source_errors),
+            required_files=NANO_GRAPHRAG_STORES,
+            source_errors=source_errors,
             text_of=lambda d: d["_full_content"],
             prepare=_prepare_for_index,
             make_engine=make_engine,

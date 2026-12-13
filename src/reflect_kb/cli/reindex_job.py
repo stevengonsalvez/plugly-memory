@@ -1,42 +1,55 @@
-"""Resumable, bounded-memory GraphRAG reindex that never wipes the live index.
+"""Resumable GraphRAG reindex that never wipes the live index.
 
-The live cache (``<cache>``) is only ever replaced by a *complete* staged
+The live cache (``<cache>``) is only ever replaced by a *validated* staged
 build, so a killed, OOM'd or timed-out run leaves recall working:
 
-    docs ──batch──▶ <cache>.build/ ──(complete)──▶ swap ──▶ <cache>/
-                       │  progress.json            ▲
-                       └─ killed? next run resumes ┘
+    docs ──batch──▶ <cache>.build/ ──(validated)──▶ swap ──▶ <cache>/
+                       │  progress.json                 ▲
+                       └─ killed? next run resumes ─────┘
 
-* Memory: documents stream through in batches of ``batch_size``; one batch is
-  in memory at a time, and each batch is committed to the staged cache by
-  nano-graphrag before the next starts.
-* Resume: ``full_docs`` is NOT proof of a commit. nano-graphrag saves it FIRST
-  in ``_insert_done`` (then chunks, vdb, graph), so a SIGKILL in between leaves
-  docs in ``full_docs`` with no vectors or graph, and its own insert skips any
-  doc already in ``full_docs``. A doc counts as done only when it is in the
-  progress file's ``committed`` key set, which is written atomically after
-  ``insert_documents_batch`` returns. A stage holding ``full_docs`` keys
-  outside that set is torn and is discarded (the run restarts from live); a
-  stage that no longer parses (killed mid-write) is discarded the same way.
+* Memory: documents stream through in batches of ``batch_size``; one batch of
+  documents (and its embeddings) is in memory at a time. The index itself is
+  not bounded by that: nano-graphrag loads each JSON store whole, and the
+  commit record below holds one key per indexed document, so memory still
+  grows slowly with the size of the KB.
+* Commit record: ``full_docs`` is NOT proof of a commit. nano-graphrag saves it
+  FIRST in ``_insert_done`` (then chunks, vdb, graph), so a SIGKILL in between
+  leaves docs in ``full_docs`` with no vectors or graph, and its own insert
+  skips any doc already in ``full_docs``. A doc counts as done only when the
+  cache's ``progress.json`` lists it. ``insert_documents_batch`` returns, then
+  the key set is written atomically; ``reflect add`` does the same for live.
+  A cache holding ``full_docs`` keys outside its record is torn.
+* Resume: a stage resumes only if it is not torn, parses, and (incremental) was
+  cut from the live generation that is still live. Otherwise it is discarded and
+  the run restarts. A live cache that is torn, or has docs but no record (older
+  version), is not extended: it is rebuilt once, like ``--force``.
+* Publish: before a stage replaces live it must parse, contain the required
+  stores and agree with its record, and a forced rebuild must not have skipped
+  an unreadable source document. Failing that raises ``ReindexError`` and leaves
+  live untouched. The swap renames live to ``.prev`` first and rolls back if the
+  second rename fails; a crash between them is undone by
+  ``recover_interrupted_swap`` (also run by ``add``).
 * Disk: a stage is a full copy of the live cache, so an incremental run needs
   about twice the cache size on disk until it publishes.
 * Incremental: the stage is seeded from the live cache and only docs whose
   content hash is not indexed are inserted. A run with nothing new touches
   nothing and never loads the embedding model.
 * Stop: SIGTERM/SIGINT or ``max_seconds`` finish the current batch, then stop
-  (exit-code 75 upstream); a second SIGTERM/SIGINT kills at once. An
+  (exit-code 75 upstream); a second SIGTERM/SIGINT kills at once. A batch is not
+  started if the slowest batch so far would overrun ``max_seconds``. An
   incremental stop publishes the committed prefix (the stage is a superset of
   live); a forced rebuild keeps its stage to resume.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
@@ -50,6 +63,10 @@ DEFAULT_BATCH_SIZE = 50
 
 class ReindexBusy(Exception):
     """Another reindex holds the lock for this cache."""
+
+
+class ReindexError(Exception):
+    """The staged build was rejected before publishing; the live index is untouched."""
 
 
 @dataclass
@@ -103,6 +120,61 @@ def _write_progress(stage: Path, **fields) -> None:
     tmp.replace(stage / PROGRESS_FILE)
 
 
+def _digest(keys) -> str:
+    return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()
+
+
+def trusted_keys(cache: Path, indexed_keys: Callable[[Path], set]) -> set | None:
+    """Keys proven fully committed in ``cache``, or ``None`` when it cannot be trusted.
+
+    ``full_docs`` alone is not proof (nano-graphrag writes it first), so a doc
+    counts only if the commit record (``PROGRESS_FILE``) lists it. ``None`` for
+    a cache that does not parse, has no record while holding docs (older
+    version, or an interrupted ``add``), or holds ``full_docs`` keys outside
+    its record (a batch that died mid-write). A missing or empty cache is
+    trusted as empty.
+    """
+    if not cache.is_dir():
+        return set()
+    if not cache_is_valid(cache):
+        return None
+    have = set(indexed_keys(cache))
+    rec = _read_progress(cache)
+    committed = rec.get("committed") if rec else None
+    if isinstance(committed, list):
+        return None if have - set(committed) else have
+    return None if have else set()
+
+
+def record_commit(live: Path, key: str, indexed_keys: Callable[[Path], set]) -> None:
+    """Add ``key`` to ``live``'s commit record after a successful single insert.
+
+    Call with the reindex lock held. A cache that already holds docs but has no
+    record (older version) is left alone: the next reindex rebuilds it once.
+    """
+    rec = _read_progress(live)
+    committed = rec.get("committed") if rec else None
+    if isinstance(committed, list):
+        if key not in committed:
+            _write_progress(live, **{**rec, "committed": sorted({*committed, key}), "updated": time.time()})
+    elif not (set(indexed_keys(live)) - {key}):
+        _write_progress(live, mode="incremental", committed=[key], updated=time.time())
+
+
+def _stage_problem(stage: Path, indexed: set, indexed_keys: Callable[[Path], set],
+                   required_files: Sequence[str]) -> str | None:
+    """Why ``stage`` must not replace the live index, or ``None`` when it may."""
+    if not cache_is_valid(stage):
+        return "the staged index is truncated or unreadable"
+    if indexed:
+        missing = [n for n in required_files if not (stage / n).is_file()]
+        if missing:
+            return f"the staged index is missing {', '.join(missing)}"
+        if set(indexed_keys(stage)) != indexed:
+            return "the staged documents do not match the committed keys"
+    return None
+
+
 def _swap_in(live: Path, stage: Path) -> None:
     """Replace ``live`` with ``stage``; keeps the old index until the new one is in."""
     prev = _prev_dir(live)
@@ -110,15 +182,31 @@ def _swap_in(live: Path, stage: Path) -> None:
         shutil.rmtree(prev)
     if live.exists():
         live.rename(prev)
-    stage.rename(live)
+    try:
+        stage.rename(live)
+    except BaseException:
+        if prev.exists() and not live.exists():
+            prev.rename(live)
+        raise
     shutil.rmtree(prev, ignore_errors=True)
 
 
 def recover_interrupted_swap(live: Path) -> None:
-    """A crash between the two renames of ``_swap_in`` leaves only ``.prev``."""
+    """Undo a crash between the two renames of ``_swap_in``.
+
+    That leaves the old index in ``.prev`` and no live dir, or a live dir
+    something recreated empty (``add``, a mkdir) that holds no commit record.
+    A live dir that has the record is a published stage; ``.prev`` is leftovers.
+    """
     prev = _prev_dir(live)
-    if not live.exists() and prev.exists():
-        prev.rename(live)
+    if not prev.exists():
+        return
+    if (live / PROGRESS_FILE).is_file():
+        shutil.rmtree(prev, ignore_errors=True)
+        return
+    if live.exists():
+        shutil.rmtree(live)
+    prev.rename(live)
 
 
 @contextmanager
@@ -194,18 +282,24 @@ def run_reindex(
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_seconds: float | None = None,
     log: Callable[[str], None] = lambda _msg: None,
+    required_files: Sequence[str] = (),
+    source_errors: Sequence | None = None,
 ) -> ReindexResult:
     """Index ``docs`` into ``live`` via a staged build. See module docstring.
 
     ``make_engine(dir)`` returns an engine with ``insert_documents_batch``;
     ``indexed_keys(dir)`` / ``doc_key(text)`` say which docs a cache holds.
     ``prepare(doc)`` returns ``(text, entities)`` for one document.
-    Raises ``ReindexBusy`` when another reindex holds the cache.
+    ``required_files`` must exist in a stage before it may replace live.
+    ``source_errors`` is a list the ``docs`` iterator appends to when it skips
+    an unreadable document; a rebuild that would drop one is rejected.
+    Raises ``ReindexBusy`` when another reindex holds the cache and
+    ``ReindexError`` when the stage is rejected (live is left as it was).
     """
     with reindex_lock(live) as locked_live:
         return _run_locked(
             locked_live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
-            force, max(1, int(batch_size)), max_seconds, log,
+            force, max(1, int(batch_size)), max_seconds, log, required_files, source_errors,
         )
 
 
@@ -237,45 +331,55 @@ def reindex_lock(live: Path, wait: float = 0.0) -> Iterator[Path]:
 
 
 def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key,
-                force, batch_size, max_seconds, log) -> ReindexResult:
+                force, batch_size, max_seconds, log, required_files, source_errors) -> ReindexResult:
     stage = _stage_dir(live)
     recover_interrupted_swap(live)
     result = ReindexResult()
     engine = None  # lazily built: a run with nothing new never loads the model
 
+    # live is only a base to extend when its commit record vouches for it.
+    live_trust = trusted_keys(live, indexed_keys)
+    rebuild = force or live_trust is None
+    if live_trust is None and not force:
+        log("live index has no usable commit record (older version, or an interrupted add): rebuilding it once")
+
     # Base to continue from: an intact interrupted stage, else live (or nothing).
     progress = (_read_progress(stage) if stage.is_dir() else None) or {}
-    committed = progress.get("committed")
+    stage_trust = trusted_keys(stage, indexed_keys) if progress else None
     resuming = (
-        isinstance(committed, list)
-        and cache_is_valid(stage)
-        and (not force or progress.get("mode") == "force")
-        # torn: a batch reached full_docs but never finished (see module doc)
-        and not (indexed_keys(stage) - set(committed))
+        isinstance(progress.get("committed"), list)
+        and stage_trust is not None
+        and (
+            progress.get("mode") == "force"
+            # an incremental stage is only valid on the live generation it was cut from
+            or (not rebuild and progress.get("base") == _digest(live_trust))
+        )
     )
     if stage.is_dir() and not resuming:
         shutil.rmtree(stage)
-    mode = progress.get("mode", "incremental") if resuming else ("force" if force else "incremental")
-    base: Path | None = stage if resuming else (None if force else live)
-    indexed = set(indexed_keys(base)) if base is not None and cache_is_valid(base) else set()
+    mode = progress["mode"] if resuming else ("force" if rebuild else "incremental")
+    indexed = set(stage_trust) if resuming else (set() if rebuild else set(live_trust))
+    base_digest = progress.get("base") if resuming else (_digest(live_trust) if mode == "incremental" else None)
     if resuming:
-        indexed &= set(committed)
-        seed = indexed_keys(live) if mode == "incremental" else set()
+        seed = (live_trust or set()) if mode == "incremental" else set()
         result.resumed = len(indexed - seed)
         log(f"resuming interrupted build: {result.resumed} docs already committed")
 
+    def checkpoint() -> None:
+        _write_progress(stage, mode=mode, committed=sorted(indexed), base=base_digest, updated=time.time())
+
     stop = threading.Event()
     started = time.monotonic()
+    last_batch = 0.0  # slowest batch so far: do not start one that cannot finish in budget
     limit_heap_growth()
 
     def stop_reason() -> str | None:
         if stop.is_set():
             return "signal"
-        if max_seconds is not None and time.monotonic() - started >= max_seconds:
+        if max_seconds is not None and time.monotonic() - started + last_batch >= max_seconds:
             return "time budget"
         return None
 
-    failed = False
     try:
         with _stop_on_signal(stop):
             for chunk in batched(docs, batch_size):
@@ -290,30 +394,36 @@ def _run_locked(live, docs, text_of, prepare, make_engine, indexed_keys, doc_key
                     break
                 if engine is None:
                     if not stage.is_dir():
-                        if not force and not resuming and live.is_dir() and cache_is_valid(live):
+                        if mode == "incremental" and live_trust:
                             shutil.copytree(live, stage)
                         else:
                             stage.mkdir(parents=True)
+                        checkpoint()
                     engine = make_engine(stage)
+                began = time.monotonic()
                 engine.insert_documents_batch([prepare(d) for d in fresh])
+                last_batch = max(last_batch, time.monotonic() - began)
                 indexed.update(doc_key(text_of(d)) for d in fresh)
                 result.indexed += len(fresh)
                 trim_heap()
-                _write_progress(stage, mode=mode, committed=sorted(indexed), updated=time.time())
+                checkpoint()
                 log(f"committed {result.indexed} new docs ({result.skipped} already indexed)")
     except BaseException:
-        failed = True
+        # nano-graphrag persists half-applied state from its own `finally`;
+        # live is untouched, so drop the stage and retry from clean.
+        shutil.rmtree(stage, ignore_errors=True)
         raise
-    finally:
-        if failed:
-            # nano-graphrag persists half-applied state from its own `finally`;
-            # live is untouched, so drop the stage and retry from clean.
+    if stage.is_dir():
+        problem = _stage_problem(stage, indexed, indexed_keys, required_files)
+        if not problem and mode == "force" and result.complete and source_errors:
+            problem = (f"{len(source_errors)} documents could not be read ({source_errors[0]}) "
+                       "and a rebuild would drop them from the index")
+        if problem:
             shutil.rmtree(stage, ignore_errors=True)
-        elif stage.is_dir():
-            if not cache_is_valid(stage):
-                shutil.rmtree(stage, ignore_errors=True)
-            elif result.complete or mode == "incremental":
-                (stage / PROGRESS_FILE).unlink(missing_ok=True)
-                _swap_in(live, stage)
-                result.published = True
+            raise ReindexError(f"{problem}; the live index was left as it was")
+        if result.complete or mode == "incremental":
+            # the stage's record becomes live's commit record (no `base`: not a stage any more)
+            _write_progress(stage, mode=mode, committed=sorted(indexed), updated=time.time())
+            _swap_in(live, stage)
+            result.published = True
     return result
