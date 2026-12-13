@@ -4,8 +4,6 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
-## [Unreleased]
-
 ## [6.0.1] - 2026-12-13
 
 ### Learning notes are Open Knowledge Format (OKF) v0.2 concepts
@@ -49,6 +47,7 @@ rewritten in place.
 
 - Learning notes are written as Open Knowledge Format (OKF) v0.2 concepts (details above).
 - Install and update hints in the cost, export, ingest and status skills and the learnings CLI now point at the `plugly-memory` marketplace and repository.
+- The migration guide adds per-platform install notes (Python version and torch backend requirements) and the correct launchd paths.
 - The release workflow compares SemVer numbers by digit count, so very large identifiers no longer compare equal.
 
 ### Added
@@ -65,15 +64,7 @@ rewritten in place.
 
 ### Fixed
 
-- **Model daemon on Apple Silicon.** The daemon loaded its embedder and
-  cross-encoder on mps, and Metal aborts the process (rc 134) when `encode`
-  runs on the request worker thread, so it died on its first request and every
-  caller fell back to a ~70 s in-process load. On macOS both models now load on
-  cpu (`embedding_device()`, also used by the in-process cross-encoder
-  reranker and the graph embedder); other platforms are unchanged (CUDA when
-  present). The daemon's stderr goes to a private log in its runtime dir
-  instead of `/dev/null`; the log is bounded at spawn (truncated to empty when
-  it is past 64 KiB as the next daemon starts), not while the daemon runs.
+- **Model daemon on Apple Silicon.** The daemon no longer crashes on its first request on macOS (models now load on cpu, `REFLECT_EMBED_DEVICE` overrides), so recall stops falling back to a ~70 s in-process load; its stderr now goes to a private bounded log instead of `/dev/null`.
 - **Recall per-prompt cap.** `filter_to_new` counted the `## Prior learnings`
   header against the 3-learning cap, so only 2 learnings reached the model per
   prompt. The header no longer counts, and an all-already-injected result now
@@ -96,7 +87,6 @@ rewritten in place.
 - **Reindex no longer wipes or exhausts memory.** It runs in resumable batches, never replaces the live index with a failed or partial build, and no longer copies the embedding model on every insert (about 4.5 GiB for a 60-document reindex).
 - **Reindex timeout is enforced.** The drain stops reindex cleanly at its time limit (exit 75) and treats a timeout as incomplete rather than failed, with or without a `timeout` binary.
 - **`reflect add` no longer loses a note during a reindex.** It waits for the reindex lock before writing the live cache.
-- **Embeddings run on CPU on macOS.** Metal aborted the process when encoding ran on a worker thread; `REFLECT_EMBED_DEVICE` overrides.
 - **Windows job cleanup and launcher detection.** The adapter starts suspended inside its job so no grandchild escapes, the job handle always closes, and only a recognised absolute `env` shebang resolves Python.
 - **Workspace root is resolved once.** Settings and project-scope filtering no longer disagree about the project directory.
 - **Copilot install refusal explains the fix.** It says how to keep custom hooks by renaming the file to another `.json` drop-in.
