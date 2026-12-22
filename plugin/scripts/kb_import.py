@@ -23,8 +23,10 @@ Restores a tarball produced by ``kb_export.py``:
 3. **Restore.** Unpack ``documents/`` under ``<target>/documents`` and write
    ``reflect.db`` to the target DB path. Paths in the tar are relative, so a
    path-traversal guard rejects any member that escapes the target.
-4. **Reindex.** GraphRAG / vector state is derived and was *not* exported, so we
-   rebuild it via the ``reflect`` CLI. Reindex is best-effort and skippable
+4. **Lifecycle.** The notes carry `status` / `superseded_by` tombstones; the
+   restored DB is brought into line with them (`note_lifecycle.rebuild_lifecycle`).
+5. **Reindex.** GraphRAG / vector state is derived and was *not* exported, so we
+   rebuild it via the ``reflect`` CLI (`reflect reindex`). Reindex is best-effort and skippable
    (``--no-reindex``) — the corpus + DB are already round-trip-faithful without
    it, and offline/test environments have no embedding model.
 
@@ -38,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -168,9 +171,10 @@ def _reindex(learnings_home: Path) -> bool:
         return False
     try:
         subprocess.run(
-            [cli, "kb", "reindex"],
+            [cli, "reindex"],
             check=True,
             cwd=str(learnings_home),
+            env={**os.environ, "GLOBAL_LEARNINGS_PATH": str(learnings_home)},
             timeout=600,
         )
         return True
@@ -180,6 +184,21 @@ def _reindex(learnings_home: Path) -> bool:
         if hint:
             print(f"plugly-memory: {hint}", file=sys.stderr)
         return False
+
+
+def _rebuild_lifecycle(db_path: Path, learnings_home: Path) -> None:
+    """Make the restored DB agree with the restored notes' tombstones. Best-effort."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import note_lifecycle
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            note_lifecycle.rebuild_lifecycle(conn, learnings_home / "documents")
+        finally:
+            conn.close()
+    except Exception as exc:
+        print(f"lifecycle rebuild skipped: {exc}", file=sys.stderr)
 
 
 def import_kb(
@@ -233,6 +252,8 @@ def import_kb(
                 raise ImportError_(f"document {rel!r} is not a regular file")
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(src_fh.read())
+
+    _rebuild_lifecycle(db_path, learnings_home)
 
     if reindex:
         _reindex(learnings_home)
