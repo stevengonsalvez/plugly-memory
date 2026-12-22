@@ -23,7 +23,7 @@ from rich.table import Table
 from rich.panel import Panel
 
 from reflect_kb import __version__
-from reflect_kb import okf
+from reflect_kb import note_identity, okf
 from reflect_kb.cli import reindex_job
 from reflect_kb.metrics import write_metric
 from reflect_kb import errors as _err
@@ -114,12 +114,49 @@ def generate_document_id(title: str, body: str = "") -> str:
     same id (idempotent re-ingest); same title + different body => distinct
     ids.
     """
-    slug = title.lower()
-    slug = "".join(c if c.isalnum() or c == " " else "" for c in slug)
-    slug = "-".join(slug.split())[:50]
+    slug = okf.title_slug(title)
     hash_input = (title + "\n" + body).encode("utf-8", errors="replace")
     hash_suffix = hashlib.sha256(hash_input).hexdigest()[:6]
     return f"{slug}-{hash_suffix}"
+
+
+def _resolve_note_target(
+    docs_dir: Path, source: Path, frontmatter: Dict[str, Any], body: str,
+) -> tuple[str, Path, str]:
+    """(uid, destination, how the destination was found).
+
+    An add of a note that already exists rewrites that file (found by `uid`,
+    then frontmatter `id`, then the pre-uid file name), so an edit never makes
+    a second file. Only a genuinely new note gets a new `<slug>-<uid8>.md`.
+    """
+    src_uid = frontmatter.get("uid")
+    src_uid = src_uid if okf.is_uid(src_uid) else None
+    note_id = str(frontmatter.get("id") or "").strip() or None
+
+    existing, how = None, ""
+    try:
+        if source.resolve().parent == docs_dir.resolve():
+            existing, how = source, "self"
+    except OSError:
+        pass
+    if existing is None and (src_uid or note_id):
+        existing = note_identity.find_note(docs_dir, uid=src_uid, note_id=note_id)
+        if existing is not None:
+            how = "uid" if src_uid and note_identity.frontmatter_of(existing).get("uid") == src_uid else "id"
+    if existing is None:
+        legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
+        if legacy.exists():
+            existing, how = legacy, "name"
+    if existing is not None:
+        kept = note_identity.frontmatter_of(existing).get("uid")
+        return (kept if okf.is_uid(kept) else (src_uid or okf.new_uid())), existing, how
+
+    uid = src_uid or okf.new_uid()
+    dest = docs_dir / f"{okf.note_stem(frontmatter['title'], uid)}.md"
+    while dest.exists():
+        uid = okf.new_uid()
+        dest = docs_dir / f"{okf.note_stem(frontmatter['title'], uid)}.md"
+    return uid, dest, "new"
 
 
 def iter_documents(errors: Optional[List[str]] = None):
@@ -465,12 +502,11 @@ def add(file_path: str, entities: Optional[str], force: bool):
         console.print(f"[red]Error: Missing required fields: {', '.join(missing)}[/red]")
         return
 
-    # Generate document ID (slug + sha256(title+body)[:6]) and copy to repo.
-    doc_id = generate_document_id(frontmatter["title"], body)
     repo = get_repo_path()
-    dest = repo / DOCUMENTS_DIR / f"{doc_id}.md"
+    uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
 
-    if dest.exists():
+    # A note found by its uid (or being edited where it lives) is an intended edit.
+    if dest.exists() and how not in ("self", "uid"):
         # If --force is set, overwrite silently. Else require a TTY for the
         # confirm prompt — click.confirm under a non-TTY pipe silently aborts,
         # which used to make ingest pipelines drop files invisibly. Now we
@@ -497,13 +533,23 @@ def add(file_path: str, entities: Optional[str], force: bool):
         text = raw.decode("utf-8")
         normalized = okf.normalize_note(
             text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
+        try:
+            normalized = okf.set_uid(normalized, uid)
+            # An edit must not silently revive a tombstoned note.
+            kept = {k: v for k, v in note_identity.frontmatter_of(dest).items()
+                    if k in ("status", "superseded_by") and v not in (None, "") and k not in frontmatter}
+            if kept and how != "new":
+                normalized = okf.set_keys(normalized, kept)
+        except ValueError as e:
+            console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
         if normalized != text:
             stored = normalized.encode("utf-8")
     except (UnicodeDecodeError, ValueError) as e:
         console.print(f"[yellow]Warning: stored verbatim, could not add OKF keys: {e}[/yellow]")
     if stored is not raw:
-        dest.write_bytes(stored)  # bytes: no newline translation, CRLF survives
-        shutil.copymode(source, dest)
+        note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
+        if source.resolve() != dest.resolve():
+            shutil.copymode(source, dest)
         content = stored.decode("utf-8")
     elif source.resolve() != dest.resolve():
         shutil.copy(source, dest)
@@ -582,7 +628,8 @@ def add(file_path: str, entities: Optional[str], force: bool):
 
     _sync_qmd()
 
-    console.print(f"[green]Added:[/green] {dest}")
+    console.print(f"[green]{'Updated' if how != 'new' else 'Added'}:[/green] {dest}")
+    console.print(f"[dim]uid: {uid}[/dim]")
     console.print(f"[dim]Title: {frontmatter['title']}[/dim]")
     console.print(f"[dim]Category: {frontmatter['category']}[/dim]")
     if entity_count:

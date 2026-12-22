@@ -491,7 +491,10 @@ def test_reflect_add_copies_conformant_note_bytes_and_mode(kb_env, tmp_path):
     src.write_bytes(conformant.replace("id: lrn", "category: memories\r\nid: lrn").encode())
     src.chmod(0o640)
     stored = _reflect_add(src)
-    assert stored.read_bytes() == src.read_bytes()
+    # The only change is the `uid` line `reflect add` mints; every other byte (CRLF too) is the source's.
+    kept = [ln for ln in stored.read_bytes().split(b"\r\n") if not ln.startswith(b"uid: ")]
+    assert b"\r\n".join(kept) == src.read_bytes()
+    assert len(stored.read_bytes().split(b"\r\n")) == len(kept) + 1
     assert stored.stat().st_mode & 0o777 == 0o640
 
 
