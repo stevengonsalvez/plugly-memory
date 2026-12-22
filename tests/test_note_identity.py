@@ -15,7 +15,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from reflect_kb import okf
+from reflect_kb import note_identity, okf
 from reflect_kb.cli import learnings_cli
 from reflect_kb.cli.learnings_cli import cli, generate_document_id
 from reflect_kb.fleet import importer as importer_mod
@@ -353,3 +353,87 @@ def test_schema_accepts_uid_and_tombstone_and_rejects_a_malformed_uid():
     assert validator.is_valid({**base, "status": "retired"})
     assert not validator.is_valid({**base, "uid": "not-a-ulid"})
     assert not validator.is_valid({**base, "status": "deleted"})
+
+
+# ── review round 1 ──────────────────────────────────────────────────────────
+
+
+def test_symlinked_documents_dir_of_the_live_kb_is_refused(kb, tmp_path):
+    _seed_kb(kb)
+    before = _snapshot(kb)
+    sneaky = tmp_path / "sneaky"
+    sneaky.mkdir()
+    (sneaky / "documents").symlink_to(kb / "documents", target_is_directory=True)
+
+    for args in ((), ("--apply",)):
+        result = _migrate(sneaky, *args)
+        assert result.exit_code == 2 and "refusing" in result.output
+    assert _snapshot(kb) == before
+
+
+def test_add_after_a_fold_updates_the_live_note_not_a_superseded_copy(kb, tmp_path, copy, monkeypatch):
+    paths = _seed_kb(copy)
+    assert _migrate(copy, "--apply").exit_code == 0
+    dead_before = paths["dupe-mid"].read_text()
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(copy))   # `dupe-mid` sorts first and is a tombstone
+
+    _add(tmp_path, _note("Cache invalidation final", "fresh text", id="lrn-cache-aaaaaa"))
+
+    assert len(_files(copy)) == 11
+    assert "fresh text" in paths["dupe-new"].read_text()
+    assert "status" not in _fm(paths["dupe-new"])
+    assert paths["dupe-mid"].read_text() == dead_before and _fm(paths["dupe-mid"])["status"] == "superseded"
+
+
+def test_find_note_follows_superseded_by_when_every_copy_is_a_tombstone(kb):
+    docs = kb / "documents"
+    live = docs / "live.md"
+    live.write_text(_note("L", "x", id="other", uid="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+    (docs / "dead.md").write_text(_note("D", "y", id="lrn-shared", status="superseded",
+                                        superseded_by="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+
+    assert note_identity.find_note(docs, note_id="lrn-shared") == live
+
+
+def test_an_edit_keeps_a_tombstone_even_when_the_source_says_superseded_by_null(kb, tmp_path):
+    _add(tmp_path, _note("Retired idea", "v1"))
+    (note,) = _files(kb)
+    uid = _fm(note)["uid"]
+    note.write_text(okf.tombstone_note(note.read_text(), status="superseded", superseded_by="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+
+    _add(tmp_path, _note("Retired idea", "v2", uid=uid, superseded_by=None), "edit.md")
+
+    assert _fm(note)["status"] == "superseded" and _fm(note)["superseded_by"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+
+def test_titles_fold_only_within_the_same_scope(copy):
+    docs = copy / "documents"
+    (docs / "a.md").write_text(_note("Shared words", "1", scope="project-a", created="2026-01-01T00:00:00Z"))
+    (docs / "b.md").write_text(_note("Shared words", "2", scope="project-b", created="2026-02-01T00:00:00Z"))
+    (docs / "c.md").write_text(_note("Shared words", "3", scope="project-a", created="2026-03-01T00:00:00Z"))
+
+    counts = _counts(_migrate(copy, "--apply").output)
+
+    assert counts["groups folded"] == 1 and counts["notes superseded"] == 1
+    assert _fm(docs / "a.md")["status"] == "superseded" and "status" not in _fm(docs / "b.md")
+
+
+def test_a_note_edited_during_the_run_is_left_alone(copy, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    paths = _seed_kb(copy)
+    target = paths["solo"]
+    reads: dict[Path, int] = {}
+    real = note_identity.read_text
+
+    def racing(path):
+        reads[path] = reads.get(path, 0) + 1
+        text = real(path)
+        return text + "edited elsewhere\n" if path == target and reads[path] > 1 and text else text
+
+    monkeypatch.setattr(note_id_migration.note_identity, "read_text", racing)
+
+    report = note_id_migration.migrate(copy / "documents", apply=True)
+
+    assert "uid" not in _fm(target) and len(report.skipped) == 1
+    assert okf.is_uid(_fm(paths["has-uid"])["uid"]) and okf.is_uid(_fm(paths["t-new"])["uid"])

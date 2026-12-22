@@ -152,3 +152,30 @@ def test_rebuild_command_reports_counts(docs, tmp_path, capsys):
     assert note_lifecycle.main(["rebuild", "--db", str(db), "--learnings", str(docs.parent)]) == 0
 
     assert "tombstoned_notes=1 rows_updated=1" in capsys.readouterr().out
+
+
+# ── review round 1 ──────────────────────────────────────────────────────────
+
+
+def test_rebuild_after_a_fold_keeps_the_live_learning_live(docs, conn):
+    live_uid = okf_profile.new_uid()
+    _note(docs, "live-copy", "lrn-shared-123456", uid=live_uid)
+    _note(docs, "folded-copy", "lrn-shared-123456", status="superseded", superseded_by=live_uid)
+    lid = reflect_db.add_learning("one learning, two copies", content_hash="lrn-shared-123456", conn=conn)
+
+    summary = note_lifecycle.rebuild_lifecycle(conn, docs)
+
+    row = reflect_db.get_learning(lid, conn=conn)
+    assert summary["rows_updated"] == 0
+    assert row["is_latest"] == 1 and row["status"] != "superseded" and row["superseded_by_learning_id"] is None
+
+
+def test_retiring_a_learning_tombstones_every_live_copy_and_keeps_dead_ones(docs, conn):
+    live = _note(docs, "a-live", "lrn-dup-654321")
+    dead = _note(docs, "b-dead", "lrn-dup-654321", status="superseded", superseded_by=okf_profile.new_uid())
+    lid = reflect_db.add_learning("duplicated", content_hash="lrn-dup-654321", conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert _keys(live, "status") == {"status": "retired"}
+    assert _keys(dead, "status")["status"] == "superseded"
