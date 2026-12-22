@@ -1055,6 +1055,71 @@ def timeline(explain_row):
     raise click.exceptions.Exit(rc)
 
 
+def _is_real_kb(kb: Path) -> bool:
+    """True when `kb` is the user's live KB (default, $GLOBAL_LEARNINGS_PATH, or the hooks' dir)."""
+    live = {DEFAULT_REPO_PATH, get_repo_path()}
+    hooks_dir = os.environ.get("REFLECT_LEARNINGS_DIR")
+    if hooks_dir:
+        live.add(Path(hooks_dir).expanduser().parent)
+    return kb.expanduser().resolve() in {p.expanduser().resolve() for p in live}
+
+
+@cli.command("migrate-ids")
+@click.option("--kb", "kb", required=True, type=click.Path(file_okay=False, path_type=Path),
+              help="KB home: the directory that holds documents/")
+@click.option("--apply/--dry-run", "apply_", default=False,
+              help="Write the changes (default: dry run, writes nothing)")
+@click.option("--i-have-a-backup", "backed_up", is_flag=True,
+              help="Required to run on the live KB (~/.learnings or $GLOBAL_LEARNINGS_PATH)")
+@click.option("--folded-list", "folded_list", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Also write the folded list WITH titles and file names to this file (mode 600)")
+def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[Path]):
+    """One-time migration to stable note ids (uid) and folded duplicates.
+
+    Adds a uid to every note, and folds notes that are the same learning (same
+    frontmatter id or normalised title, see reflect_kb.note_id_migration) into the
+    newest one, marking the rest `status: superseded` with `superseded_by`. Never
+    deletes or renames a file. Dry run unless --apply. Reindex after applying:
+    note text changed.
+
+    Examples:
+        reflect migrate-ids --kb ./copy-of-kb
+        reflect migrate-ids --kb ./copy-of-kb --apply
+    """
+    from reflect_kb import note_id_migration
+
+    if _is_real_kb(kb) and not backed_up:
+        click.echo(
+            f"refusing to run on the live KB ({kb}). Run it on a copy, or take a backup "
+            "(reflect export) and pass --i-have-a-backup.", err=True)
+        raise click.exceptions.Exit(2)
+    docs = kb / DOCUMENTS_DIR
+    if not docs.is_dir():
+        click.echo(f"no {DOCUMENTS_DIR}/ under {kb}", err=True)
+        raise click.exceptions.Exit(2)
+
+    report = note_id_migration.migrate(docs, apply=apply_)
+    click.echo(f"mode: {'apply' if apply_ else 'dry-run'}")
+    click.echo(f"files before: {report.files_before}")
+    click.echo(f"files after: {report.files_after}")
+    click.echo(f"notes given a uid: {report.uids_assigned}")
+    click.echo(f"groups folded: {report.groups_folded}")
+    click.echo(f"notes superseded: {report.notes_superseded}")
+    click.echo(f"notes without frontmatter (left as is): {report.notes_without_frontmatter}")
+    click.echo(f"skipped (frontmatter not safe to edit): {len(report.skipped)}")
+    click.echo("group sizes: " + (", ".join(f"{s}x{c}" for s, c in sorted(report.group_sizes.items())) or "none"))
+    click.echo("folded list (live <- superseded, each as uid8/title-hash8):")
+    for line in report.anonymous_lines():
+        click.echo(f"  {line}")
+    if folded_list is not None:
+        fd = os.open(folded_list, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(report.detailed_lines()) + "\n")
+        os.chmod(folded_list, 0o600)
+    if apply_ and (report.uids_assigned or report.notes_superseded):
+        click.echo("note text changed: run 'reflect reindex --force' to refresh the index")
+
+
 @click.group("errors")
 def errors_group():
     """Triage the reflect error sink (~/.reflect/errors.json).
