@@ -2196,8 +2196,7 @@ def is_superseded_in_frontmatter(lrn: Learning) -> bool:
 # Retired-note files are named <slug>-<hash6>.md and the drain's note id is
 # lrn-<slug>-<hash6>, so the trailing hash6 links a file name to a candidate id
 # without opening the file. Only files that link to a candidate are read.
-# New notes are <slug>-<uid8> (the ULID's last 8 chars, lowercase Crockford).
-_HASH_TAIL_RE = re.compile(r"[0-9a-f]{6}|[0-9a-hjkmnp-tv-z]{8}")
+_HASH_TAIL_RE = re.compile(r"[0-9a-f]{6}")
 # reflect_forget_sweep.archive_artifact_file suffixes a name collision in
 # .forgotten/ as <stem>.<i><suffix> with i in 1..999. archived/ never suffixes.
 _COLLISION_SUFFIX_RE = re.compile(r"\.[1-9]\d{0,2}$")
@@ -2209,7 +2208,8 @@ def _hash_tail(key: str) -> str:
 
 
 def _may_be_candidate(stem_key: str, want: set[str], tails: set[str]) -> bool:
-    return stem_key in want or _hash_tail(stem_key) in tails
+    # `tails` holds only candidates' own tails: hash6 for old names, uid8 for <slug>-<uid8>.
+    return stem_key in want or stem_key.rsplit("-", 1)[-1] in tails
 
 
 def _fm_id_key(fm: dict[str, Any]) -> str:
