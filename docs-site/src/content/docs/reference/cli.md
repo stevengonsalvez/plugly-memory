@@ -17,7 +17,7 @@ There is exactly one console script, `plugly-memory` (`plugly-memory = "reflect_
 
 | Group | Commands | Needs `[graph]` extra |
 |---|---|---|
-| [Write](#write-commands) | `init`, `add`, `generate-sidecars`, `reindex` | `reindex` only |
+| [Write](#write-commands) | `init`, `add`, `generate-sidecars`, `reindex`, `migrate-ids` | `reindex` only |
 | [Read](#read-commands) | `search`, `stats`, `critical-patterns` | `search` only |
 | [Recall helpers](#recall-helpers) | `rerank`, `embed` | `embed` (hard), `rerank` (degrades) |
 | [Observe](#observe-commands) | `metrics stats`, `errors count/ack/append`, `timeline` | no |
@@ -84,11 +84,25 @@ plugly-memory add --force ./my-solution.md      # required in scripts and CI
 
 Behaviour:
 
-- Destination is `documents/<slug>-<hash6>.md`. The id is `slug(title)[:50]` plus the first 6 hex chars of `sha256(title + "\n" + body)`. Same title and same body gives the same id (idempotent re-add); same title with a different body gives a different file.
-- If the id exists: with `--force` it overwrites; on a TTY it asks; with no TTY it exits **2** with an instruction to use `--force`.
+- A new note is written to `documents/<slug>-<uid8>.md` with a freshly minted `uid` in its frontmatter (`slug(title)[:50]`, `uid8` = last 8 chars of the ULID, lowercase). A `uid` already in the source is kept.
+- A note that already exists is rewritten in place, never duplicated. It is found by `uid`, then by frontmatter `id`, then by the pre-`uid` name `<slug>-<hash6>.md` (`sha256(title + "\n" + body)`). A note found by `uid`, or one you edit inside `documents/`, is just updated. One found by `id` or by the old name is an overwrite: with `--force` it proceeds; on a TTY it asks; with no TTY it exits **2** with an instruction to use `--force`.
+- An edit keeps a tombstone (`status: superseded` / `retired`, `superseded_by`) the source does not carry.
 - Without `--entities`, a heuristic sidecar (no LLM) is written when at least one entity is found.
 - Then it inserts into the graph (needs `[graph]`; failure is a warning and the note is still saved), then runs `qmd update` and `qmd embed` if a `qmd` binary is on `PATH` (30 s and 120 s timeouts).
 - Missing frontmatter or required fields: prints an error and exits **0** without writing.
+
+### `plugly-memory migrate-ids`
+
+One-time migration of an existing KB to stable ids. **Dry run unless `--apply`.**
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--kb DIR` | required | KB home, the directory that holds `documents/`. |
+| `--apply` / `--dry-run` | `--dry-run` | `--apply` writes; the dry run changes nothing. |
+| `--i-have-a-backup` | off | Required for the live KB (`~/.learnings`, `$GLOBAL_LEARNINGS_PATH`, or the hooks' `$REFLECT_LEARNINGS_DIR` parent), for a dry run too. Without it the command exits **2**. |
+| `--folded-list FILE` | none | Also write the folded list with titles and file names to `FILE` (mode 600). The printed list has only `uid8/title-hash8`. |
+
+It gives every note without one a `uid`, and folds duplicates: notes that are the same learning keep the newest and the rest become tombstones (`status: superseded`, `superseded_by: <live uid>`). **Same learning**, transitively: the same frontmatter `id`, or the same normalised title (lowercase, runs of non-alphanumerics as one space). Hook captures (`lrn-mini-*`, `lrn-perm-*`) and empty or "untitled" titles never fold on title. "Newest" is the later `updated`, else `created`, else file mtime. No file is deleted or renamed, so the file count is the same before and after; a second run changes nothing. It prints files before and after, notes given a uid, groups folded, notes superseded, and the folded list. Run `plugly-memory reindex --force` after applying: note text changed.
 
 ### `plugly-memory generate-sidecars`
 

@@ -140,7 +140,7 @@ Rule S9 keeps per-query telemetry out of note frontmatter. The PR rewords it to 
 
 | Key | Values | Notes |
 |---|---|---|
-| `status` | `draft`, `stable`, `deprecated`; absent means stable | Observation notes keep their own `active` or `retired` and are never touched by the serve stamp. |
+| `status` | `draft`, `stable`, `deprecated`, `superseded`, `retired`; absent means stable | `superseded` and `retired` are tombstones (see [KB format](/plugly-memory/reference/kb-format/#uid-the-identity-of-a-note)). Observation notes keep their own `active` or `retired` and are never touched by the serve stamp. |
 | `verified` | one `{by, at}` mapping or a non-empty list, stored as a list | `by` is an actor (`human:<id>`, `process:<id>`, `<producer>/<version>`); `at` needs an explicit offset. |
 | `stale_after` | ISO 8601 instant with offset | A bare date raises `ValueError`. |
 
