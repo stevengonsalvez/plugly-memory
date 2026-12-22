@@ -58,6 +58,15 @@
       "minLength": 1,
       "description": "Primary framework / runtime (e.g. tokio, react, django). Lowercase preferred."
     },
+    "uid": {
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "description": "Stable note identity: a ULID minted when the note is first written and never changed. The file name of a new note is `<slug>-<last 8 chars of uid, lowercase>.md`; an edit rewrites the file that carries the uid. `id` and `name` stay as the legacy keys."
+    },
+    "superseded_by": {
+      "type": ["string", "null"],
+      "description": "Tombstone: the `uid` of the live note that replaces this one. Set together with `status: superseded`; the file is never deleted."
+    },
     "type": {
       "type": "string",
       "minLength": 1,
@@ -179,7 +188,7 @@
     },
     "status": {
       "type": "string",
-      "description": "OKF lifecycle (SPEC 5.4): draft | stable | deprecated; absent means stable. `reflect serve` archive sets `deprecated`. Observation notes (`type: observation`) keep reflect's own `active | retired` (see allOf). Mutable after write (Rule S9 carve-out)."
+      "description": "OKF lifecycle (SPEC 5.4): draft | stable | deprecated; absent means stable. `reflect serve` archive sets `deprecated`. Tombstones: `superseded` (with `superseded_by`) and `retired`; recall skips both. Observation notes (`type: observation`) keep reflect's own `active | retired` (see allOf). Mutable after write (Rule S9 carve-out)."
     },
     "stale_after": {
       "type": "string",
@@ -196,12 +205,12 @@
       },
       "then": {
         "properties": {
-          "status": { "enum": ["active", "retired", "draft", "stable", "deprecated"] }
+          "status": { "enum": ["active", "retired", "superseded", "draft", "stable", "deprecated"] }
         }
       },
       "else": {
         "properties": {
-          "status": { "enum": ["draft", "stable", "deprecated"] }
+          "status": { "enum": ["draft", "stable", "deprecated", "superseded", "retired"] }
         }
       }
     }

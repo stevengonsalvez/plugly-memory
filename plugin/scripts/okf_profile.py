@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import time
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -24,7 +26,8 @@ from typing import Any
 
 OKF_VERSION = "0.2"
 DEFAULT_TYPE = "learning"
-STATUSES = ("draft", "stable", "deprecated")
+# `superseded` and `retired` are the tombstone states (set_top_level_keys / tombstone_text).
+STATUSES = ("draft", "stable", "deprecated", "superseded", "retired")
 # Rule S9 carve-out: the ONLY frontmatter keys that may be rewritten after write.
 LIFECYCLE_KEYS = ("status", "verified", "stale_after")
 DESCRIPTION_MAX = 200
@@ -210,6 +213,93 @@ def to_okf(fm: Mapping[str, Any], body: str = "", *, actor: str, now: Any = None
     """A new frontmatter dict: `type` first, every reflect key kept, OKF keys added."""
     merged = {**fm, **okf_additions(fm, body, actor=actor, now=now)}
     return {"type": merged.pop("type"), **merged}
+
+
+# ---------------------------------------------------------------------------
+# Stable note identity: `uid` (ULID) and the `<slug>-<uid8>` file stem
+# ---------------------------------------------------------------------------
+
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_UID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+
+
+def new_uid(at_ms: int | None = None) -> str:
+    """A ULID: 48-bit millisecond time then 80 random bits, 26 Crockford chars.
+
+    `at_ms` back-dates the time part so a migrated note sorts by its own age.
+    """
+    ms = int(time.time() * 1000) if at_ms is None else max(0, int(at_ms))
+    n = ((ms & ((1 << 48) - 1)) << 80) | int.from_bytes(os.urandom(10), "big")
+    return "".join(_CROCKFORD[(n >> (5 * i)) & 31] for i in range(25, -1, -1))
+
+
+def is_uid(value: Any) -> bool:
+    return isinstance(value, str) and bool(_UID.match(value))
+
+
+def uid8(uid: str) -> str:
+    """The random tail of a ULID, lowercase: the file-name suffix (the head is the clock)."""
+    return uid[-8:].lower()
+
+
+def title_slug(title: str, limit: int = 50) -> str:
+    s = "".join(c if c.isalnum() or c == " " else "" for c in title.lower())
+    return "-".join(s.split())[:limit]
+
+
+def note_stem(title: str, uid: str) -> str:
+    """File stem of a new note: `<slug>-<uid8>`."""
+    return f"{title_slug(title).strip('-') or 'note'}-{uid8(uid)}"
+
+
+# ---------------------------------------------------------------------------
+# Surgical top-level key writes (stdlib; the plugin hooks and DB code use this)
+# ---------------------------------------------------------------------------
+
+
+def set_top_level_keys(text: str, updates: Mapping[str, Any]) -> str:
+    """Set single-line top-level frontmatter keys, touching no other line.
+
+    Raises ValueError when the note has no closed frontmatter block, a key is
+    duplicated, or a key's value spans several lines (never guess at those).
+    `uid` lands right after `type` so it reads first.
+    """
+    lines = text.split("\n")
+    if not lines or not re.match(r"^---\s*(?:#.*)?$", lines[0].rstrip()):
+        raise ValueError("note has no frontmatter block")
+    end = next((i for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") == "---"), None)
+    if end is None:
+        raise ValueError("frontmatter is not closed")
+    eol = "\r" if lines[0].endswith("\r") else ""
+    fm = lines[1:end]
+    for key, value in updates.items():
+        head = re.compile(rf"""^(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')\s*:(\s|$)""")
+        hits = [i for i, line in enumerate(fm) if head.match(line)]
+        if len(hits) > 1:
+            raise ValueError(f"duplicate frontmatter key {key!r}")
+        new = f"{key}: {yaml_value(value)}{eol}"
+        if hits:
+            i = hits[0]
+            if i + 1 < len(fm) and fm[i + 1][:1] in (" ", "\t", "-"):
+                raise ValueError(f"frontmatter key {key!r} spans several lines")
+            fm[i] = new
+        elif key == "uid":
+            at = next((i + 1 for i, line in enumerate(fm) if re.match(r"^type\s*:", line)), 0)
+            fm.insert(at, new)
+        else:
+            fm.append(new)
+    return "\n".join([lines[0], *fm, *lines[end:]])
+
+
+def tombstone_text(text: str, *, status: str, superseded_by: str | None = None) -> str:
+    """Mark a note retired (`status: retired`) or replaced (`status: superseded`
+    plus `superseded_by: <uid of the live note>`). The note stays on disk."""
+    if status not in ("superseded", "retired"):
+        raise ValueError(f"tombstone status must be superseded or retired, got {status!r}")
+    updates: dict[str, Any] = {"status": status}
+    if superseded_by:
+        updates["superseded_by"] = superseded_by
+    return set_top_level_keys(text, updates)
 
 
 # ---------------------------------------------------------------------------

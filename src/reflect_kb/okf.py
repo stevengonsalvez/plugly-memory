@@ -35,14 +35,20 @@ from reflect_kb.okf_profile import (  # noqa: F401  (re-exported API)
     STATUSES,
     actor,
     is_okf_conformant,
+    is_uid,
+    new_uid,
+    note_stem,
     okf_additions,
     okf_problems,
     okf_warnings,
     render_frontmatter,
     strict_iso8601,
+    title_slug,
     to_okf,
+    uid8,
     yaml_value,
 )
+from reflect_kb import okf_profile as _profile
 
 _DELETE = object()
 _UNSET = object()
@@ -266,6 +272,34 @@ def set_lifecycle_fields(
         elif value is not None and fm.get(key) != value:
             changes[key] = value
     return _with_frontmatter(text, changes) if changes else text
+
+
+def set_keys(text: str, updates: Mapping[str, Any]) -> str:
+    """okf_profile.set_top_level_keys, re-parsed: only `updates` may differ, body intact."""
+    before, body = parse_note(text)
+    out = _profile.set_top_level_keys(text, updates)
+    after, new_body = parse_note(out)
+    if after != {**before, **updates} or new_body != body:
+        raise ValueError("frontmatter rewrite would disturb other keys; refusing")
+    return out
+
+
+def set_uid(text: str, uid: str) -> str:
+    """Set the note's `uid`; unchanged text when it already carries it."""
+    if not is_uid(uid):
+        raise ValueError(f"not a ULID: {uid!r}")
+    if parse_note(text)[0].get("uid") == uid:
+        return text
+    return set_keys(text, {"uid": uid})
+
+
+def tombstone_note(text: str, *, status: str, superseded_by: str | None = None) -> str:
+    """Tombstone a note's text (see okf_profile.tombstone_text); verified."""
+    updates: dict[str, Any] = {"status": status}
+    if superseded_by:
+        updates["superseded_by"] = superseded_by
+    _profile.tombstone_text(text, status=status, superseded_by=superseded_by)  # validates status
+    return set_keys(text, updates)
 
 
 def _verified_events(verified: Any) -> list[dict]:
