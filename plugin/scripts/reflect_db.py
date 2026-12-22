@@ -1658,6 +1658,28 @@ def update_learning_status(
             conn=conn,
             autocommit=False,
         )
+    if status in (LearningStatus.SUPERSEDED.value, LearningStatus.REVERTED.value):
+        _tombstone_note(
+            conn, learning_id,
+            "superseded" if status == LearningStatus.SUPERSEDED.value else "retired",
+        )
+
+
+def _tombstone_note(
+    conn: sqlite3.Connection, learning_id: str, status: str, superseded_by: Optional[str] = None,
+) -> None:
+    """Mirror a retirement into the learning's note (tombstone); never fails the caller."""
+    try:
+        import note_lifecycle
+
+        if superseded_by is None:
+            row = conn.execute(
+                "SELECT superseded_by_learning_id FROM learnings WHERE id = ?", (learning_id,)
+            ).fetchone()
+            superseded_by = row[0] if row else None
+        note_lifecycle.tombstone_learning(conn, learning_id, status, superseded_by)
+    except Exception:
+        pass
 
 
 def get_pending_learnings(
@@ -2107,6 +2129,7 @@ def detect_and_resolve_contradictions(
         _append_contradiction_jsonl(
             conn, {"type": CONTRADICTION_EVENT_TYPE, "created_at": _now_iso(), **details},
         )
+        _tombstone_note(conn, older_id, "superseded", learning_id)
         resolved.append(details)
     return resolved
 
