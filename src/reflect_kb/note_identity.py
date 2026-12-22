@@ -54,22 +54,43 @@ def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
             yield path, text
 
 
+def is_tombstoned(fm: dict[str, Any]) -> bool:
+    return (str(fm.get("status") or "").strip().lower() in ("superseded", "retired")
+            or str(fm.get("superseded_by") or "").strip().lower() not in ("", "null", "none", "~"))
+
+
 def find_note(docs_dir: Path, *, uid: str | None = None, note_id: str | None = None) -> Path | None:
-    """The note carrying `uid`; else the first carrying frontmatter `id` == note_id."""
-    by_id: Path | None = None
+    """The note carrying `uid`; else the note carrying frontmatter `id` == note_id.
+
+    Several notes can share an id (folded duplicates). The live one wins; when
+    every copy is a tombstone, follow `superseded_by` to the live note.
+    """
+    by_id: list[tuple[Path, dict[str, Any]]] = []
     for path, text in iter_notes(docs_dir):
         if uid and uid in text and parse(text).get("uid") == uid:
             return path
-        if note_id and by_id is None and note_id in text and str(parse(text).get("id") or "") == note_id:
-            by_id = path
-    return by_id
+        if note_id and note_id in text:
+            fm = parse(text)
+            if str(fm.get("id") or "") == note_id:
+                by_id.append((path, fm))
+    live = next((p for p, fm in by_id if not is_tombstoned(fm)), None)
+    if live is not None or not by_id:
+        return live
+    for _, fm in by_id:
+        target = fm.get("superseded_by")
+        if okf.is_uid(target) and (found := find_note(docs_dir, uid=target)) is not None:
+            return found
+    return by_id[0][0]
 
 
 def write_note(path: Path, data: bytes) -> None:
     """Replace a note atomically (temp file beside it), keeping its mode."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_bytes(data)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         if path.exists():
             shutil.copymode(path, tmp)
         os.replace(tmp, path)

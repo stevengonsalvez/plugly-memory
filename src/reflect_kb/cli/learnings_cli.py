@@ -529,30 +529,34 @@ def add(file_path: str, entities: Optional[str], force: bool):
     # An already-conformant note is copied byte-for-byte, mode included.
     raw = source.read_bytes()
     stored = raw
+    # An edit must not silently revive a tombstoned note: carry its tombstone over.
+    kept = {k: v for k, v in note_identity.frontmatter_of(dest).items()
+            if k in ("status", "superseded_by") and v not in (None, "")
+            and frontmatter.get(k) in (None, "")} if how != "new" else {}
     try:
         text = raw.decode("utf-8")
         normalized = okf.normalize_note(
             text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
         try:
             normalized = okf.set_uid(normalized, uid)
-            # An edit must not silently revive a tombstoned note.
-            kept = {k: v for k, v in note_identity.frontmatter_of(dest).items()
-                    if k in ("status", "superseded_by") and v not in (None, "") and k not in frontmatter}
-            if kept and how != "new":
-                normalized = okf.set_keys(normalized, kept)
         except ValueError as e:
             console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
         if normalized != text:
             stored = normalized.encode("utf-8")
     except (UnicodeDecodeError, ValueError) as e:
         console.print(f"[yellow]Warning: stored verbatim, could not add OKF keys: {e}[/yellow]")
-    if stored is not raw:
+    if kept:
+        try:
+            stored = okf.set_keys(stored.decode("utf-8"), kept).encode("utf-8")
+        except (UnicodeDecodeError, ValueError) as e:
+            console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
+            sys.exit(2)
+    if stored is not raw or source.resolve() != dest.resolve():
         note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
         if source.resolve() != dest.resolve():
             shutil.copymode(source, dest)
+    if stored is not raw:
         content = stored.decode("utf-8")
-    elif source.resolve() != dest.resolve():
-        shutil.copy(source, dest)
 
     # Load or auto-generate entity sidecar
     entities_formatted = None
