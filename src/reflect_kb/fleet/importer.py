@@ -9,9 +9,9 @@ fleet-lambda records three kinds of memory on disk:
   ``pending-corrections.jsonl`` of unprocessed correction signals.
 
 Each entry becomes one markdown document written the same way ``reflect add``
-writes docs: content-addressed filename via
-:func:`~reflect_kb.cli.learnings_cli.generate_document_id` (slug + short hash of
-title+body) so a re-import maps to the same file — idempotent by construction.
+writes docs: a `uid` (ULID) in frontmatter and a `<slug>-<uid8>.md` file name. A
+re-import finds the note by its `content_hash` (or the pre-uid content-addressed
+name) and does not write a second file.
 Every imported doc carries ``quarantine: true`` and ``authority: advisory`` so it
 stays out of the claude/codex recall scope until Fleet explicitly promotes it.
 
@@ -32,7 +32,7 @@ from typing import Any, Iterable, Optional
 
 import yaml
 
-from reflect_kb import okf
+from reflect_kb import note_identity, okf
 from reflect_kb.cli.learnings_cli import (
     DOCUMENTS_DIR,
     generate_document_id,
@@ -131,12 +131,13 @@ class _Doc:
     def content_hash(self) -> str:
         return _content_hash(self.title, self.body)
 
-    def render(self, doc_id: str, occurrences: int) -> str:
+    def render(self, doc_id: str, occurrences: int, uid: str) -> str:
         fm: dict[str, Any] = {
-            # Stable identity — recall reads `id`/`name` for the Learning id and
-            # falls back to "?" when neither is present (recall.py:689). `name`
-            # is the corpus convention; value is the content-addressed doc id
-            # (== filename stem), so promotion out of quarantine keeps identity.
+            # Stable identity: `uid` is the key; recall reads `id`/`name` for the
+            # Learning id and falls back to "?" when neither is present
+            # (recall.py:689). `name` is the corpus convention and equals the file
+            # stem, so promotion out of quarantine keeps identity.
+            "uid": uid,
             "name": doc_id,
             "title": self.title,
             "category": self.category,
@@ -389,6 +390,18 @@ def _bump_occurrences(dest: Path, occurrences: int) -> None:
     dest.write_text(f"---\n{front}\n---\n\n{body.strip()}\n", encoding="utf-8")
 
 
+def _paths_by_content_hash(docs_dir: Path) -> dict[str, Path]:
+    """content_hash -> note, for notes this importer wrote (reads only files that mention one)."""
+    found: dict[str, Path] = {}
+    for path, text in note_identity.iter_notes(docs_dir):
+        if "content_hash" not in text:
+            continue
+        value = note_identity.parse(text).get("content_hash")
+        if isinstance(value, str) and value:
+            found.setdefault(value, path)
+    return found
+
+
 def _write_sidecar(dest: Path, content: str, frontmatter: dict) -> None:
     """Best-effort entity sidecar, mirroring the ``reflect add`` auto path."""
     try:
@@ -419,30 +432,36 @@ def ingest(
     if not dry_run:
         docs_dir.mkdir(parents=True, exist_ok=True)
 
+    imported_by_hash = _paths_by_content_hash(docs_dir)
     for doc in _iter_docs(root, kinds, result):
         try:
-            doc_id = generate_document_id(doc.title, doc.body)
-            dest = docs_dir / f"{doc_id}.md"
             hash_ = doc.content_hash()
+            # Same content is already imported when a note carries its content_hash
+            # (new names are uid-based) or the pre-uid content-addressed name exists.
+            legacy = docs_dir / f"{generate_document_id(doc.title, doc.body)}.md"
+            dest = imported_by_hash.get(hash_) or (legacy if legacy.exists() else None)
 
             if dry_run:
-                # Existence check only — a filename collision means the same
-                # content is already imported (dedupe), not an error.
-                if dest.exists():
+                if dest is not None:
                     result.deduped += 1
                 else:
+                    uid = okf.new_uid()
                     result.imported += 1
-                    result.new_doc_ids.append(doc_id)
+                    result.new_doc_ids.append(okf.note_stem(doc.title, uid))
                 continue
 
+            uid = okf.new_uid()
+            doc_id = dest.stem if dest else okf.note_stem(doc.title, uid)
             entry = ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
             occurrences = int(entry.get("count", 1))
 
-            if dest.exists():
+            if dest is not None:
                 _bump_occurrences(dest, occurrences)
                 result.deduped += 1
             else:
-                content = doc.render(doc_id, occurrences)
+                dest = docs_dir / f"{doc_id}.md"
+                imported_by_hash[hash_] = dest
+                content = doc.render(doc_id, occurrences, uid)
                 dest.write_text(content, encoding="utf-8")
                 frontmatter, _ = parse_frontmatter(content)
                 _write_sidecar(dest, content, frontmatter or {})
