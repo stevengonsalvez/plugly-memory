@@ -86,24 +86,27 @@ def _notes(docs_dir: Path):
             continue
 
 
-def find_note_path(docs_dir: Path, keys: set[str]) -> Optional[Path]:
-    """The note whose `uid`, `id` or `content_hash` is one of `keys`."""
+def find_note_paths(docs_dir: Path, keys: set[str]) -> list[Path]:
+    """Every note whose `uid`, `id` or `content_hash` is one of `keys` (folded copies share an id)."""
     keys = {k for k in keys if k}
+    found: list[Path] = []
     if not keys:
-        return None
+        return found
     for path, text in _notes(docs_dir):
         if not any(k in text for k in keys):
             continue
-        found = read_keys(text, "uid", "id", "content_hash")
-        if keys & set(found.values()):
-            return path
-    return None
+        if keys & set(read_keys(text, "uid", "id", "content_hash").values()):
+            found.append(path)
+    return found
 
 
 def _write(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_bytes(text.encode("utf-8"))
+        with open(tmp, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
         shutil.copymode(path, tmp)
         os.replace(tmp, path)
     finally:
@@ -135,11 +138,16 @@ def tombstone(path: Path, status: str, superseded_by: Optional[str] = None) -> b
     return True
 
 
-def _note_for_row(row: sqlite3.Row, docs_dir: Path) -> Optional[Path]:
+def _notes_for_row(row: sqlite3.Row, docs_dir: Path) -> list[Path]:
     artifact = str(row["artifact_path"] or "")
     if artifact.endswith(".md") and Path(artifact).expanduser().is_file():
-        return Path(artifact).expanduser()
-    return find_note_path(docs_dir, {str(row["content_hash"] or "")})
+        return [Path(artifact).expanduser()]
+    return find_note_paths(docs_dir, {str(row["content_hash"] or "")})
+
+
+def _is_tombstoned(text: str) -> bool:
+    meta = read_keys(text, "status", "superseded_by")
+    return meta.get("status") in TOMBSTONE_STATUSES or bool(meta.get("superseded_by"))
 
 
 def tombstone_learning(
@@ -161,8 +169,8 @@ def tombstone_learning(
         row = conn.execute(
             "SELECT id, content_hash, artifact_path FROM learnings WHERE id = ?", (learning_id,)
         ).fetchone()
-        note = _note_for_row(row, docs_dir) if row else None
-        if note is None:
+        notes = _notes_for_row(row, docs_dir) if row else []
+        if not notes:
             return None
         live_uid = None
         if superseded_by_learning_id:
@@ -170,16 +178,26 @@ def tombstone_learning(
                 "SELECT id, content_hash, artifact_path FROM learnings WHERE id = ?",
                 (superseded_by_learning_id,),
             ).fetchone()
-            live_note = _note_for_row(live_row, docs_dir) if live_row else None
-            live_uid = ensure_uid(live_note) if live_note and live_note != note else None
-        tombstone(note, status, live_uid)
-        return note
+            live_notes = _notes_for_row(live_row, docs_dir) if live_row else []
+            live_notes = [n for n in live_notes if n not in notes]
+            live_notes.sort(key=lambda n: _is_tombstoned(n.read_bytes().decode("utf-8")))  # live copy first
+            live_uid = ensure_uid(live_notes[0]) if live_notes else None
+        # Every copy of the learning (folded duplicates share an id); a copy that is
+        # already a tombstone keeps its state.
+        for note in notes:
+            if not _is_tombstoned(note.read_bytes().decode("utf-8")):
+                tombstone(note, status, live_uid)
+        return notes[0]
     except (OSError, UnicodeDecodeError, ValueError, sqlite3.Error):
         return None
 
 
 def rebuild_lifecycle(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> dict[str, int]:
-    """Copy the notes' tombstones onto reflect.db rows (rows only move toward retired)."""
+    """Copy the notes' tombstones onto reflect.db rows (rows only move toward retired).
+
+    A row whose id/content_hash a live note still carries is skipped: folded duplicates
+    share the live note's id, and their tombstone must not retire the learning.
+    """
     docs_dir = docs_dir or documents_dir()
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
@@ -191,30 +209,25 @@ def rebuild_lifecycle(conn: sqlite3.Connection, docs_dir: Optional[Path] = None)
             by_hash.setdefault(row["content_hash"], []).append(row)
 
     notes: list[dict[str, str]] = []
+    live_keys: set[str] = set()   # ids a live (non-tombstoned) note still carries
+    row_by_uid: dict[str, sqlite3.Row] = {}
     for _, text in _notes(docs_dir):
         meta = read_keys(text, "uid", "id", "content_hash", "status", "superseded_by")
+        keys = {meta.get("id", ""), meta.get("content_hash", "")} - {""}
         if meta.get("status") in TOMBSTONE_STATUSES or meta.get("superseded_by"):
             notes.append(meta)
-    row_by_uid = {
-        m["uid"]: by_hash[h][0]
-        for m in notes if m.get("uid")
-        for h in (m.get("id", ""), m.get("content_hash", "")) if h in by_hash
-    }
-    # A live note is not in `notes`, so resolve superseded_by through a second pass over all notes.
-    uids = {m["superseded_by"] for m in notes if m.get("superseded_by")} - set(row_by_uid)
-    if uids:
-        for _, text in _notes(docs_dir):
-            meta = read_keys(text, "uid", "id", "content_hash")
-            if meta.get("uid") in uids:
-                for h in (meta.get("id", ""), meta.get("content_hash", "")):
-                    if h in by_hash:
-                        row_by_uid[meta["uid"]] = by_hash[h][0]
+        else:
+            live_keys |= keys
+        for h in keys:
+            if meta.get("uid") and h in by_hash:
+                row_by_uid.setdefault(meta["uid"], by_hash[h][0])
 
     summary = {"tombstoned_notes": len(notes), "rows_updated": 0, "rows_unmatched": 0}
     with conn:
         for meta in notes:
+            # A learning with a live copy is still live: a folded duplicate must not retire its row.
             targets = [r for h in (meta.get("id", ""), meta.get("content_hash", ""))
-                       for r in by_hash.get(h, [])]
+                       if h not in live_keys for r in by_hash.get(h, [])]
             if not targets:
                 summary["rows_unmatched"] += 1
                 continue
