@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -168,6 +169,8 @@ def test_plain_approval_captures_medium_learning(tmp_path):
     assert "confidence: medium" in body
     assert "allow-once" in body
     assert "Bash" in body
+    uid = re.search(r'^uid: "?([0-7][0-9A-HJKMNP-TV-Z]{25})"?$', body, re.M).group(1)
+    assert files[0].stem.endswith("-" + uid[-8:].lower())  # <slug>-<uid8>
     assert not armed.exists(), "armed file must be cleared after capture (single shot)"
 
 

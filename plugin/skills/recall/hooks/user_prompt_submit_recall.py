@@ -108,6 +108,14 @@ except ImportError:
     okf_profile = None  # type: ignore[assignment]
 
 
+def _new_uid() -> str:
+    """ULID for a new note (okf_profile.new_uid; same encoding when scripts/ is absent)."""
+    if okf_profile is not None:
+        return okf_profile.new_uid()
+    n = (int(time.time() * 1000) << 80) | int.from_bytes(os.urandom(10), "big")
+    return "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(n >> (5 * i)) & 31] for i in range(25, -1, -1))
+
+
 # --- Tunables ------------------------------------------------------------
 
 # Per-prompt recall is tighter than SessionStart baseline. SessionStart
@@ -465,7 +473,8 @@ def maybe_capture_minilearning(session_id: str, prompt: str) -> bool:
         ld.mkdir(parents=True, exist_ok=True)
         ts = int(time.time())
         slug = f"lrn-mini-{ts}-{session_id[:8]}"
-        path = ld / f"{slug}.md"
+        uid = _new_uid()
+        path = ld / f"{slug}-{uid[-8:].lower()}.md"
         tool = armed_data.get("tool", "unknown")
         tool_input = scrub_secrets(str(armed_data.get("tool_input", ""))[:200])
         tool_response = scrub_secrets(str(armed_data.get("tool_response", ""))[:200])
@@ -481,6 +490,7 @@ def maybe_capture_minilearning(session_id: str, prompt: str) -> bool:
             f"Confidence is `low` — review before relying on it._\n"
         )
         frontmatter = _note_frontmatter({
+            "uid": uid,
             "id": slug,
             "title": title,
             "description": f"User correction after a failed {tool} call: {correction}",
@@ -554,7 +564,8 @@ def maybe_capture_permission_reply(session_id: str, prompt: str) -> bool:
         ld.mkdir(parents=True, exist_ok=True)
         ts = int(time.time())
         slug = f"lrn-perm-{ts}-{session_id[:8]}"
-        path = ld / f"{slug}.md"
+        uid = _new_uid()
+        path = ld / f"{slug}-{uid[-8:].lower()}.md"
         tool = str(armed_data.get("tool", "unknown") or "unknown")
         message = scrub_secrets(str(armed_data.get("message", ""))[:300])
         title = f"Permission decision: {decision} for {tool}"
@@ -569,6 +580,7 @@ def maybe_capture_permission_reply(session_id: str, prompt: str) -> bool:
             f"`high` confidence — they state project policy._\n"
         )
         frontmatter = _note_frontmatter({
+            "uid": uid,
             "id": slug,
             "title": title,
             "description": f"User answered {decision} to a {tool} permission prompt.",

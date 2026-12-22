@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -256,6 +257,9 @@ def test_user_prompt_recall_captures_mini_learning_on_correction(tmp_path):
     files = list(learnings_dir.glob("lrn-mini-*-sess-cor*.md"))
     assert len(files) == 1
     body = files[0].read_text()
+    uid = re.search(r'^uid: "?([0-7][0-9A-HJKMNP-TV-Z]{25})"?$', body, re.M).group(1)
+    assert files[0].stem.endswith("-" + uid[-8:].lower())  # <slug>-<uid8>
+    assert "id: lrn-mini-" in body  # the legacy id key is kept
     assert "confidence: low" in body
     assert "Bash" in body
     assert "--insecure" in body  # the user's correction text appears

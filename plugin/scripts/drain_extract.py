@@ -224,6 +224,7 @@ def render_md(learning: dict, *, source_path: str, session_id: str) -> str:
     created = _now_iso()
     fm = ["---",
           "type: learning",
+          f"uid: {okf_profile.new_uid()}",
           f"id: {_learning_id(learning)}",
           f"created: {created}",
           f"updated: {created}",
