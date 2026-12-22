@@ -1060,12 +1060,24 @@ def timeline(explain_row):
 
 
 def _is_real_kb(kb: Path) -> bool:
-    """True when `kb` is the user's live KB (default, $GLOBAL_LEARNINGS_PATH, or the hooks' dir)."""
-    live = {DEFAULT_REPO_PATH, get_repo_path()}
+    """True when `kb` is, or its documents/ is the same directory as, a live KB's.
+
+    Live = the default, $GLOBAL_LEARNINGS_PATH, and the hooks' $REFLECT_LEARNINGS_DIR.
+    Compares the documents/ directories with samefile, so a copy whose documents/
+    is a symlink to the live one is caught, and so are case-insensitive paths.
+    """
+    live_docs = [DEFAULT_REPO_PATH / DOCUMENTS_DIR, get_repo_path() / DOCUMENTS_DIR]
     hooks_dir = os.environ.get("REFLECT_LEARNINGS_DIR")
     if hooks_dir:
-        live.add(Path(hooks_dir).expanduser().parent)
-    return kb.expanduser().resolve() in {p.expanduser().resolve() for p in live}
+        live_docs.append(Path(hooks_dir).expanduser())
+    docs = kb.expanduser() / DOCUMENTS_DIR
+    for live in live_docs:
+        try:
+            if os.path.samefile(docs, live):
+                return True
+        except OSError:
+            continue  # one of them does not exist: not the same directory
+    return False
 
 
 @cli.command("migrate-ids")
@@ -1111,6 +1123,7 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     click.echo(f"notes superseded: {report.notes_superseded}")
     click.echo(f"notes without frontmatter (left as is): {report.notes_without_frontmatter}")
     click.echo(f"skipped (frontmatter not safe to edit): {len(report.skipped)}")
+    click.echo("title rule: same normalised title only within the same scope and project")
     click.echo("group sizes: " + (", ".join(f"{s}x{c}" for s, c in sorted(report.group_sizes.items())) or "none"))
     click.echo("folded list (live <- superseded, each as uid8/title-hash8):")
     for line in report.anonymous_lines():
