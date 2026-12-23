@@ -77,10 +77,26 @@ def find_note(docs_dir: Path, *, uid: str | None = None, note_id: str | None = N
     if live is not None or not by_id:
         return live
     for _, fm in by_id:
-        target = fm.get("superseded_by")
-        if okf.is_uid(target) and (found := find_note(docs_dir, uid=target)) is not None:
+        if (found := follow_to_live(docs_dir, fm)) is not None:
             return found
     return by_id[0][0]
+
+
+def follow_to_live(docs_dir: Path, fm: dict[str, Any], max_hops: int = 8) -> Path | None:
+    """Follow `superseded_by` from a tombstone to a live note; None at a dead end or a cycle."""
+    seen: set[str] = set()
+    for _ in range(max_hops):
+        target = fm.get("superseded_by")
+        if not okf.is_uid(target) or target in seen:
+            return None
+        seen.add(target)
+        found = find_note(docs_dir, uid=target)
+        if found is None:
+            return None
+        fm = frontmatter_of(found)
+        if not is_tombstoned(fm):
+            return found
+    return None
 
 
 def write_note(path: Path, data: bytes) -> None:

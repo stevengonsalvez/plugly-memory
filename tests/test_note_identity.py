@@ -437,3 +437,24 @@ def test_a_note_edited_during_the_run_is_left_alone(copy, monkeypatch):
 
     assert "uid" not in _fm(target) and len(report.skipped) == 1
     assert okf.is_uid(_fm(paths["has-uid"])["uid"]) and okf.is_uid(_fm(paths["t-new"])["uid"])
+
+
+def test_find_note_follows_a_multi_hop_superseded_by_chain(kb):
+    docs = kb / "documents"
+    u1, u2, u3 = okf.new_uid(), okf.new_uid(), okf.new_uid()
+    (docs / "a.md").write_text(_note("A", "x", id="lrn-chain", status="superseded", superseded_by=u2))
+    (docs / "b.md").write_text(_note("B", "y", id="other", uid=u2, status="superseded", superseded_by=u3))
+    live = docs / "c.md"
+    live.write_text(_note("C", "z", id="other2", uid=u3))
+
+    assert note_identity.find_note(docs, note_id="lrn-chain") == live
+
+
+def test_find_note_survives_a_superseded_by_cycle(kb):
+    docs = kb / "documents"
+    u1, u2 = okf.new_uid(), okf.new_uid()
+    first = docs / "a.md"
+    first.write_text(_note("A", "x", id="lrn-loop", uid=u1, status="superseded", superseded_by=u2))
+    (docs / "b.md").write_text(_note("B", "y", uid=u2, status="superseded", superseded_by=u1))
+
+    assert note_identity.find_note(docs, note_id="lrn-loop") == first
