@@ -415,6 +415,7 @@ def test_schema_accepts_uid_and_tombstone_and_rejects_a_malformed_uid():
 # ── review round 1 ──────────────────────────────────────────────────────────
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
 def test_symlinked_documents_dir_of_the_live_kb_is_refused(kb, tmp_path):
     _seed_kb(kb)
     before = _snapshot(kb)
@@ -904,6 +905,7 @@ with ctx:
 '''
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
 @pytest.mark.parametrize("holder", ["engine", "plugin"])
 @pytest.mark.parametrize("via", ["same path", "symlinked documents"])
 def test_two_processes_exclude_each_other_through_the_shared_lock(tmp_path, holder, via):
@@ -936,6 +938,7 @@ def test_two_processes_exclude_each_other_through_the_shared_lock(tmp_path, hold
     note_identity.release_kb_write_lock(note_identity.acquire_kb_write_lock(contender, 1.0))   # free again
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
 def test_the_engine_lock_belongs_to_the_resolved_folder(tmp_path):
     real = tmp_path / "real-kb" / "documents"
     real.mkdir(parents=True)
@@ -947,6 +950,7 @@ def test_the_engine_lock_belongs_to_the_resolved_folder(tmp_path):
     assert note_identity.lock_path(real).parent == real.parent.resolve()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
 def test_a_note_write_never_goes_through_a_link_planted_at_a_predictable_name(tmp_path):
     note = tmp_path / "n.md"
     note.write_text("old")
@@ -1044,3 +1048,46 @@ def test_the_live_folder_guard_reads_every_settings_file_on_its_own(copy, tmp_pa
         result = _migrate(copy, *args)
         assert result.exit_code == 2 and "refusing" in result.output, (hidden_by, args, result.output)
     assert _snapshot(copy) == before
+
+
+# ── lead round 3 ────────────────────────────────────────────────────────────
+
+_OLD_UID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+
+@pytest.mark.parametrize("odd", ["status: [draft]", "id: lrn-a\nid: lrn-b", "status: stable\nstatus: retired"],
+                         ids=["flow status", "duplicated id", "duplicated status"])
+def test_migrate_ids_never_replaces_an_existing_uid_of_a_note_it_cannot_read(copy, odd):
+    docs = copy / "documents"
+    odd_note = docs / "odd.md"
+    odd_note.write_text(f"---\ntitle: Odd\nuid: {_OLD_UID}\n{odd}\n---\n\nbody\n")
+    fine = docs / "fine.md"
+    fine.write_text(_note("Fine", "x"))
+    before = odd_note.read_bytes()
+
+    result = _migrate(copy, "--apply")
+
+    assert result.exit_code == 0, result.output
+    assert odd_note.read_bytes() == before and _OLD_UID in odd_note.read_text()   # identity is permanent
+    assert okf.is_uid(_fm(fine)["uid"])                                           # the rest still migrates
+    assert "skipped (frontmatter not safe to edit, or changed during the run): 1" in result.output
+
+
+def test_set_uid_refuses_to_replace_a_different_valid_uid():
+    text = f"---\ntitle: t\nuid: {_OLD_UID}\n---\nb\n"
+
+    assert okf.set_uid(text, _OLD_UID) == text
+    with pytest.raises(ValueError):
+        okf.set_uid(text, okf.new_uid())
+
+
+def test_a_new_note_follows_the_umask_not_the_private_temp_file_mode(tmp_path):
+    old = os.umask(0o022)
+    try:
+        created, written = tmp_path / "created.md", tmp_path / "written.md"
+        note_identity.create_note(created, b"x")
+        note_identity.write_note(written, b"x")                 # a new file through the replace path
+    finally:
+        os.umask(old)
+
+    assert created.stat().st_mode & 0o777 == 0o644 and written.stat().st_mode & 0o777 == 0o644

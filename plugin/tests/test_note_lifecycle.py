@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -327,7 +328,7 @@ def test_a_replacing_note_without_a_uid_keeps_the_retirement_pending(docs, conn,
     assert "uid" not in _keys(new, "uid")                            # the replacing note is never written
     assert note_lifecycle.pending_count(conn) == 1
     new_uid = okf_profile.new_uid()
-    new.write_text(new.read_text().replace("type: learning", f"type: learning\nuid: {new_uid}", 1))   # migrate-ids did it
+    note_lifecycle._write(new, new.read_text().replace("type: learning", f"type: learning\nuid: {new_uid}", 1))   # migrate-ids did it
     monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(docs))
     assert note_lifecycle.retry_pending(conn) == 1
     assert _keys(old, "status", "superseded_by") == {"status": "superseded", "superseded_by": new_uid}
@@ -485,6 +486,7 @@ def test_a_database_that_came_with_a_foreign_folder_in_a_pending_row_never_write
     mine = _note(docs, "mine", "lrn-foreign-111111", uid=uid)
     lid = reflect_db.add_learning("restored", content_hash=uid, conn=conn)
     with conn:
+        conn.execute("UPDATE learnings SET status = 'reverted', is_latest = 0 WHERE id = ?", (lid,))
         note_lifecycle.stage_pending(conn, lid, "retired", None, foreign)
 
     assert note_lifecycle.retry_pending(conn, docs) == 0 and note_lifecycle.rebuild_lifecycle(conn, docs)["pending"] == 1
@@ -548,6 +550,7 @@ _KILLED_RETIRE = textwrap.dedent('''
     ("status-mid-write", "kill"),
     ("contradiction-before-note", "old"),
 ], ids=lambda v: v)
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and signals")
 def test_a_process_killed_with_sigkill_between_the_database_and_the_note_loses_no_retirement(tmp_path, where, note_name):
     docs = tmp_path / "kb" / "documents"
     docs.mkdir(parents=True)
@@ -574,6 +577,7 @@ def test_a_process_killed_with_sigkill_between_the_database_and_the_note_loses_n
         reflect_db.close_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and signals")
 def test_write_never_goes_through_a_link_planted_at_a_predictable_name(tmp_path):
     note = tmp_path / "n.md"
     note.write_text("---\nuid: x\n---\nbody\n")
@@ -588,6 +592,7 @@ def test_write_never_goes_through_a_link_planted_at_a_predictable_name(tmp_path)
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".n.md.") and not p.is_symlink()] == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and signals")
 def test_the_lock_belongs_to_the_resolved_folder(tmp_path):
     real = tmp_path / "real-kb" / "documents"
     real.mkdir(parents=True)
@@ -597,3 +602,96 @@ def test_the_lock_belongs_to_the_resolved_folder(tmp_path):
 
     assert note_lifecycle.lock_path(alias / "documents") == note_lifecycle.lock_path(real)
     assert note_lifecycle.lock_path(real).parent == real.parent.resolve()
+
+
+# ── lead round 3 ────────────────────────────────────────────────────────────
+
+
+def test_a_pending_retirement_of_a_learning_that_was_approved_again_writes_nothing(docs, conn, monkeypatch):
+    note, lid, _ = _learn(conn, docs, "revived", "lrn-revived-111111", "revived")
+    real = note_lifecycle._write
+    monkeypatch.setattr(note_lifecycle, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+    assert note_lifecycle.pending_count(conn) == 1
+    monkeypatch.setattr(note_lifecycle, "_write", real)
+    reflect_db.update_learning_status(lid, "approved", conn=conn)        # the owner changed their mind
+
+    note_lifecycle.retry_pending(conn, docs)
+
+    assert "status" not in note.read_text() and note_lifecycle.pending_count(conn) == 0
+
+
+def test_a_failed_staging_step_aborts_the_retirement_instead_of_losing_it(docs, conn, monkeypatch):
+    note, lid, _ = _learn(conn, docs, "stage-fail", "lrn-stage-111111", "stage fails")
+    before = reflect_db.get_learning(lid, conn=conn)["status"]
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(note_lifecycle, "stage_pending", boom)
+
+    with pytest.raises(sqlite3.Error):
+        reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert reflect_db.get_learning(lid, conn=conn)["status"] == before    # rolled back: nothing half done
+    assert "status" not in note.read_text()
+
+
+def test_an_unresolvable_row_is_not_retried_until_the_folder_changes_and_takes_no_lock(docs, conn, monkeypatch):
+    uid = okf_profile.new_uid()
+    lid = reflect_db.add_learning("no note yet", content_hash=uid, conn=conn)
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+    assert note_lifecycle.pending_count(conn) == 1
+    locks = []
+    real = note_lifecycle._kb_write_lock
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def counting(folder):
+        locks.append(folder)
+        with real(folder):
+            yield
+
+    monkeypatch.setattr(note_lifecycle, "_kb_write_lock", counting)
+
+    assert note_lifecycle.retry_pending(conn, docs) == 0                  # one look: still nothing
+    first = len(locks)
+    assert note_lifecycle.retry_pending(conn, docs) == 0 and note_lifecycle.retry_pending(conn, docs) == 0
+    assert len(locks) == first                                            # nothing changed: no more lock, no reread
+
+    note = _note(docs, "arrives", "lrn-arrives-111111", uid=uid)          # the folder changed
+    assert note_lifecycle.retry_pending(conn, docs) == 1
+    assert _keys(note, "status") == {"status": "retired"}
+
+
+def test_the_owner_can_drop_a_pending_retirement(docs, conn, tmp_path, capsys):
+    db = tmp_path / "drop.db"
+    c = reflect_db.init_db(db)
+    lid = reflect_db.add_learning("never gets a note", content_hash="lrn-drop-111111", conn=c)
+    reflect_db.update_learning_status(lid, "reverted", conn=c)
+    reflect_db.close_all()
+    args = ["--db", str(db), "--learnings", str(docs.parent)]
+    assert note_lifecycle.main(["pending", *args]) == 0 and "pending=1" in capsys.readouterr().out
+
+    assert note_lifecycle.main(["pending", *args, "--drop", lid]) == 0
+
+    assert "dropped=1" in capsys.readouterr().out
+    assert note_lifecycle.main(["pending", *args]) == 0 and "pending=0" in capsys.readouterr().out
+
+
+def test_a_row_without_a_stored_folder_uses_the_folder_it_is_retried_in(tmp_path, conn, monkeypatch):
+    here = tmp_path / "here" / "documents"
+    elsewhere = tmp_path / "elsewhere" / "documents"
+    here.mkdir(parents=True)
+    elsewhere.mkdir(parents=True)
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(elsewhere))           # the process env points somewhere else
+    note, lid, _ = _learn(conn, here, "bare", "lrn-bare-111111", "bare row")
+    with conn:
+        conn.execute("UPDATE learnings SET status = 'reverted', is_latest = 0 WHERE id = ?", (lid,))
+        note_lifecycle.stage_pending(conn, lid, "retired", None, here)
+        conn.execute("UPDATE note_tombstone_pending SET docs_dir = ''")
+
+    assert note_lifecycle.retry_pending(conn, here) == 1
+
+    assert _keys(note, "status") == {"status": "retired"}

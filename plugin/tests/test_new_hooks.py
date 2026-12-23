@@ -345,3 +345,25 @@ def test_a_hook_note_is_never_visible_half_written_and_never_replaces_another(tm
     with pytest.raises(FileExistsError):
         hook._create_whole(path, "other")
     assert path.read_text() == "whole" and [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_a_hook_note_follows_the_umask_and_the_fallback_is_synced(tmp_path, monkeypatch):
+    import errno
+
+    hook = _load_user_prompt_hook()
+    old = os.umask(0o022)
+    try:
+        path = tmp_path / "lrn-perm-1-aaaaaaaa.md"
+        hook._create_whole(path, "text")
+        assert path.stat().st_mode & 0o777 == 0o644
+
+        synced = []
+        real_fsync = os.fsync
+        monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+        monkeypatch.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no links")))
+        fallback = tmp_path / "lrn-perm-2-bbbbbbbb.md"
+        hook._create_whole(fallback, "text")
+    finally:
+        os.umask(old)
+
+    assert fallback.read_text() == "text" and len(synced) >= 2          # the temp file and the fallback copy
