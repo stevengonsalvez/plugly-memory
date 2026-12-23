@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
+from contextlib import contextmanager
 import re
 import shutil
 import sqlite3
@@ -41,7 +43,39 @@ import okf_profile  # noqa: E402
 TOMBSTONE_STATUSES = ("superseded", "retired")
 _PENDING_DDL = """CREATE TABLE IF NOT EXISTS note_tombstone_pending (
     learning_id TEXT PRIMARY KEY, status TEXT NOT NULL, superseded_by_learning_id TEXT,
+    docs_dir TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1)"""
+# One lock for every writer of a KB's notes; engine side: reflect_kb.note_identity.LOCK_NAME.
+LOCK_NAME = ".notes-write.lock"
+LOCK_WAIT_S = 10.0
+
+
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory lock available to this script
+    fcntl = None
+
+
+@contextmanager
+def _kb_write_lock(docs_dir: Path):
+    """The KB write lock shared with add and migrate-ids; a busy lock raises TombstoneWriteError."""
+    if fcntl is None:
+        yield
+        return
+    with open(docs_dir.parent / LOCK_NAME, "a+") as handle:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TombstoneWriteError("the notes folder is locked by another writer") from exc
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 class TombstoneWriteError(OSError):
@@ -149,10 +183,10 @@ def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8) -> Path:
     """`path`, or the live note its `superseded_by` chain ends at (path itself on a dead end or cycle)."""
     current, seen = path, set()
     for _ in range(max_hops):
-        meta = read_keys(current.read_bytes().decode("utf-8"), "status", "superseded_by")
-        if meta.get("status") not in TOMBSTONE_STATUSES and not meta.get("superseded_by"):
+        text = current.read_bytes().decode("utf-8")
+        if not _is_tombstoned(text):
             return current
-        target = meta.get("superseded_by", "")
+        target = read_keys(text, "superseded_by").get("superseded_by", "")
         if not okf_profile.is_uid(target) or target in seen:
             return path
         seen.add(target)
@@ -214,30 +248,34 @@ def pending_count(conn: sqlite3.Connection) -> int:
 
 
 def record_pending(conn: sqlite3.Connection, learning_id: str, status: str,
-                   superseded_by_learning_id: Optional[str], error: str) -> None:
-    """Keep a retirement whose note write failed; retry_pending tries it again."""
+                   superseded_by_learning_id: Optional[str], error: str,
+                   docs_dir: Optional[Path] = None) -> None:
+    """Keep a retirement whose note write failed; retry_pending tries it again, in the same folder."""
     _ensure_pending(conn)
     with conn:
         conn.execute(
-            "INSERT INTO note_tombstone_pending (learning_id, status, superseded_by_learning_id, error) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT(learning_id) DO UPDATE SET "
+            "INSERT INTO note_tombstone_pending "
+            "(learning_id, status, superseded_by_learning_id, docs_dir, error) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(learning_id) DO UPDATE SET "
             "status = excluded.status, superseded_by_learning_id = excluded.superseded_by_learning_id, "
-            "error = excluded.error, attempts = attempts + 1",
-            (learning_id, status, superseded_by_learning_id, error[:200]))
+            "docs_dir = excluded.docs_dir, error = excluded.error, attempts = attempts + 1",
+            (learning_id, status, superseded_by_learning_id, str(docs_dir or ""), error[:200]))
 
 
 def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> int:
-    """Try every kept retirement again; returns how many are now written (or have no note left)."""
+    """Try every kept retirement again, in the folder it was made for; returns how many are now
+    written (or have no note to write). Anything else stays kept."""
     if not _has_pending_table(conn):     # never create the table just to look: exports must round-trip
         return 0
     rows = conn.execute(
-        "SELECT learning_id, status, superseded_by_learning_id FROM note_tombstone_pending").fetchall()
+        "SELECT learning_id, status, superseded_by_learning_id, docs_dir FROM note_tombstone_pending").fetchall()
     done = 0
-    for learning_id, status, superseded_by in rows:
+    for learning_id, status, superseded_by, stored_dir in rows:
+        folder = Path(stored_dir) if stored_dir else docs_dir   # the folder the retirement was made for
         try:
-            tombstone_learning(conn, learning_id, status, superseded_by, docs_dir)
+            tombstone_learning(conn, learning_id, status, superseded_by, folder)
         except TombstoneWriteError as exc:
-            record_pending(conn, learning_id, status, superseded_by, str(exc))
+            record_pending(conn, learning_id, status, superseded_by, str(exc), folder)
             continue
         with conn:
             conn.execute("DELETE FROM note_tombstone_pending WHERE learning_id = ?", (learning_id,))
@@ -251,14 +289,17 @@ def tombstone_learning(
     status: str,
     superseded_by_learning_id: Optional[str] = None,
     docs_dir: Optional[Path] = None,
-) -> Optional[Path]:
-    """Tombstone the note behind a DB learning. Best effort: None when there is no note.
+) -> str:
+    """Tombstone the notes behind a DB learning.
 
+    Returns "tombstoned", or "no-note" when the folder holds no note for it (nothing to write).
+    Raises TombstoneWriteError for everything that left a note unwritten (folder missing, read or
+    write error, the replacing note's uid not written, the notes lock busy): keep the retirement.
     The replacing note gets a uid if it has none, so `superseded_by` is always a uid.
     """
     docs_dir = docs_dir or documents_dir()
     if not docs_dir.is_dir():
-        return None
+        raise TombstoneWriteError(f"notes folder is missing: {docs_dir}")
     try:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
@@ -266,30 +307,31 @@ def tombstone_learning(
         ).fetchone()
         notes = _notes_for_row(row, docs_dir) if row else []
         if not notes:
-            return None
-        live_uid = None
+            return "no-note"
+        live_notes: list[Path] = []
         if superseded_by_learning_id:
             live_row = conn.execute(
                 "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?",
                 (superseded_by_learning_id,),
             ).fetchone()
-            live_notes = _notes_for_row(live_row, docs_dir) if live_row else []
-            live_notes = [n for n in live_notes if n not in notes]
+            live_notes = [n for n in (_notes_for_row(live_row, docs_dir) if live_row else []) if n not in notes]
             live_notes.sort(key=lambda n: _is_tombstoned(n.read_bytes().decode("utf-8")))  # live copy first
-            live_uid = ensure_uid(live_notes[0]) if live_notes else None
-        # Every copy of the learning (folded duplicates share an id); a copy that is
-        # already a tombstone keeps its state.
-        for note in notes:
-            if not _is_tombstoned(note.read_bytes().decode("utf-8")):
-                try:
+        with _kb_write_lock(docs_dir):
+            live_uid = None
+            if live_notes:
+                live_uid = ensure_uid(live_notes[0])
+                if live_uid is None:
+                    raise TombstoneWriteError(f"{live_notes[0].name}: its uid could not be written")
+            # Every copy of the learning (folded duplicates share an id); a copy that is
+            # already a tombstone keeps its state.
+            for note in notes:
+                if not _is_tombstoned(note.read_bytes().decode("utf-8")):
                     tombstone(note, status, live_uid)
-                except OSError as exc:
-                    raise TombstoneWriteError(f"{note.name}: {exc}") from exc
-        return notes[0]
+        return "tombstoned"
     except TombstoneWriteError:
         raise
-    except (OSError, UnicodeDecodeError, ValueError, sqlite3.Error):
-        return None
+    except (OSError, UnicodeDecodeError, ValueError, sqlite3.Error) as exc:
+        raise TombstoneWriteError(str(exc)) from exc
 
 
 def rebuild_lifecycle(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> dict[str, int]:
