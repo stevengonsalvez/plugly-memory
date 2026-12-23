@@ -69,6 +69,7 @@ Every write path puts a `uid` in frontmatter: a ULID (26 characters, Crockford b
 
 - **An edit rewrites the same file.** `plugly-memory add` looks for an existing note by `uid`, then by frontmatter `id`, then by the pre-`uid` file name, and rewrites that file in place. It makes a new `<slug>-<uid8>.md` only for a note it cannot find. Adding a note that is already in `documents/` edits it where it lives.
 - **A tombstone keeps the file.** Retiring or superseding a note writes `status: retired`, or `status: superseded` plus `superseded_by: <uid of the live note>`, into its frontmatter. No file is deleted. Recall skips tombstoned notes. An `add` edit keeps a tombstone the source does not carry.
+- **A retirement is not lost.** If the note write fails, the retirement is kept in the DB (`note_tombstone_pending`) and tried again on the next retire and on every rebuild. A retire only touches notes inside the selected notes folder, and an `artifact_path` is used only if it is there and the note carries the learning's id.
 - **reflect.db follows the notes.** The notes carry the lifecycle; the DB keeps the volatile counters. `kb_import` re-derives the restored DB's lifecycle from the notes, and `python plugin/scripts/note_lifecycle.py rebuild` does the same on demand. A DB-only retirement from before tombstones existed is never undone.
 
 Known limit: the graph index does not drop the old text of an edited note until `plugly-memory reindex --force` (incremental reindex with deletes is a later slice).
