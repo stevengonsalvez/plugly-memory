@@ -23,7 +23,7 @@ from rich.table import Table
 from rich.panel import Panel
 
 from reflect_kb import __version__
-from reflect_kb import note_identity, okf
+from reflect_kb import note_identity, okf, outbound
 from reflect_kb.cli import reindex_job
 from reflect_kb.metrics import write_metric
 from reflect_kb import errors as _err
@@ -308,7 +308,7 @@ def _get_graph_engine():
 @click.pass_context
 def cli(ctx):
     """plugly-memory: knowledge base with GraphRAG search."""
-    if ctx.invoked_subcommand != "migrate":
+    if ctx.invoked_subcommand not in ("migrate", "sync"):
         ensure_repo_exists()
 
 
@@ -936,9 +936,7 @@ def init():
         # Create .gitignore if missing
         gitignore = repo / ".gitignore"
         if not gitignore.exists():
-            gitignore.write_text(
-                f".venv/\n__pycache__/\n*.pyc\nnano_graphrag_cache/\n{note_identity.LOCK_NAME}\n"
-            )
+            gitignore.write_text(outbound.kb_gitignore_text())
 
         subprocess.run(
             ["git", "add", "."], cwd=str(repo), capture_output=True
@@ -1297,12 +1295,14 @@ from reflect_kb.cli.metrics_cli import metrics_group as _metrics_group  # noqa: 
 from reflect_kb.cli.issues_cli import issues_group as _issues_group  # noqa: E402
 from reflect_kb.cli.serve_cli import serve_command as _serve_command  # noqa: E402
 from reflect_kb.cli.fleet_cli import fleet_group as _fleet_group  # noqa: E402
+from reflect_kb.cli.sync_cli import sync_group as _sync_group  # noqa: E402
 
 cli.add_command(_metrics_group)
 cli.add_command(errors_group)
 cli.add_command(_issues_group)
 cli.add_command(_serve_command)
 cli.add_command(_fleet_group)
+cli.add_command(_sync_group)
 
 
 if __name__ == "__main__":
