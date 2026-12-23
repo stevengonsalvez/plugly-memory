@@ -65,7 +65,7 @@ Create the KB layout and a git repo at the KB root.
 plugly-memory init
 ```
 
-Creates `documents/` and `nano_graphrag_cache/`. If the root is not already a git repo it runs `git init`, writes a `.gitignore` (`.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`) if missing, and makes an initial commit. Idempotent. No flags. Default root is `~/.learnings` (older docs said `~/.claude/global-learnings`; that is wrong for 0.3.0).
+Creates `documents/` and `nano_graphrag_cache/`. If the root is not already a git repo it runs `git init`, writes a `.gitignore` (`.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`, `.notes-write.lock`) if missing, and makes an initial commit. Idempotent. No flags. Default root is `~/.learnings` (older docs said `~/.claude/global-learnings`; that is wrong for 0.3.0).
 
 ### `plugly-memory add FILE_PATH`
 
@@ -74,7 +74,8 @@ Add one note. The file needs YAML frontmatter with at least `title`, `category`,
 | Flag | Default | Effect |
 |---|---|---|
 | `-e, --entities PATH` | none | Use this `.entities.yaml` sidecar instead of auto-extracting. Copied next to the note. |
-| `-f, --force` | off | Overwrite an existing note with the same generated id without prompting. |
+| `-f, --force` | off | Overwrite an existing note without prompting. |
+| `--restore` | off | Let this file's `status` / `superseded_by` replace a retired or superseded note's tombstone. Without it an edit never revives a note. |
 
 ```bash
 plugly-memory add ./my-solution.md
@@ -85,8 +86,8 @@ plugly-memory add --force ./my-solution.md      # required in scripts and CI
 Behaviour:
 
 - A new note is written to `documents/<slug>-<uid8>.md` with a freshly minted `uid` in its frontmatter (`slug(title)[:50]`, `uid8` = last 8 chars of the ULID, lowercase). A `uid` already in the source is kept.
-- A note that already exists is rewritten in place, never duplicated. It is found by `uid`, then by frontmatter `id`, then by the pre-`uid` name `<slug>-<hash6>.md` (`sha256(title + "\n" + body)`). A note found by `uid`, or one you edit inside `documents/`, is just updated. One found by `id` or by the old name is an overwrite: with `--force` it proceeds; on a TTY it asks; with no TTY it exits **2** with an instruction to use `--force`.
-- An edit keeps a tombstone (`status: superseded` / `retired`, `superseded_by`) the source does not carry.
+- A note that already exists is rewritten in place, never duplicated. It is found by `uid`, then by frontmatter `id`, then by the pre-`uid` name `<slug>-<hash6>.md` (`sha256(title + "\n" + body)`). A note you edit where it lives (inside `documents/`) is just updated. Anything else that lands on an existing note is an overwrite, a file from elsewhere naming its `uid` included, and so is the same title and body added twice: with `--force` it proceeds; on a TTY it asks; with no TTY it exits **2** with an instruction to use `--force`.
+- An edit keeps the tombstone (`status: superseded` / `retired`, `superseded_by`) whatever the source says; only `--restore` removes it. New notes are created exclusively, so a name that appeared meanwhile is never overwritten.
 - Without `--entities`, a heuristic sidecar (no LLM) is written when at least one entity is found.
 - Then it inserts into the graph (needs `[graph]`; failure is a warning and the note is still saved), then runs `qmd update` and `qmd embed` if a `qmd` binary is on `PATH` (30 s and 120 s timeouts).
 - Missing frontmatter or required fields: prints an error and exits **0** without writing.
@@ -100,9 +101,11 @@ One-time migration of an existing KB to stable ids. **Dry run unless `--apply`.*
 | `--kb DIR` | required | KB home, the directory that holds `documents/`. |
 | `--apply` / `--dry-run` | `--dry-run` | `--apply` writes; the dry run changes nothing. |
 | `--i-have-a-backup` | off | Required for the live KB (`~/.learnings`, `$GLOBAL_LEARNINGS_PATH`, or the hooks' `$REFLECT_LEARNINGS_DIR` parent), for a dry run too. Without it the command exits **2**. |
-| `--folded-list FILE` | none | Also write the folded list with titles and file names to `FILE` (mode 600). The printed list has only `uid8/title-hash8`. |
+| `--folded-list FILE` | none | Also write the folded and review lists with titles and file names to `FILE`, a **new** file (mode 600, never inside a notes folder). The printed lists have only `uid8/title-hash8`. |
 
-It gives every note without one a `uid`, and folds duplicates: notes that are the same learning keep the newest and the rest become tombstones (`status: superseded`, `superseded_by: <live uid>`). **Same learning**, transitively: the same frontmatter `id`, or the same normalised title (lowercase, runs of non-alphanumerics as one space). Hook captures (`lrn-mini-*`, `lrn-perm-*`) and empty or "untitled" titles never fold on title. "Newest" is the later `updated`, else `created`, else file mtime. No file is deleted or renamed, so the file count is the same before and after; a second run changes nothing. It prints files before and after, notes given a uid, groups folded, notes superseded, and the folded list. Run `plugly-memory reindex --force` after applying: note text changed.
+It gives every note without one a `uid`, and folds exact duplicates only: live notes with the **same frontmatter `id` and the same body after trimming** (compared as written, no Unicode normalisation). The newest (`updated`, else `created`, else mtime) stays; the rest become tombstones (`status: superseded`, `superseded_by: <live uid>`). Notes that share an `id` but differ in body, or share a normalised title in one `scope` and `project`, are only **listed for you to decide**; nothing about them changes. Hook captures (`lrn-mini-*`, `lrn-perm-*`) never fold. No file is deleted or renamed, so the file count is the same before and after.
+
+How a run is kept safe: it holds the KB write lock (`.notes-write.lock`, beside `documents/`) that `add` and the retire path also take: a second migration exits **2**, `add` waits up to 10 s and then exits **2** without writing, and a retire is kept and retried later, re-reads every member of a group right before writing and leaves the whole group alone if one changed, writes the winner before the losers that point at it, and keeps each file's mtime. A run killed at any point is run again and ends right; a second run changes nothing. The report file is created exclusively, only after the run finished (it must not exist, may not be a symlink, and may not be inside a notes folder), so a refused run leaves none. The live-KB check also covers the folder the hooks use, read from the `env` block of Claude settings as well as the shell. Run `plugly-memory reindex --force` after applying: note text changed.
 
 ### `plugly-memory generate-sidecars`
 

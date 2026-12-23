@@ -38,6 +38,7 @@ console = Console(stderr=True)
 DEFAULT_REPO_PATH = Path.home() / ".learnings"
 DOCUMENTS_DIR = "documents"
 CACHE_DIR = "nano_graphrag_cache"
+WRITE_LOCK_WAIT_S = 10.0  # how long add waits for a migration or another writer
 
 
 def get_repo_path() -> Path:
@@ -147,6 +148,9 @@ def _resolve_note_target(
         legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
         if legacy.exists():
             existing, how = legacy, "name"
+        else:
+            existing = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
+            how = "text" if existing is not None else ""
     if existing is not None:
         kept = note_identity.frontmatter_of(existing).get("uid")
         return (kept if okf.is_uid(kept) else (src_uid or okf.new_uid())), existing, how
@@ -157,6 +161,97 @@ def _resolve_note_target(
         uid = okf.new_uid()
         dest = docs_dir / f"{okf.note_stem(frontmatter['title'], uid)}.md"
     return uid, dest, "new"
+
+
+def _write_note_under_lock(
+    repo: Path, source: Path, frontmatter: Dict[str, Any], body: str, force: bool, restore: bool,
+) -> tuple[str, Path, str, str]:
+    """Resolve the target and write the note while the KB write lock is held.
+
+    Returns (stored text, destination, uid, how the destination was found).
+    """
+    uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
+    content = source.read_text()
+    _confirm_overwrite(dest, how, force)
+
+    raw = source.read_bytes()
+    for _attempt in range(5):
+        stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
+        if how != "new":
+            if stored is not raw or source.resolve() != dest.resolve():
+                note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
+                if source.resolve() != dest.resolve():
+                    shutil.copymode(source, dest)
+            break
+        try:
+            note_identity.create_note(dest, stored)   # exclusive: a name taken meanwhile is never overwritten
+        except FileExistsError:
+            uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
+            _confirm_overwrite(dest, how, force)   # the clash may now point at an existing note
+            continue
+        shutil.copymode(source, dest)
+        break
+    else:
+        console.print("[red]Error: could not find a free file name for the new note.[/red]")
+        sys.exit(2)
+    if stored is not raw:
+        content = stored.decode("utf-8")
+
+    return content, dest, uid, how
+
+
+def _confirm_overwrite(dest: Path, how: str, force: bool) -> None:
+    """Only a note edited where it lives is a plain edit. Anything else that lands on an existing
+    note (a file from elsewhere, even one naming its uid) overwrites it: --force, a confirmation,
+    or exit 2 without a TTY. Click's Exit(0) when the user declines."""
+    if not dest.exists() or how == "self":
+        return
+    if force:
+        return
+    if not sys.stdin.isatty():
+        console.print(
+            f"[red]Error: document {dest.name} already exists and stdin is not a TTY.[/red]\n"
+            f"[red]Re-run with --force to overwrite, or update the source title/body so the "
+            f"generated id differs.[/red]"
+        )
+        sys.exit(2)
+    if not click.confirm(f"Document {dest.name} exists. Overwrite?"):
+        raise click.exceptions.Exit(0)
+
+
+def _stored_text(
+    raw: bytes, source: Path, dest: Path, uid: str, how: str, frontmatter: Dict[str, Any], restore: bool,
+) -> bytes:
+    """The bytes to store: OKF keys the note is missing, its uid, and any tombstone it already has.
+
+    OKF v0.2 profile: only frontmatter lines are added; body bytes never change. An
+    already-conformant note with a uid is stored byte-for-byte. An edit never revives a
+    retired or superseded note: its tombstone stays whatever the source says, unless
+    `add --restore` was given.
+    """
+    stored = raw
+    old = note_identity.frontmatter_of(dest) if how != "new" else {}
+    kept = {} if restore or not okf.is_tombstone(old.get("status"), old.get("superseded_by")) else {
+        k: old[k] for k in ("status", "superseded_by") if old.get(k) not in (None, "")}
+    try:
+        text = raw.decode("utf-8")
+        normalized = okf.normalize_note(
+            text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
+        try:
+            normalized = okf.set_uid(normalized, uid)
+        except ValueError as e:
+            console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
+        if normalized != text:
+            stored = normalized.encode("utf-8")
+    except (UnicodeDecodeError, ValueError) as e:
+        console.print(f"[yellow]Warning: stored verbatim, could not add OKF keys: {e}[/yellow]")
+    if kept:
+        try:
+            stored = okf.set_keys(stored.decode("utf-8"), kept).encode("utf-8")
+        except (UnicodeDecodeError, ValueError) as e:
+            console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
+            sys.exit(2)
+    return stored
 
 
 def iter_documents(errors: Optional[List[str]] = None):
@@ -476,7 +571,11 @@ def embed(query: str):
     "--force", "-f", is_flag=True, default=False,
     help="Overwrite an existing document with the same generated ID without prompting.",
 )
-def add(file_path: str, entities: Optional[str], force: bool):
+@click.option(
+    "--restore", is_flag=True, default=False,
+    help="Let this file's status/superseded_by replace a retired or superseded note's tombstone.",
+)
+def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
     """Add a learning document to the knowledge base.
 
     The document should have YAML frontmatter with at least:
@@ -503,60 +602,16 @@ def add(file_path: str, entities: Optional[str], force: bool):
         return
 
     repo = get_repo_path()
-    uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
-
-    # A note found by its uid (or being edited where it lives) is an intended edit.
-    if dest.exists() and how not in ("self", "uid"):
-        # If --force is set, overwrite silently. Else require a TTY for the
-        # confirm prompt — click.confirm under a non-TTY pipe silently aborts,
-        # which used to make ingest pipelines drop files invisibly. Now we
-        # fail loudly with an instruction to retry with --force.
-        if force:
-            pass  # overwrite below
-        elif not sys.stdin.isatty():
-            console.print(
-                f"[red]Error: document {dest.name} already exists and stdin is not a TTY.[/red]\n"
-                f"[red]Re-run with --force to overwrite, or update the source title/body so the "
-                f"generated id differs.[/red]"
-            )
-            sys.exit(2)
-        else:
-            if not click.confirm(f"Document {dest.name} exists. Overwrite?"):
-                return
-
-    # OKF v0.2 profile: store the note with the OKF keys it is missing. Only
-    # frontmatter lines are added; body bytes (and so the doc id) never change.
-    # An already-conformant note is copied byte-for-byte, mode included.
-    raw = source.read_bytes()
-    stored = raw
-    # An edit must not silently revive a tombstoned note: carry its tombstone over.
-    kept = {k: v for k, v in note_identity.frontmatter_of(dest).items()
-            if k in ("status", "superseded_by") and v not in (None, "")
-            and frontmatter.get(k) in (None, "")} if how != "new" else {}
+    (repo / DOCUMENTS_DIR).mkdir(parents=True, exist_ok=True)
     try:
-        text = raw.decode("utf-8")
-        normalized = okf.normalize_note(
-            text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
-        try:
-            normalized = okf.set_uid(normalized, uid)
-        except ValueError as e:
-            console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
-        if normalized != text:
-            stored = normalized.encode("utf-8")
-    except (UnicodeDecodeError, ValueError) as e:
-        console.print(f"[yellow]Warning: stored verbatim, could not add OKF keys: {e}[/yellow]")
-    if kept:
-        try:
-            stored = okf.set_keys(stored.decode("utf-8"), kept).encode("utf-8")
-        except (UnicodeDecodeError, ValueError) as e:
-            console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
-            sys.exit(2)
-    if stored is not raw or source.resolve() != dest.resolve():
-        note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
-        if source.resolve() != dest.resolve():
-            shutil.copymode(source, dest)
-    if stored is not raw:
-        content = stored.decode("utf-8")
+        lock = note_identity.acquire_kb_write_lock(repo / DOCUMENTS_DIR, WRITE_LOCK_WAIT_S)
+    except note_identity.KbBusy as exc:
+        console.print(f"[red]Error: {exc}. Nothing was written; retry when it finishes.[/red]")
+        sys.exit(2)
+    try:
+        content, dest, uid, how = _write_note_under_lock(repo, source, frontmatter, body, force, restore)
+    finally:
+        note_identity.release_kb_write_lock(lock)
 
     # Load or auto-generate entity sidecar
     entities_formatted = None
@@ -882,7 +937,7 @@ def init():
         gitignore = repo / ".gitignore"
         if not gitignore.exists():
             gitignore.write_text(
-                ".venv/\n__pycache__/\n*.pyc\nnano_graphrag_cache/\n"
+                f".venv/\n__pycache__/\n*.pyc\nnano_graphrag_cache/\n{note_identity.LOCK_NAME}\n"
             )
 
         subprocess.run(
@@ -1059,19 +1114,43 @@ def timeline(explain_row):
     raise click.exceptions.Exit(rc)
 
 
-def _is_real_kb(kb: Path) -> bool:
-    """True when `kb` is, or its documents/ is the same directory as, a live KB's.
+def _claude_settings_env() -> dict[str, str]:
+    """The `env` blocks of Claude settings: where the hooks get their variables from."""
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    files = [config / "settings.json", Path.cwd() / ".claude" / "settings.json",
+             Path.cwd() / ".claude" / "settings.local.json"]
+    merged: dict[str, str] = {}
+    for f in files:
+        try:
+            env = json.loads(f.read_text(encoding="utf-8")).get("env", {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(env, dict):
+            merged.update({str(k): str(v) for k, v in env.items()})
+    return merged
 
-    Live = the default, $GLOBAL_LEARNINGS_PATH, and the hooks' $REFLECT_LEARNINGS_DIR.
-    Compares the documents/ directories with samefile, so a copy whose documents/
-    is a symlink to the live one is caught, and so are case-insensitive paths.
+
+def _live_documents_dirs() -> list[Path]:
+    """Every documents/ folder a live KB uses: the default, the env, and what the hooks see.
+
+    The hooks read REFLECT_LEARNINGS_DIR (or its PLUGLY_MEMORY_ name) from Claude settings,
+    which a CLI shell may not have, so both places are read.
     """
-    live_docs = [DEFAULT_REPO_PATH / DOCUMENTS_DIR, get_repo_path() / DOCUMENTS_DIR]
-    hooks_dir = os.environ.get("REFLECT_LEARNINGS_DIR")
-    if hooks_dir:
-        live_docs.append(Path(hooks_dir).expanduser())
+    sources = [dict(os.environ), _claude_settings_env()]
+    dirs = [DEFAULT_REPO_PATH / DOCUMENTS_DIR, get_repo_path() / DOCUMENTS_DIR]
+    for env in sources:
+        for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR"):
+            if env.get(name):
+                dirs.append(Path(env[name]).expanduser())
+        if env.get("GLOBAL_LEARNINGS_PATH"):
+            dirs.append(Path(env["GLOBAL_LEARNINGS_PATH"]).expanduser() / DOCUMENTS_DIR)
+    return dirs
+
+
+def _is_real_kb(kb: Path) -> bool:
+    """True when `kb`'s documents/ is the same directory (samefile: symlinks, case) as a live one."""
     docs = kb.expanduser() / DOCUMENTS_DIR
-    for live in live_docs:
+    for live in _live_documents_dirs():
         try:
             if os.path.samefile(docs, live):
                 return True
@@ -1080,27 +1159,54 @@ def _is_real_kb(kb: Path) -> bool:
     return False
 
 
+def _check_report_path(report: Path, kb: Path) -> Path:
+    """Refuse a report path in a notes folder or one that already exists (a symlink included)."""
+    target = Path(os.path.abspath(report.expanduser()))
+    folders = [kb.expanduser() / DOCUMENTS_DIR, *_live_documents_dirs()]
+    for folder in folders:
+        try:
+            inside = folder.resolve() in (target.parent.resolve(), *target.parent.resolve().parents)
+        except OSError:
+            continue
+        if inside:
+            click.echo(f"refusing to write the report inside a notes folder ({folder}).", err=True)
+            raise click.exceptions.Exit(2)
+    if os.path.lexists(target):
+        click.echo(f"cannot create the report {target}: it must not exist yet", err=True)
+        raise click.exceptions.Exit(2)
+    return target
+
+
+def _create_report(target: Path) -> int:
+    """Create the report exclusively (never over a file or a symlink), after the run holds its lock."""
+    try:
+        return os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        click.echo(f"cannot create the report {target}: {exc.strerror} (it must not exist yet)", err=True)
+        raise click.exceptions.Exit(2) from exc
+
+
 @cli.command("migrate-ids")
 @click.option("--kb", "kb", required=True, type=click.Path(file_okay=False, path_type=Path),
               help="KB home: the directory that holds documents/")
 @click.option("--apply/--dry-run", "apply_", default=False,
               help="Write the changes (default: dry run, writes nothing)")
 @click.option("--i-have-a-backup", "backed_up", is_flag=True,
-              help="Required to run on the live KB (~/.learnings or $GLOBAL_LEARNINGS_PATH)")
+              help="Required to run on the live KB (~/.learnings, $GLOBAL_LEARNINGS_PATH, or the hooks' folder)")
 @click.option("--folded-list", "folded_list", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Also write the folded list WITH titles and file names to this file (mode 600)")
+              help="Also write the folded and review lists WITH titles and file names to this NEW file (mode 600)")
 def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[Path]):
-    """One-time migration to stable note ids (uid) and folded duplicates.
+    """One-time migration to stable note ids (uid) and folded exact duplicates.
 
-    Adds a uid to every note, and folds notes that are the same learning (same
-    frontmatter id or normalised title, see reflect_kb.note_id_migration) into the
-    newest one, marking the rest `status: superseded` with `superseded_by`. Never
-    deletes or renames a file. Dry run unless --apply. Reindex after applying:
-    note text changed.
+    Adds a uid to every note. Folds only notes with the same frontmatter id and the
+    same body after trimming: the newest stays, the rest get `status: superseded` and
+    `superseded_by`. Notes that share an id with another body, or share a title, are
+    only listed for you to decide; nothing about them changes. Never deletes or renames
+    a file. Dry run unless --apply. Reindex after applying: note text changed.
 
     Examples:
         reflect migrate-ids --kb ./copy-of-kb
-        reflect migrate-ids --kb ./copy-of-kb --apply
+        reflect migrate-ids --kb ./copy-of-kb --apply --folded-list ./report.txt
     """
     from reflect_kb import note_id_migration
 
@@ -1113,26 +1219,33 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     if not docs.is_dir():
         click.echo(f"no {DOCUMENTS_DIR}/ under {kb}", err=True)
         raise click.exceptions.Exit(2)
+    report_path = _check_report_path(folded_list, kb) if folded_list is not None else None
 
-    report = note_id_migration.migrate(docs, apply=apply_)
+    try:
+        report = note_id_migration.migrate(docs, apply=apply_)
+    except note_id_migration.MigrationBusy as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
     click.echo(f"mode: {'apply' if apply_ else 'dry-run'}")
     click.echo(f"files before: {report.files_before}")
     click.echo(f"files after: {report.files_after}")
     click.echo(f"notes given a uid: {report.uids_assigned}")
     click.echo(f"groups folded: {report.groups_folded}")
     click.echo(f"notes superseded: {report.notes_superseded}")
+    click.echo(f"groups for the owner to review: {len(report.review)}")
     click.echo(f"notes without frontmatter (left as is): {report.notes_without_frontmatter}")
-    click.echo(f"skipped (frontmatter not safe to edit): {len(report.skipped)}")
-    click.echo("title rule: same normalised title only within the same scope and project")
+    click.echo(f"skipped (frontmatter not safe to edit, or changed during the run): {len(report.skipped)}")
+    click.echo("fold rule: same id and same trimmed body; same title or same id with another body only listed")
     click.echo("group sizes: " + (", ".join(f"{s}x{c}" for s, c in sorted(report.group_sizes.items())) or "none"))
     click.echo("folded list (live <- superseded, each as uid8/title-hash8):")
     for line in report.anonymous_lines():
         click.echo(f"  {line}")
-    if folded_list is not None:
-        fd = os.open(folded_list, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    click.echo("review list (nothing changed, each as uid8/title-hash8):")
+    for line in report.anonymous_review_lines():
+        click.echo(f"  {line}")
+    if report_path is not None:
+        with os.fdopen(_create_report(report_path), "w", encoding="utf-8") as fh:
             fh.write("\n".join(report.detailed_lines()) + "\n")
-        os.chmod(folded_list, 0o600)
     if apply_ and (report.uids_assigned or report.notes_superseded):
         click.echo("note text changed: run 'reflect reindex --force' to refresh the index")
 

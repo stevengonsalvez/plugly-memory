@@ -35,6 +35,7 @@ from reflect_kb.okf_profile import (  # noqa: F401  (re-exported API)
     STATUSES,
     actor,
     is_okf_conformant,
+    is_tombstone,
     is_uid,
     new_uid,
     note_stem,

@@ -3,27 +3,30 @@
 Per note in documents/:
 
 * give it a `uid` (ULID, back-dated to the note's own age) when it lacks one;
-* fold duplicates left by an edit (#19): notes that are the same learning keep
-  the newest as the live note and become tombstones (`status: superseded`,
-  `superseded_by: <live uid>`).
+* fold exact duplicates left by an edit (#19): live notes with the **same
+  frontmatter `id` and the same body after trimming** keep the newest as the live
+  note and the rest become tombstones (`status: superseded`, `superseded_by: <live uid>`).
 
-**Same learning** (transitive): two live notes share a frontmatter `id`, or share a
-normalised title (lowercase, every run of non-alphanumerics one space) inside the
-same `scope` and `project`. Hook
-captures (`lrn-mini-*`, `lrn-perm-*`) never fold on title (their titles are
-generic per tool; each has a unique `id`), and neither do empty or "untitled..."
-titles. Notes already superseded, retired or deprecated are not live and take no
-part. **Newest** is the later `updated`, else `created`, else file mtime.
+Nothing else changes. Notes that share an `id` but differ in body, or share a
+normalised title (lowercase, runs of non-alphanumerics as one space, same `scope`
+and `project`), are only listed for the owner to decide. Hook captures
+(`lrn-mini-*`, `lrn-perm-*`) never fold and are never listed. Bodies are compared
+as written (no Unicode normalisation). Notes already superseded, retired or
+deprecated take no part. **Newest** is the later `updated`, else `created`, else
+file mtime.
 
-No file is deleted or renamed: the file count is the same before and after, and
-a second run changes nothing.
+A run holds the KB write lock (add and retire wait on it), re-reads every member of a group right before writing it and
+skips the group if any changed, writes the winner before the losers that point at it,
+and keeps each file's mtime. A run killed after any write is simply run again.
+No file is deleted or renamed: the file count is the same before and after, and a
+second run changes nothing.
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -31,8 +34,12 @@ from typing import Any
 
 from reflect_kb import note_identity, okf
 
-_NOT_LIVE = frozenset({"superseded", "retired", "deprecated", "archived"})
+_NOT_LIVE = frozenset({"deprecated", "archived"})
 _HOOK_ID_PREFIXES = ("lrn-mini-", "lrn-perm-")
+
+
+class MigrationBusy(RuntimeError):
+    """Another migrate-ids run holds the lock."""
 
 
 @dataclass
@@ -40,10 +47,12 @@ class _Note:
     path: Path
     text: str
     fm: dict[str, Any]
+    body: str
     uid: str  # existing or newly minted
     had_uid: bool
     title: str
     stamp: float
+    mtime_ns: int
     live: bool
 
     @property
@@ -52,15 +61,16 @@ class _Note:
 
     @property
     def scope_key(self) -> str:
-        """Notes only fold on title inside the same scope and project."""
         return f"{self.fm.get('scope') or ''}|{self.fm.get('project') or self.fm.get('project_id') or ''}"
 
     @property
-    def foldable_by_title(self) -> bool:
-        key = self.title_key
-        hook = str(self.fm.get("id") or "").startswith(_HOOK_ID_PREFIXES) or str(
+    def note_id(self) -> str:
+        return str(self.fm.get("id") or "").strip()
+
+    @property
+    def is_hook(self) -> bool:
+        return self.note_id.startswith(_HOOK_ID_PREFIXES) or str(
             self.fm.get("source") or "") in ("posttooluse-minilearning", "permission-pattern")
-        return bool(key) and not key.startswith("untitled") and not hook
 
 
 @dataclass
@@ -74,6 +84,7 @@ class Report:
     notes_superseded: int = 0
     skipped: list[str] = field(default_factory=list)
     folded: list[tuple[_Note, list[_Note]]] = field(default_factory=list)
+    review: list[tuple[str, list[_Note]]] = field(default_factory=list)
     group_sizes: dict[int, int] = field(default_factory=dict)
 
     @staticmethod
@@ -86,13 +97,16 @@ class Report:
             return okf.uid8(note.uid)
         return "f:" + hashlib.sha256(note.path.stem.encode("utf-8", "replace")).hexdigest()[:8]
 
+    def _tag(self, note: _Note) -> str:
+        return f"{self.ref(note)}/{self.title_hash(note)}"
+
     def anonymous_lines(self) -> list[str]:
         """One line per folded group: only uid8 and title hashes, nothing readable."""
-        return [
-            f"{self.ref(live)}/{self.title_hash(live)} <- "
-            + ", ".join(f"{self.ref(n)}/{self.title_hash(n)}" for n in dupes)
-            for live, dupes in self.folded
-        ]
+        return [f"{self._tag(live)} <- " + ", ".join(self._tag(n) for n in dupes)
+                for live, dupes in self.folded]
+
+    def anonymous_review_lines(self) -> list[str]:
+        return [f"{reason}: " + ", ".join(self._tag(n) for n in notes) for reason, notes in self.review]
 
     def detailed_lines(self) -> list[str]:
         """Full local detail (titles, file names). Never goes into a public place."""
@@ -100,6 +114,9 @@ class Report:
         for live, dupes in self.folded:
             out.append(f"LIVE  {self.ref(live)}  {live.path.name}  {live.title}")
             out.extend(f"  OLD {self.ref(n)}  {n.path.name}  {n.title}" for n in dupes)
+        for reason, notes in self.review:
+            out.append(f"REVIEW {reason} (nothing was changed)")
+            out.extend(f"  {self.ref(n)}  {n.path.name}  {n.title}" for n in notes)
         return out
 
 
@@ -119,49 +136,80 @@ def _epoch(value: Any) -> float | None:
 
 
 def _load(path: Path, text: str) -> _Note | None:
-    fm = note_identity.parse(text)
+    try:
+        fm, body = okf.parse_note(text)
+    except ValueError:
+        return None
     if not fm:
         return None
     stamp = _epoch(fm.get("updated")) or _epoch(fm.get("created")) or _epoch(fm.get("captured_at"))
-    mtime = path.stat().st_mtime
+    st = path.stat()
     uid = fm.get("uid")
     had = okf.is_uid(uid)
-    status = str(fm.get("status") or "").strip().lower()
-    superseded_by = str(fm.get("superseded_by") or "").strip().lower()
     return _Note(
-        path=path, text=text, fm=fm,
-        uid=str(uid) if had else okf.new_uid(int((stamp or mtime) * 1000)),
+        path=path, text=text, fm=fm, body=body.strip(),
+        uid=str(uid) if had else okf.new_uid(int((stamp or st.st_mtime) * 1000)),
         had_uid=had,
         title=str(fm.get("title") or fm.get("name") or path.stem),
-        stamp=stamp or mtime,
-        live=status not in _NOT_LIVE and superseded_by in ("", "null", "none", "~", "false"),
+        stamp=stamp or st.st_mtime,
+        mtime_ns=st.st_mtime_ns,
+        live=not okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
+        and str(fm.get("status") or "").strip().lower() not in _NOT_LIVE,
     )
 
 
-def _groups(notes: list[_Note]) -> list[list[_Note]]:
-    """Connected components of live notes linked by a shared id or title key."""
-    parent = list(range(len(notes)))
+def _exact_groups(notes: list[_Note]) -> list[list[_Note]]:
+    """Live non-hook notes with the same id and the same trimmed body."""
+    groups: dict[tuple[str, str], list[_Note]] = {}
+    for n in notes:
+        if n.note_id:
+            groups.setdefault((n.note_id, n.body), []).append(n)
+    return [g for g in groups.values() if len(g) > 1]
 
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
 
-    first: dict[str, int] = {}
-    for i, n in enumerate(notes):
-        keys = []
-        if str(n.fm.get("id") or "").strip():
-            keys.append("id:" + str(n.fm["id"]).strip())
-        if n.foldable_by_title:
-            keys.append(f"title:{n.scope_key}:{n.title_key}")
-        for k in keys:
-            j = first.setdefault(k, i)
-            parent[find(i)] = find(j)
-    comps: dict[int, list[_Note]] = {}
-    for i, n in enumerate(notes):
-        comps.setdefault(find(i), []).append(n)
-    return [c for c in comps.values() if len(c) > 1]
+def _review_groups(reps: list[_Note]) -> list[tuple[str, list[_Note]]]:
+    """What the owner has to decide: distinct notes sharing an id, or a title in one scope."""
+    out: list[tuple[str, list[_Note]]] = []
+    seen: set[frozenset[Path]] = set()
+
+    def add(reason: str, members: list[_Note]) -> None:
+        key = frozenset(m.path for m in members)
+        if len(members) > 1 and key not in seen:
+            seen.add(key)
+            out.append((reason, sorted(members, key=lambda m: m.path.name)))
+
+    by_id: dict[str, list[_Note]] = {}
+    by_title: dict[tuple[str, str], list[_Note]] = {}
+    for n in reps:
+        if n.note_id:
+            by_id.setdefault(n.note_id, []).append(n)
+        key = n.title_key
+        if key and not key.startswith("untitled"):
+            by_title.setdefault((n.scope_key, key), []).append(n)
+    for members in by_id.values():
+        add("same id, other body", members)
+    for members in by_title.values():
+        add("same title", members)
+    return sorted(out, key=lambda r: r[1][0].path.name)
+
+
+@contextmanager
+def _migration_lock(docs_dir: Path):
+    """The KB write lock, taken without waiting: add and retire wait on it, a second migration refuses."""
+    try:
+        with note_identity.kb_write_lock(docs_dir, 0.0):
+            yield
+    except note_identity.KbBusy as exc:
+        raise MigrationBusy("another migrate-ids run (or writer) is already running") from exc
+
+
+@dataclass
+class _Unit:
+    """Notes to re-check, then the writes to make, in order (winner before losers)."""
+
+    check: list[_Note]
+    writes: list[tuple[_Note, str]]
+    group: tuple[_Note, list[_Note]] | None = None
 
 
 def migrate(docs_dir: Path, *, apply: bool) -> Report:
@@ -178,74 +226,78 @@ def migrate(docs_dir: Path, *, apply: bool) -> Report:
             continue
         notes.append(note)
 
+    candidates = [n for n in notes if n.live and not n.is_hook]
     folds: list[tuple[_Note, list[_Note]]] = []
-    for comp in _groups([n for n in notes if n.live]):
-        comp.sort(key=lambda n: (n.stamp, n.path.stat().st_mtime, n.path.name))
+    folded_paths: set[Path] = set()
+    for comp in _exact_groups(candidates):
+        comp.sort(key=lambda n: (n.stamp, n.mtime_ns, n.path.name))
         folds.append((comp[-1], comp[:-1]))
+        folded_paths.update(n.path for n in comp[:-1])
         report.group_sizes[len(comp)] = report.group_sizes.get(len(comp), 0) + 1
     folds.sort(key=lambda f: f[0].path.name)
+    report.review = _review_groups([n for n in candidates if n.path not in folded_paths])
 
-    def build(skip: set[Path]) -> tuple[dict[Path, str], list[tuple[_Note, list[_Note]]], list[str]]:
-        """New text per note, all computed before any write. A note that cannot be edited
-        safely (or is in `skip`) is left alone, and so is any fold that needs it."""
-        new_text: dict[Path, str] = {}
-        failed: set[Path] = set(skip)
-        problems: list[str] = []
+    problems: list[str] = []
+    failed: set[Path] = set()
 
-        def edited(note: _Note, **tombstone: Any) -> str | None:
-            if note.path in failed:
-                return None
-            try:
-                text = note.text if note.had_uid else okf.set_uid(note.text, note.uid)
-                return okf.tombstone_note(text, **tombstone) if tombstone else text
-            except ValueError as exc:
-                problems.append(f"{report.title_hash(note)}: {exc}")
-                failed.add(note.path)
-                return None
+    def edited(note: _Note, **tombstone: Any) -> str | None:
+        if note.path in failed:
+            return None
+        try:
+            text = note.text if note.had_uid else okf.set_uid(note.text, note.uid)
+            return okf.tombstone_note(text, **tombstone) if tombstone else text
+        except ValueError as exc:
+            problems.append(f"{report.title_hash(note)}: {exc}")
+            failed.add(note.path)
+            return None
 
-        for note in notes:
-            if not note.had_uid:
-                text = edited(note)
-                if text is not None:
-                    new_text[note.path] = text
-        groups: list[tuple[_Note, list[_Note]]] = []
-        for live, dupes in folds:
-            if live.path in failed:
-                continue
-            folded = []
-            for dupe in dupes:
-                text = edited(dupe, status="superseded", superseded_by=live.uid)
-                if text is not None:
-                    new_text[dupe.path] = text
-                    folded.append(dupe)
-            if folded:
-                groups.append((live, folded))
-        return new_text, groups, problems
+    units: list[_Unit] = []
+    in_group: set[Path] = set()
+    for live, dupes in folds:
+        winner = edited(live)
+        if winner is None:
+            continue
+        writes: list[tuple[_Note, str]] = [] if live.had_uid else [(live, winner)]
+        folded: list[_Note] = []
+        for dupe in dupes:
+            text = edited(dupe, status="superseded", superseded_by=live.uid)
+            if text is not None:
+                writes.append((dupe, text))
+                folded.append(dupe)
+        if folded:
+            units.append(_Unit([live, *folded], writes, (live, folded)))
+            in_group.update(n.path for n in [live, *folded])
+    for note in notes:
+        if not note.had_uid and note.path not in in_group:
+            text = edited(note)
+            if text is not None:
+                units.append(_Unit([note], [(note, text)]))
+    report.skipped = problems
 
-    new_text, groups, report.skipped = build(set())
-    if apply:
-        # Re-read just before writing: a note edited since the scan (live KB, --i-have-a-backup)
-        # is left alone, and so is any fold that needs it.
-        original = {n.path: n.text for n in notes}
-        changed = {p for p in new_text if note_identity.read_text(p) != original[p]}
-        if changed:
-            new_text, groups, report.skipped = build(changed)
-            report.skipped += ["a note changed during the run, left as is"] * len(changed)
+    def tally(done: list[_Unit]) -> None:
+        report.folded = [u.group for u in done if u.group]
+        report.groups_folded = len(report.folded)
+        report.notes_superseded = sum(len(d) for _, d in report.folded)
+        report.uids_assigned = sum(1 for u in done for n, _ in u.writes if not n.had_uid)
 
-    report.folded = groups
-    report.uids_assigned = sum(1 for n in notes if not n.had_uid and n.path in new_text)
-    report.groups_folded = len(report.folded)
-    report.notes_superseded = sum(len(d) for _, d in report.folded)
-
-    if apply:
-        for path, text in new_text.items():
-            st = path.stat()
-            note_identity.write_note(path, text.encode("utf-8"))
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-        report.files_after = len(note_identity.note_files(docs_dir))
-        if report.files_after != report.files_before:
-            raise RuntimeError(
-                f"note file count changed ({report.files_before} -> {report.files_after})")
-    else:
+    if not apply:
+        tally(units)
         report.files_after = report.files_before
+        return report
+
+    done: list[_Unit] = []
+    with _migration_lock(docs_dir):
+        for unit in units:
+            # Re-read every member right before writing: a note edited since the scan is left alone,
+            # and so is the whole group it belongs to.
+            if any(note_identity.read_text(n.path) != n.text for n in unit.check):
+                report.skipped.append("a note changed during the run, its group was left as is")
+                continue
+            for note, text in unit.writes:
+                note_identity.write_note(note.path, text.encode("utf-8"), mtime_ns=note.mtime_ns)
+            done.append(unit)
+    tally(done)
+    report.files_after = len(note_identity.note_files(docs_dir))
+    if report.files_after != report.files_before:
+        raise RuntimeError(f"note file count changed ({report.files_before} -> {report.files_after})")
     return report

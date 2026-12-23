@@ -499,7 +499,8 @@ def maybe_capture_minilearning(session_id: str, prompt: str) -> bool:
             "session_id": session_id,
             "captured_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }, body)
-        path.write_text(frontmatter + "\n" + body, encoding="utf-8")
+        with open(path, "x", encoding="utf-8") as fh:   # exclusive: never over another note
+            fh.write(frontmatter + "\n" + body)
         forensics_log(_HOOK_NAME, f"mini-learning captured: {slug}")
     except Exception:
         return False
@@ -589,7 +590,8 @@ def maybe_capture_permission_reply(session_id: str, prompt: str) -> bool:
             "session_id": session_id,
             "captured_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }, body)
-        path.write_text(frontmatter + "\n" + body, encoding="utf-8")
+        with open(path, "x", encoding="utf-8") as fh:   # exclusive: never over another note
+            fh.write(frontmatter + "\n" + body)
         forensics_log(_HOOK_NAME, f"permission-pattern captured: {slug} ({decision})")
     except Exception:
         return False

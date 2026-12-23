@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -36,6 +37,8 @@ def kb(tmp_path, monkeypatch):
     monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(root))
     monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv("REFLECT_LEARNINGS_DIR", raising=False)
+    monkeypatch.delenv("PLUGLY_MEMORY_LEARNINGS_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(learnings_cli, "DEFAULT_REPO_PATH", home / ".learnings")
     monkeypatch.setattr(learnings_cli, "_sync_qmd", lambda: None)
 
@@ -225,13 +228,21 @@ def copy(kb, tmp_path):
 def _seed_kb(root: Path) -> dict[str, Path]:
     docs = root / "documents"
     spec = {
-        "dupe-old": _note("Cache invalidation", "v1", id="lrn-cache-aaaaaa", created="2026-01-01T00:00:00Z"),
-        "dupe-mid": _note("Cache invalidation rewritten", "v2", id="lrn-cache-aaaaaa", created="2026-02-01T00:00:00Z"),
-        "dupe-new": _note("Cache invalidation final", "v3", id="lrn-cache-aaaaaa", created="2026-03-01T00:00:00Z"),
+        # same id and same trimmed body: the only thing that folds
+        "dupe-old": _note("Cache invalidation", "same body  ", id="lrn-cache-aaaaaa", created="2026-01-01T00:00:00Z"),
+        "dupe-mid": _note("Cache invalidation rewritten", "\nsame body\n\n", id="lrn-cache-aaaaaa", created="2026-02-01T00:00:00Z"),
+        "dupe-new": _note("Cache invalidation final", "same body", id="lrn-cache-aaaaaa", created="2026-03-01T00:00:00Z"),
+        # same id, another body: owner's list, nothing changes
+        "split-a": _note("Split one", "first body", id="lrn-split-bbbbbb", created="2026-01-01T00:00:00Z"),
+        "split-b": _note("Split two", "second body", id="lrn-split-bbbbbb", created="2026-02-01T00:00:00Z"),
+        # same title, no shared id: owner's list, nothing changes
         "t-old": _note("Use  Retries!", "a", created="2026-01-01T00:00:00Z"),
         "t-new": _note("use retries", "b", created="2026-02-01T00:00:00Z"),
-        "hook-1": _note("Mini-learning: Bash correction", "x", id="lrn-mini-1-aaaaaaaa", created="2026-01-01T00:00:00Z"),
-        "hook-2": _note("Mini-learning: Bash correction", "y", id="lrn-mini-2-bbbbbbbb", created="2026-01-02T00:00:00Z"),
+        # hook captures never fold, even with the same id and body
+        "hook-1": _note("Mini-learning: Bash correction", "x", id="lrn-mini-1-aaaaaaaa", source="posttooluse-minilearning"),
+        "hook-2": _note("Mini-learning: Bash correction", "x", id="lrn-mini-1-aaaaaaaa", source="posttooluse-minilearning"),
+        "hook-3": _note("Permission decision: allow", "y", id="lrn-perm-3-cccccccc"),
+        "hook-4": _note("Permission decision: allow", "y", id="lrn-perm-3-cccccccc"),
         "solo": _note("Only one of me", "z"),
         "has-uid": _note("Already migrated", "q", uid="01ARZ3NDEKTSV4RRFFQ69G5FAV"),
         "gone": _note("Already superseded", "w", status="superseded", superseded_by="01ARZ3NDEKTSV4RRFFQ69G5FAV"),
@@ -265,23 +276,23 @@ def test_dry_run_reports_and_writes_nothing(copy):
 
     assert result.exit_code == 0, result.output
     counts = _counts(result.output)
-    assert counts["files before"] == counts["files after"] == 11
-    assert counts["notes given a uid"] == 9      # every note with frontmatter but the one that has a uid
-    assert counts["groups folded"] == 2          # id group of 3, title group of 2
-    assert counts["notes superseded"] == 3
+    assert counts["files before"] == counts["files after"] == 15
+    assert counts["notes given a uid"] == 13     # every note with frontmatter but the one that has a uid
+    assert counts["groups folded"] == 1          # only dupe-old/mid/new: same id AND same trimmed body
+    assert counts["notes superseded"] == 2
+    assert counts["groups for the owner to review"] == 2   # same id other body; same title
     assert "mode: dry-run" in result.output
     assert _snapshot(copy) == before
 
 
-def test_apply_adds_uids_folds_duplicates_keeps_every_file_and_is_idempotent(copy):
+def test_apply_folds_only_same_id_and_same_body_and_is_idempotent(copy):
     paths = _seed_kb(copy)
 
     result = _migrate(copy, "--apply")
 
     assert result.exit_code == 0, result.output
     counts = _counts(result.output)
-    assert counts["files before"] == counts["files after"] == 11
-    assert len(_files(copy)) == 11
+    assert counts["files before"] == counts["files after"] == len(_files(copy)) == 15
 
     fm = {name: _fm(p) for name, p in paths.items()}
     assert all(okf.is_uid(f["uid"]) for f in fm.values())
@@ -290,30 +301,56 @@ def test_apply_adds_uids_folds_duplicates_keeps_every_file_and_is_idempotent(cop
     assert "status" not in live
     for old in ("dupe-old", "dupe-mid"):
         assert fm[old]["status"] == "superseded" and fm[old]["superseded_by"] == live["uid"]
-    assert fm["t-old"]["status"] == "superseded" and fm["t-old"]["superseded_by"] == fm["t-new"]["uid"]
-    for untouched in ("t-new", "hook-1", "hook-2", "solo"):
-        assert "status" not in fm[untouched]
+    for untouched in ("split-a", "split-b", "t-old", "t-new", "hook-1", "hook-2", "hook-3", "hook-4", "solo"):
+        assert "status" not in fm[untouched], untouched
     assert fm["gone"]["status"] == "superseded"
-    assert paths["dupe-new"].read_text().endswith("\n\nv3\n")
 
     after = _snapshot(copy)
     second = _migrate(copy)
     assert {k: v for k, v in _counts(second.output).items() if k.startswith(("notes", "groups"))} == {
-        "notes given a uid": 0, "groups folded": 0, "notes superseded": 0}
+        "notes given a uid": 0, "groups folded": 0, "notes superseded": 0, "groups for the owner to review": 2}
     assert _migrate(copy, "--apply").exit_code == 0
     assert _snapshot(copy) == after
 
 
-def test_folded_list_in_the_output_has_no_titles_and_the_list_file_has_them(copy, tmp_path):
+def test_different_unicode_forms_of_a_body_are_not_the_same_body(copy):
+    docs = copy / "documents"
+    (docs / "a.md").write_text(_note("A", "caf\u00e9", id="lrn-uni-111111"))
+    (docs / "b.md").write_text(_note("B", "cafe\u0301", id="lrn-uni-111111"))
+
+    counts = _counts(_migrate(copy, "--apply").output)
+
+    assert counts["groups folded"] == 0 and counts["groups for the owner to review"] == 1
+
+
+def test_report_file_has_titles_review_list_and_the_output_has_none(copy, tmp_path):
     _seed_kb(copy)
-    listing = tmp_path / "folded.txt"
+    listing = tmp_path / "report.txt"
 
     result = _migrate(copy, "--apply", "--folded-list", str(listing))
 
     assert "Cache invalidation" not in result.output and "retries" not in result.output.lower()
     assert re.search(r"^  [0-9a-z]{8}/[0-9a-f]{8} <- [0-9a-z]{8}/[0-9a-f]{8}, ", result.output, re.MULTILINE)
-    assert "Cache invalidation final" in listing.read_text()
+    text = listing.read_text()
+    assert "Cache invalidation final" in text and "REVIEW" in text and "Split one" in text
     assert listing.stat().st_mode & 0o777 == 0o600
+
+
+def test_report_is_created_exclusively_and_never_inside_a_notes_folder(copy, tmp_path):
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    inside = copy / "documents" / "report.txt"
+    existing = tmp_path / "taken.txt"
+    existing.write_text("keep me")
+    target = tmp_path / "target.txt"
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+
+    for path in (inside, existing, link):
+        result = _migrate(copy, "--apply", "--folded-list", str(path))
+        assert result.exit_code == 2, (path, result.output)
+    assert _snapshot(copy) == before                 # refused before any write
+    assert existing.read_text() == "keep me" and not target.exists() and not inside.exists()
 
 
 def test_refuses_the_live_kb_unless_told_it_is_backed_up(kb):
@@ -379,7 +416,7 @@ def test_add_after_a_fold_updates_the_live_note_not_a_superseded_copy(kb, tmp_pa
 
     _add(tmp_path, _note("Cache invalidation final", "fresh text", id="lrn-cache-aaaaaa"))
 
-    assert len(_files(copy)) == 11
+    assert len(_files(copy)) == 15
     assert "fresh text" in paths["dupe-new"].read_text()
     assert "status" not in _fm(paths["dupe-new"])
     assert paths["dupe-mid"].read_text() == dead_before and _fm(paths["dupe-mid"])["status"] == "superseded"
@@ -406,42 +443,9 @@ def test_an_edit_keeps_a_tombstone_even_when_the_source_says_superseded_by_null(
     assert _fm(note)["status"] == "superseded" and _fm(note)["superseded_by"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 
-def test_titles_fold_only_within_the_same_scope(copy):
-    docs = copy / "documents"
-    (docs / "a.md").write_text(_note("Shared words", "1", scope="project-a", created="2026-01-01T00:00:00Z"))
-    (docs / "b.md").write_text(_note("Shared words", "2", scope="project-b", created="2026-02-01T00:00:00Z"))
-    (docs / "c.md").write_text(_note("Shared words", "3", scope="project-a", created="2026-03-01T00:00:00Z"))
-
-    counts = _counts(_migrate(copy, "--apply").output)
-
-    assert counts["groups folded"] == 1 and counts["notes superseded"] == 1
-    assert _fm(docs / "a.md")["status"] == "superseded" and "status" not in _fm(docs / "b.md")
-
-
-def test_a_note_edited_during_the_run_is_left_alone(copy, monkeypatch):
-    from reflect_kb import note_id_migration
-
-    paths = _seed_kb(copy)
-    target = paths["solo"]
-    reads: dict[Path, int] = {}
-    real = note_identity.read_text
-
-    def racing(path):
-        reads[path] = reads.get(path, 0) + 1
-        text = real(path)
-        return text + "edited elsewhere\n" if path == target and reads[path] > 1 and text else text
-
-    monkeypatch.setattr(note_id_migration.note_identity, "read_text", racing)
-
-    report = note_id_migration.migrate(copy / "documents", apply=True)
-
-    assert "uid" not in _fm(target) and len(report.skipped) == 1
-    assert okf.is_uid(_fm(paths["has-uid"])["uid"]) and okf.is_uid(_fm(paths["t-new"])["uid"])
-
-
 def test_find_note_follows_a_multi_hop_superseded_by_chain(kb):
     docs = kb / "documents"
-    u1, u2, u3 = okf.new_uid(), okf.new_uid(), okf.new_uid()
+    u2, u3 = okf.new_uid(), okf.new_uid()
     (docs / "a.md").write_text(_note("A", "x", id="lrn-chain", status="superseded", superseded_by=u2))
     (docs / "b.md").write_text(_note("B", "y", id="other", uid=u2, status="superseded", superseded_by=u3))
     live = docs / "c.md"
@@ -458,3 +462,358 @@ def test_find_note_survives_a_superseded_by_cycle(kb):
     (docs / "b.md").write_text(_note("B", "y", uid=u2, status="superseded", superseded_by=u1))
 
     assert note_identity.find_note(docs, note_id="lrn-loop") == first
+
+
+# ── concertmaster round 1 ───────────────────────────────────────────────────
+
+
+def test_guard_also_refuses_the_folder_the_hooks_really_use(kb, tmp_path, copy, monkeypatch):
+    """Hooks get REFLECT_LEARNINGS_DIR from Claude settings, which a CLI shell may not see."""
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    settings = tmp_path / "home" / ".claude"
+    settings.mkdir(parents=True)
+    (settings / "settings.json").write_text(json.dumps({"env": {"REFLECT_LEARNINGS_DIR": str(copy / "documents")}}))
+
+    result = _migrate(copy, "--apply")
+
+    assert result.exit_code == 2 and "refusing" in result.output
+    assert _snapshot(copy) == before
+
+
+def test_guard_also_refuses_the_canonical_hooks_variable(kb, copy, monkeypatch):
+    _seed_kb(copy)
+    monkeypatch.setenv("PLUGLY_MEMORY_LEARNINGS_DIR", str(copy / "documents"))
+
+    assert _migrate(copy).exit_code == 2
+
+
+class _Killed(BaseException):
+    """Stands in for a SIGKILL between two writes."""
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in sorted((root / "documents").iterdir())}
+
+
+def _assert_ends_right(root: Path, paths: dict[str, Path]) -> None:
+    fm = {name: _fm(p) for name, p in paths.items()}
+    assert all(okf.is_uid(f["uid"]) for f in fm.values())
+    live = fm["dupe-new"]
+    assert "status" not in live
+    for old in ("dupe-old", "dupe-mid"):
+        assert fm[old]["status"] == "superseded" and fm[old]["superseded_by"] == live["uid"]
+    assert len(_files(root)) == 15
+    again = _counts(_migrate(root).output)
+    assert again["notes given a uid"] == again["groups folded"] == again["notes superseded"] == 0
+
+
+def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monkeypatch):
+    paths = _seed_kb(copy)
+    seed = _tree(copy)
+    writes: list[Path] = []
+    real = note_identity.write_note
+
+    def spy(path, data, **kw):
+        writes.append(path)
+        return real(path, data, **kw)
+
+    monkeypatch.setattr(note_identity, "write_note", spy)
+    assert _migrate(copy, "--apply").exit_code == 0
+    total = len(writes)
+    assert total >= 13
+    # winners are written before the losers they are referenced by
+    first_loser = min(i for i, p in enumerate(writes) if p.name in ("dupe-old.md", "dupe-mid.md"))
+    assert writes.index(paths["dupe-new"]) < first_loser
+
+    for kill_at in range(1, total + 1):
+        for p in _files(copy):
+            p.unlink()
+        for name, data in seed.items():
+            (copy / "documents" / name).write_bytes(data)
+        count = {"n": 0}
+
+        def killing(path, data, _real=real, _count=count, _kill_at=kill_at, **kw):
+            _real(path, data, **kw)
+            _count["n"] += 1
+            if _count["n"] == _kill_at:
+                raise _Killed
+
+        monkeypatch.setattr(note_identity, "write_note", killing)
+        with pytest.raises(_Killed):
+            _migrate(copy, "--apply")
+        monkeypatch.setattr(note_identity, "write_note", real)
+
+        assert _migrate(copy, "--apply").exit_code == 0, kill_at
+        _assert_ends_right(copy, paths)
+
+
+def test_a_member_changed_between_scan_and_write_keeps_the_whole_group_untouched(copy, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    paths = _seed_kb(copy)
+    target = paths["dupe-old"]                      # a loser, not the winner
+    reads: dict[Path, int] = {}
+    real = note_identity.read_text
+
+    def racing(path):
+        reads[path] = reads.get(path, 0) + 1
+        text = real(path)
+        return text + "edited elsewhere\n" if path == target and reads[path] > 1 and text else text
+
+    monkeypatch.setattr(note_id_migration.note_identity, "read_text", racing)
+
+    report = note_id_migration.migrate(copy / "documents", apply=True)
+
+    assert report.groups_folded == 0 and report.skipped
+    for name in ("dupe-old", "dupe-mid", "dupe-new"):
+        assert _fm(paths[name]).get("status") != "superseded"
+    assert okf.is_uid(_fm(paths["solo"])["uid"])        # unrelated notes still migrate
+
+
+def test_a_second_migration_cannot_run_while_one_holds_the_lock(copy):
+    from reflect_kb import _filelock
+
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    with open(copy / note_identity.LOCK_NAME, "a+") as held:
+        _filelock.lock(held)
+        result = _migrate(copy, "--apply")
+
+    assert result.exit_code == 2 and "already running" in result.output
+    assert _snapshot(copy) == before
+
+
+def test_an_edit_never_revives_a_retired_note_only_restore_does(kb, tmp_path):
+    _add(tmp_path, _note("Retired idea", "v1"))
+    (note,) = _files(kb)
+    uid = _fm(note)["uid"]
+    note.write_text(okf.tombstone_note(note.read_text(), status="retired"))
+
+    _add(tmp_path, _note("Retired idea", "v2", uid=uid, status="stable"), "edit.md")
+    assert _fm(note)["status"] == "retired" and "v2" in note.read_text()
+
+    _add(tmp_path, _note("Retired idea", "v3", uid=uid, status="stable"), "edit2.md", "--restore")
+    assert _fm(note)["status"] == "stable"
+
+
+def test_a_file_from_outside_naming_an_existing_uid_needs_force(kb, tmp_path):
+    _add(tmp_path, _note("Mine", "v1"))
+    (note,) = _files(kb)
+    uid = _fm(note)["uid"]
+    outside = tmp_path / "outside.md"
+    outside.write_text(_note("Hijack", "v2", uid=uid))
+
+    refused = CliRunner().invoke(cli, ["add", str(outside)])          # no TTY, no --force
+    assert refused.exit_code == 2 and "v1" in note.read_text()
+
+    forced = CliRunner().invoke(cli, ["add", str(outside), "--force"])
+    assert forced.exit_code == 0 and "v2" in note.read_text()
+
+
+def test_the_same_source_text_added_twice_is_one_note(kb, tmp_path):
+    text = _note("Twice", "same words")
+    _add(tmp_path, text)
+    _add(tmp_path, text, "again.md")
+
+    assert len(_files(kb)) == 1
+
+
+def test_a_new_note_never_overwrites_a_file_that_appears_under_its_name(kb, tmp_path, monkeypatch):
+    """The name is free at the check and taken at the create: exclusive create must refuse and retry."""
+    fixed = okf.new_uid()
+    taken = kb / "documents" / f"{okf.note_stem('Collide', fixed)}.md"
+    real_resolve = learnings_cli._resolve_note_target
+    calls = {"n": 0}
+
+    def racing(docs_dir, source, frontmatter, body):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            taken.write_text("someone else's note\n")        # appears after the free-name check
+            return fixed, taken, "new"
+        return real_resolve(docs_dir, source, frontmatter, body)
+
+    monkeypatch.setattr(learnings_cli, "_resolve_note_target", racing)
+
+    _add(tmp_path, _note("Collide", "mine"))
+
+    assert taken.read_text() == "someone else's note\n"
+    others = [p for p in _files(kb) if p != taken]
+    assert len(others) == 1 and "mine" in others[0].read_text()
+
+
+def test_fleet_update_goes_through_an_atomic_replace(kb, monkeypatch):
+    first = importer_mod.ingest(FIXTURES, ["patterns"])
+    docs = kb / "documents"
+    swaps = []
+    real = os.replace
+
+    def spy(src, dst, *a, **k):
+        if Path(dst).parent == docs:
+            swaps.append(Path(dst))
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", spy)
+    again = importer_mod.ingest(FIXTURES, ["patterns"])
+    monkeypatch.undo()
+
+    assert first.imported > 0 and again.deduped == first.imported and again.errors == 0
+    assert sorted(swaps) == sorted(_files(kb))                  # every update was a swap of a temp file
+    assert not [p for p in docs.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_fleet_new_files_are_created_exclusively(kb, monkeypatch):
+    real = okf.new_uid
+    fixed = real()
+    seq = {"n": 0}
+
+    def fake(*a, **k):
+        seq["n"] += 1
+        return fixed if seq["n"] == 1 else real()
+
+    monkeypatch.setattr(okf, "new_uid", fake)
+    stem = importer_mod.ingest(FIXTURES, ["patterns"], dry_run=True).new_doc_ids[0]
+    seq["n"] = 0
+    taken = kb / "documents" / f"{stem}.md"
+    taken.write_text("someone else's note\n")
+
+    result = importer_mod.ingest(FIXTURES, ["patterns"])
+    monkeypatch.setattr(okf, "new_uid", real)
+
+    assert taken.read_text() == "someone else's note\n"
+    assert result.imported > 0 and result.errors == 0
+
+
+# ── lead review of cm round 1 ───────────────────────────────────────────────
+
+
+def test_add_during_a_held_migration_lock_refuses_and_never_interleaves(copy, kb, tmp_path, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    paths = _seed_kb(copy)
+    monkeypatch.setattr(learnings_cli, "WRITE_LOCK_WAIT_S", 0.2)
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(copy))
+    seen: dict = {}
+    real = note_identity.write_note
+
+    def spy(path, data, **kw):
+        if "result" not in seen:                       # the migration is mid-run and holds the lock
+            src = tmp_path / "edit.md"
+            src.write_text(_note("Only one of me", "edited meanwhile", uid=_fm(paths["solo"]).get("uid") or okf.new_uid()))
+            seen["result"] = CliRunner().invoke(cli, ["add", str(src), "--force"])
+            seen["solo"] = paths["solo"].read_text()
+        return real(path, data, **kw)
+
+    monkeypatch.setattr(note_identity, "write_note", spy)
+    monkeypatch.setattr(note_id_migration.note_identity, "write_note", spy)
+    note_id_migration.migrate(copy / "documents", apply=True)
+
+    assert seen["result"].exit_code == 2 and "edited meanwhile" not in seen["solo"]
+    assert "edited meanwhile" not in paths["solo"].read_text()
+
+
+def test_the_migration_lock_name_is_shared_with_the_plugin_side():
+    sys.path.insert(0, str(SCRIPTS))
+    import note_lifecycle
+
+    assert note_lifecycle.LOCK_NAME == note_identity.LOCK_NAME
+
+
+def test_find_same_text_prefers_the_live_copy(kb):
+    docs = kb / "documents"
+    live_uid = okf.new_uid()
+    (docs / "a-dead.md").write_text(_note("Same", "words", status="superseded", superseded_by=live_uid))
+    live = docs / "b-live.md"
+    live.write_text(_note("Same", "words", uid=live_uid))
+
+    assert note_identity.find_same_text(docs, "Same", "words") == live
+
+
+def test_a_name_clash_that_resolves_to_an_existing_note_still_needs_confirmation(kb, tmp_path, monkeypatch):
+    _add(tmp_path, _note("Existing", "v1"))
+    (existing,) = _files(kb)
+    fixed = okf.new_uid()
+    taken = kb / "documents" / f"{okf.note_stem('Clash', fixed)}.md"
+    real_create = note_identity.create_note
+
+    def appears_then_create(path, data):
+        taken.write_text("someone else's note\n")        # taken between the free-name check and the create
+        real_create(path, data)
+
+    monkeypatch.setattr(note_identity, "create_note", appears_then_create)
+    real_resolve = learnings_cli._resolve_note_target
+    calls = {"n": 0}
+
+    def racing(docs_dir, source, frontmatter, body):
+        calls["n"] += 1
+        return (fixed, taken, "new") if calls["n"] == 1 else (okf.new_uid(), existing, "text")
+
+    monkeypatch.setattr(learnings_cli, "_resolve_note_target", racing)
+    src = tmp_path / "clash.md"
+    src.write_text(_note("Clash", "v2"))
+
+    result = CliRunner().invoke(cli, ["add", str(src)])             # no --force, no TTY
+
+    assert result.exit_code == 2 and "v1" in existing.read_text()
+    monkeypatch.setattr(learnings_cli, "_resolve_note_target", real_resolve)
+
+
+def test_the_fleet_ledger_names_the_file_that_was_finally_written(kb, monkeypatch):
+    from reflect_kb.fleet import ledger as ledger_mod
+
+    real = okf.new_uid
+    fixed = real()
+    seq = {"n": 0}
+
+    def fake(*a, **k):
+        seq["n"] += 1
+        return fixed if seq["n"] == 1 else real()
+
+    monkeypatch.setattr(okf, "new_uid", fake)
+    stem = importer_mod.ingest(FIXTURES, ["patterns"], dry_run=True).new_doc_ids[0]
+    seq["n"] = 0
+    (kb / "documents" / f"{stem}.md").write_text("someone else's note\n")
+
+    importer_mod.ingest(FIXTURES, ["patterns"])
+    monkeypatch.setattr(okf, "new_uid", real)
+
+    recorded = {e["doc_id"] for e in ledger_mod.load_ledger()["entries"].values()}
+    written = {p.stem for p in _files(kb)} - {stem}
+    assert recorded == written
+
+
+def test_a_busy_migration_leaves_no_report_file_behind(copy, tmp_path):
+    from reflect_kb import _filelock
+
+    _seed_kb(copy)
+    report = tmp_path / "report.txt"
+    with open(copy / note_identity.LOCK_NAME, "a+") as held:
+        _filelock.lock(held)
+        result = _migrate(copy, "--apply", "--folded-list", str(report))
+
+    assert result.exit_code == 2 and not report.exists()
+    assert _migrate(copy, "--apply", "--folded-list", str(report)).exit_code == 0 and report.exists()
+
+
+def test_fleet_dedupe_update_takes_the_kb_write_lock(kb, monkeypatch):
+    from reflect_kb import _filelock
+
+    first = importer_mod.ingest(FIXTURES, ["patterns"])
+    before = {p: p.read_bytes() for p in _files(kb)}
+    monkeypatch.setattr(learnings_cli, "WRITE_LOCK_WAIT_S", 0.2)
+    with open(kb / note_identity.LOCK_NAME, "a+") as held:
+        _filelock.lock(held)
+        again = importer_mod.ingest(FIXTURES, ["patterns"])
+
+    assert first.imported > 0 and again.errors == first.imported
+    assert {p: p.read_bytes() for p in _files(kb)} == before
+    assert importer_mod.ingest(FIXTURES, ["patterns"]).errors == 0       # lock free again
+
+
+def test_init_ignores_the_write_lock_file(kb, monkeypatch, tmp_path):
+    fresh = tmp_path / "fresh-kb"
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(fresh))
+
+    assert CliRunner().invoke(cli, ["init"]).exit_code == 0
+
+    assert note_identity.LOCK_NAME in (fresh / ".gitignore").read_text().splitlines()

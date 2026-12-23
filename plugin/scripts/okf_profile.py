@@ -291,6 +291,13 @@ def set_top_level_keys(text: str, updates: Mapping[str, Any]) -> str:
     return "\n".join([lines[0], *fm, *lines[end:]])
 
 
+def is_tombstone(status: Any, superseded_by: Any) -> bool:
+    """The one definition of "this note is retired": a tombstone status or a replacing uid."""
+    s = str(status or "").strip().lower()
+    link = str(superseded_by or "").strip().lower()
+    return s in ("superseded", "retired") or link not in ("", "null", "none", "~")
+
+
 def tombstone_text(text: str, *, status: str, superseded_by: str | None = None) -> str:
     """Mark a note retired (`status: retired`) or replaced (`status: superseded`
     plus `superseded_by: <uid of the live note>`). The note stays on disk."""
