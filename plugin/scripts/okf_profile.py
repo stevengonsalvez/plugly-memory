@@ -282,7 +282,7 @@ def _key_line(fm: list[str], key: str) -> "tuple[int, re.Match] | None":
 def _plain_scalar(raw: str, key: str) -> str:
     """The value of one single-line scalar ('' for null, ~ or nothing); ValueError for anything else."""
     value = raw.strip()
-    if not value or value in ("null", "~"):
+    if not value or value in ("null", "~") or value.startswith("#"):   # nothing, or a comment only
         return ""
     if value[0] in "\"'":
         quote, i = value[0], 1
@@ -357,10 +357,10 @@ def set_top_level_keys(text: str, updates: Mapping[str, Any]) -> str:
 
 
 def is_tombstone(status: Any, superseded_by: Any) -> bool:
-    """The one definition of "this note is retired": a tombstone status or a replacing uid."""
+    """The one definition of "this note is retired": a tombstone status, or a replacing link that is a
+    valid uid (anything else in `superseded_by`, a comment or an old id, retires nothing)."""
     s = str(status or "").strip().lower()
-    link = str(superseded_by or "").strip().lower()
-    return s in ("superseded", "retired") or link not in ("", "null", "none", "~")
+    return s in ("superseded", "retired") or is_uid(str(superseded_by or "").strip())
 
 
 def tombstone_text(text: str, *, status: str, superseded_by: str | None = None) -> str:
