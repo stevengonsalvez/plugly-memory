@@ -38,6 +38,7 @@ console = Console(stderr=True)
 DEFAULT_REPO_PATH = Path.home() / ".learnings"
 DOCUMENTS_DIR = "documents"
 CACHE_DIR = "nano_graphrag_cache"
+WRITE_LOCK_WAIT_S = 10.0  # how long add waits for a migration or another writer
 
 
 def get_repo_path() -> Path:
@@ -160,6 +161,62 @@ def _resolve_note_target(
         uid = okf.new_uid()
         dest = docs_dir / f"{okf.note_stem(frontmatter['title'], uid)}.md"
     return uid, dest, "new"
+
+
+def _write_note_under_lock(
+    repo: Path, source: Path, frontmatter: Dict[str, Any], body: str, force: bool, restore: bool,
+) -> tuple[str, Path, str, str]:
+    """Resolve the target and write the note while the KB write lock is held.
+
+    Returns (stored text, destination, uid, how the destination was found).
+    """
+    uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
+    content = source.read_text()
+    _confirm_overwrite(dest, how, force)
+
+    raw = source.read_bytes()
+    for _attempt in range(5):
+        stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
+        if how != "new":
+            if stored is not raw or source.resolve() != dest.resolve():
+                note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
+                if source.resolve() != dest.resolve():
+                    shutil.copymode(source, dest)
+            break
+        try:
+            note_identity.create_note(dest, stored)   # exclusive: a name taken meanwhile is never overwritten
+        except FileExistsError:
+            uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
+            _confirm_overwrite(dest, how, force)   # the clash may now point at an existing note
+            continue
+        shutil.copymode(source, dest)
+        break
+    else:
+        console.print("[red]Error: could not find a free file name for the new note.[/red]")
+        sys.exit(2)
+    if stored is not raw:
+        content = stored.decode("utf-8")
+
+    return content, dest, uid, how
+
+
+def _confirm_overwrite(dest: Path, how: str, force: bool) -> None:
+    """Only a note edited where it lives is a plain edit. Anything else that lands on an existing
+    note (a file from elsewhere, even one naming its uid) overwrites it: --force, a confirmation,
+    or exit 2 without a TTY. Click's Exit(0) when the user declines."""
+    if not dest.exists() or how == "self":
+        return
+    if force:
+        return
+    if not sys.stdin.isatty():
+        console.print(
+            f"[red]Error: document {dest.name} already exists and stdin is not a TTY.[/red]\n"
+            f"[red]Re-run with --force to overwrite, or update the source title/body so the "
+            f"generated id differs.[/red]"
+        )
+        sys.exit(2)
+    if not click.confirm(f"Document {dest.name} exists. Overwrite?"):
+        raise click.exceptions.Exit(0)
 
 
 def _stored_text(
@@ -545,49 +602,16 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         return
 
     repo = get_repo_path()
-    uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
-
-    # Only a note edited where it lives is a plain edit. Anything else that lands on an
-    # existing note (a file from elsewhere, even one naming its uid) overwrites it.
-    if dest.exists() and how != "self":
-        # If --force is set, overwrite silently. Else require a TTY for the
-        # confirm prompt — click.confirm under a non-TTY pipe silently aborts,
-        # which used to make ingest pipelines drop files invisibly. Now we
-        # fail loudly with an instruction to retry with --force.
-        if force:
-            pass  # overwrite below
-        elif not sys.stdin.isatty():
-            console.print(
-                f"[red]Error: document {dest.name} already exists and stdin is not a TTY.[/red]\n"
-                f"[red]Re-run with --force to overwrite, or update the source title/body so the "
-                f"generated id differs.[/red]"
-            )
-            sys.exit(2)
-        else:
-            if not click.confirm(f"Document {dest.name} exists. Overwrite?"):
-                return
-
-    raw = source.read_bytes()
-    for _attempt in range(5):
-        stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
-        if how != "new":
-            if stored is not raw or source.resolve() != dest.resolve():
-                note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
-                if source.resolve() != dest.resolve():
-                    shutil.copymode(source, dest)
-            break
-        try:
-            note_identity.create_note(dest, stored)   # exclusive: a name taken meanwhile is never overwritten
-        except FileExistsError:
-            uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
-            continue
-        shutil.copymode(source, dest)
-        break
-    else:
-        console.print("[red]Error: could not find a free file name for the new note.[/red]")
+    (repo / DOCUMENTS_DIR).mkdir(parents=True, exist_ok=True)
+    try:
+        lock = note_identity.acquire_kb_write_lock(repo / DOCUMENTS_DIR, WRITE_LOCK_WAIT_S)
+    except note_identity.KbBusy as exc:
+        console.print(f"[red]Error: {exc}. Nothing was written; retry when it finishes.[/red]")
         sys.exit(2)
-    if stored is not raw:
-        content = stored.decode("utf-8")
+    try:
+        content, dest, uid, how = _write_note_under_lock(repo, source, frontmatter, body, force, restore)
+    finally:
+        note_identity.release_kb_write_lock(lock)
 
     # Load or auto-generate entity sidecar
     entities_formatted = None
@@ -1135,8 +1159,8 @@ def _is_real_kb(kb: Path) -> bool:
     return False
 
 
-def _open_report(report: Path, kb: Path) -> int:
-    """Create the report exclusively (never over a file or a symlink), and never in a notes folder."""
+def _check_report_path(report: Path, kb: Path) -> Path:
+    """Refuse a report path in a notes folder or one that already exists (a symlink included)."""
     target = Path(os.path.abspath(report.expanduser()))
     folders = [kb.expanduser() / DOCUMENTS_DIR, *_live_documents_dirs()]
     for folder in folders:
@@ -1147,6 +1171,14 @@ def _open_report(report: Path, kb: Path) -> int:
         if inside:
             click.echo(f"refusing to write the report inside a notes folder ({folder}).", err=True)
             raise click.exceptions.Exit(2)
+    if os.path.lexists(target):
+        click.echo(f"cannot create the report {target}: it must not exist yet", err=True)
+        raise click.exceptions.Exit(2)
+    return target
+
+
+def _create_report(target: Path) -> int:
+    """Create the report exclusively (never over a file or a symlink), after the run holds its lock."""
     try:
         return os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as exc:
@@ -1187,7 +1219,7 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     if not docs.is_dir():
         click.echo(f"no {DOCUMENTS_DIR}/ under {kb}", err=True)
         raise click.exceptions.Exit(2)
-    report_fd = _open_report(folded_list, kb) if folded_list is not None else None
+    report_path = _check_report_path(folded_list, kb) if folded_list is not None else None
 
     try:
         report = note_id_migration.migrate(docs, apply=apply_)
@@ -1211,8 +1243,8 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     click.echo("review list (nothing changed, each as uid8/title-hash8):")
     for line in report.anonymous_review_lines():
         click.echo(f"  {line}")
-    if report_fd is not None:
-        with os.fdopen(report_fd, "w", encoding="utf-8") as fh:
+    if report_path is not None:
+        with os.fdopen(_create_report(report_path), "w", encoding="utf-8") as fh:
             fh.write("\n".join(report.detailed_lines()) + "\n")
     if apply_ and (report.uids_assigned or report.notes_superseded):
         click.echo("note text changed: run 'reflect reindex --force' to refresh the index")
