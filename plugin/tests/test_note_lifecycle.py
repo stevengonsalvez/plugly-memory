@@ -194,3 +194,81 @@ def test_retire_through_an_artifact_path_on_a_superseded_copy_retires_the_live_n
 
     assert _keys(live, "status") == {"status": "retired"}
     assert _keys(dead, "status")["status"] == "superseded"
+
+
+# ── concertmaster round 1 ───────────────────────────────────────────────────
+
+
+def test_retire_ignores_an_artifact_path_outside_the_notes_folder(docs, conn, tmp_path):
+    outside = tmp_path / "elsewhere" / "note.md"
+    outside.parent.mkdir()
+    outside.write_text("---\nid: lrn-out-111111\ntitle: out\n---\nbody\n")
+    lid = reflect_db.add_learning("outside", content_hash="lrn-out-111111", artifact_path=str(outside), conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert "status" not in outside.read_text()
+
+
+def test_retire_only_touches_a_note_that_is_the_one_meant(docs, conn):
+    other = _note(docs, "other", "lrn-other-222222")
+    lid = reflect_db.add_learning("meant another", content_hash="lrn-meant-333333", artifact_path=str(other), conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert "status" not in other.read_text()
+
+
+def test_a_retirement_whose_note_write_failed_is_kept_and_tried_again(docs, conn, monkeypatch):
+    note = _note(docs, "retry", "lrn-retry-444444")
+    lid = reflect_db.add_learning("retry me", content_hash="lrn-retry-444444", conn=conn)
+    real = note_lifecycle._write
+    monkeypatch.setattr(note_lifecycle, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert "status" not in note.read_text()
+    assert note_lifecycle.pending_count(conn) == 1
+    monkeypatch.setattr(note_lifecycle, "_write", real)
+    assert note_lifecycle.retry_pending(conn, docs) == 1
+    assert _keys(note, "status") == {"status": "retired"} and note_lifecycle.pending_count(conn) == 0
+
+
+def test_rebuild_also_retries_pending_tombstones(docs, conn, monkeypatch):
+    note = _note(docs, "retry2", "lrn-retry-555555")
+    lid = reflect_db.add_learning("retry too", content_hash="lrn-retry-555555", conn=conn)
+    real = note_lifecycle._write
+    monkeypatch.setattr(note_lifecycle, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+    monkeypatch.setattr(note_lifecycle, "_write", real)
+
+    note_lifecycle.rebuild_lifecycle(conn, docs)
+
+    assert _keys(note, "status") == {"status": "retired"}
+
+
+def test_rebuild_also_matches_rows_by_uid(docs, conn):
+    uid = okf_profile.new_uid()
+    _note(docs, "byuid", "lrn-note-id-666666", uid=uid, status="retired")
+    lid = reflect_db.add_learning("row keyed by uid", content_hash=uid, conn=conn)
+
+    note_lifecycle.rebuild_lifecycle(conn, docs)
+
+    assert reflect_db.get_learning(lid, conn=conn)["is_latest"] == 0
+
+
+def test_the_status_readers_agree_on_every_note_shape():
+    sys_path = str(SCRIPTS)
+    assert sys_path in sys.path
+    from reflect_kb import note_identity
+
+    shapes = [
+        "---\nstatus: superseded\nsuperseded_by: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n---\nb\n",
+        '---\nstatus: "retired"\n---\nb\n',
+        "---\nstatus: stable\nsuperseded_by: null\n---\nb\n",
+        "---\nstatus: Superseded  # moved\n---\nb\n",
+        "---\ntitle: x\n---\nb\n",
+        "---\nstatus: stable\nsuperseded_by: ''\n---\nb\n",
+    ]
+    for text in shapes:
+        assert note_lifecycle._is_tombstoned(text) == note_identity.is_tombstoned(note_identity.parse(text)), text
