@@ -279,39 +279,58 @@ def test_dry_run_reports_and_writes_nothing(copy):
     counts = _counts(result.output)
     assert counts["files before"] == counts["files after"] == 15
     assert counts["notes given a uid"] == 13     # every note with frontmatter but the one that has a uid
-    assert counts["groups folded"] == 1          # only dupe-old/mid/new: same id AND same trimmed body
-    assert counts["notes superseded"] == 2
-    assert counts["groups for the owner to review"] == 2   # same id other body; same title
+    assert "groups folded" not in counts and "notes superseded" not in counts   # nothing is ever folded
+    assert counts["groups for the owner to review"] == 3   # same id+body; same id other body; same title
     assert "mode: dry-run" in result.output
     assert _snapshot(copy) == before
 
 
-def test_apply_folds_only_same_id_and_same_body_and_is_idempotent(copy):
+def test_apply_only_adds_a_uid_line_folds_nothing_and_is_idempotent(copy):
     paths = _seed_kb(copy)
+    before = {name: p.read_text() for name, p in paths.items()}
 
     result = _migrate(copy, "--apply")
 
     assert result.exit_code == 0, result.output
     counts = _counts(result.output)
     assert counts["files before"] == counts["files after"] == len(_files(copy)) == 15
+    assert "groups folded" not in counts and "notes superseded" not in counts
 
-    fm = {name: _fm(p) for name, p in paths.items()}
-    assert all(okf.is_uid(f["uid"]) for f in fm.values())
-    assert fm["has-uid"]["uid"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    live = fm["dupe-new"]
-    assert "status" not in live
-    for old in ("dupe-old", "dupe-mid"):
-        assert fm[old]["status"] == "superseded" and fm[old]["superseded_by"] == live["uid"]
-    for untouched in ("split-a", "split-b", "t-old", "t-new", "hook-1", "hook-2", "hook-3", "hook-4", "solo"):
-        assert "status" not in fm[untouched], untouched
-    assert fm["gone"]["status"] == "superseded"
+    for name, p in paths.items():
+        fm = _fm(p)
+        assert okf.is_uid(fm["uid"]), name
+        old = before[name].splitlines()
+        new = p.read_text().splitlines()
+        added = [l for l in new if l not in old]
+        removed = [l for l in old if l not in new]
+        # a note that had no uid gains exactly one line, a note with a uid is byte-identical
+        assert removed == [] and len(added) == (0 if name == "has-uid" else 1), (name, added, removed)
+        if added:
+            assert added[0].startswith("uid: ")
+    for name in ("dupe-old", "dupe-mid", "dupe-new", "split-a", "t-old", "hook-1", "solo"):
+        fm = _fm(paths[name])
+        assert "status" not in fm and "superseded_by" not in fm, name   # no tombstone is ever written
+    assert _fm(paths["has-uid"])["uid"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
     after = _snapshot(copy)
     second = _migrate(copy)
-    assert {k: v for k, v in _counts(second.output).items() if k.startswith(("notes", "groups"))} == {
-        "notes given a uid": 0, "groups folded": 0, "notes superseded": 0, "groups for the owner to review": 2}
+    assert _counts(second.output)["notes given a uid"] == 0
+    assert _counts(second.output)["groups for the owner to review"] == 3
     assert _migrate(copy, "--apply").exit_code == 0
     assert _snapshot(copy) == after
+
+
+def test_exact_duplicates_are_only_listed_for_the_owner(copy, tmp_path):
+    _seed_kb(copy)
+    listing = tmp_path / "list.txt"
+
+    result = _migrate(copy, "--apply", "--review-list", str(listing))
+
+    assert result.exit_code == 0, result.output
+    text = listing.read_text()
+    assert "same id, same body" in text and "Cache invalidation final" in text
+    assert "same id, other body" in text and "same title" in text
+    assert "Cache invalidation" not in result.output          # titles never reach the output
 
 
 def test_different_unicode_forms_of_a_body_are_not_the_same_body(copy):
@@ -321,17 +340,17 @@ def test_different_unicode_forms_of_a_body_are_not_the_same_body(copy):
 
     counts = _counts(_migrate(copy, "--apply").output)
 
-    assert counts["groups folded"] == 0 and counts["groups for the owner to review"] == 1
+    assert counts["groups for the owner to review"] == 1
 
 
 def test_report_file_has_titles_review_list_and_the_output_has_none(copy, tmp_path):
     _seed_kb(copy)
     listing = tmp_path / "report.txt"
 
-    result = _migrate(copy, "--apply", "--folded-list", str(listing))
+    result = _migrate(copy, "--apply", "--review-list", str(listing))
 
     assert "Cache invalidation" not in result.output and "retries" not in result.output.lower()
-    assert re.search(r"^  [0-9a-z]{8}/[0-9a-f]{8} <- [0-9a-z]{8}/[0-9a-f]{8}, ", result.output, re.MULTILINE)
+    assert re.search(r"^  same id, same body: [0-9a-z]{8}/[0-9a-f]{8}, ", result.output, re.MULTILINE)
     text = listing.read_text()
     assert "Cache invalidation final" in text and "REVIEW" in text and "Split one" in text
     assert listing.stat().st_mode & 0o777 == 0o600
@@ -348,7 +367,7 @@ def test_report_is_created_exclusively_and_never_inside_a_notes_folder(copy, tmp
     link.symlink_to(target)
 
     for path in (inside, existing, link):
-        result = _migrate(copy, "--apply", "--folded-list", str(path))
+        result = _migrate(copy, "--apply", "--review-list", str(path))
         assert result.exit_code == 2, (path, result.output)
     assert _snapshot(copy) == before                 # refused before any write
     assert existing.read_text() == "keep me" and not target.exists() and not inside.exists()
@@ -396,6 +415,7 @@ def test_schema_accepts_uid_and_tombstone_and_rejects_a_malformed_uid():
 # ── review round 1 ──────────────────────────────────────────────────────────
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
 def test_symlinked_documents_dir_of_the_live_kb_is_refused(kb, tmp_path):
     _seed_kb(kb)
     before = _snapshot(kb)
@@ -409,30 +429,6 @@ def test_symlinked_documents_dir_of_the_live_kb_is_refused(kb, tmp_path):
     assert _snapshot(kb) == before
 
 
-def test_add_after_a_fold_updates_the_live_note_not_a_superseded_copy(kb, tmp_path, copy, monkeypatch):
-    paths = _seed_kb(copy)
-    assert _migrate(copy, "--apply").exit_code == 0
-    dead_before = paths["dupe-mid"].read_text()
-    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(copy))   # `dupe-mid` sorts first and is a tombstone
-
-    _add(tmp_path, _note("Cache invalidation final", "fresh text", id="lrn-cache-aaaaaa"))
-
-    assert len(_files(copy)) == 15
-    assert "fresh text" in paths["dupe-new"].read_text()
-    assert "status" not in _fm(paths["dupe-new"])
-    assert paths["dupe-mid"].read_text() == dead_before and _fm(paths["dupe-mid"])["status"] == "superseded"
-
-
-def test_find_note_follows_superseded_by_when_every_copy_is_a_tombstone(kb):
-    docs = kb / "documents"
-    live = docs / "live.md"
-    live.write_text(_note("L", "x", id="other", uid="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
-    (docs / "dead.md").write_text(_note("D", "y", id="lrn-shared", status="superseded",
-                                        superseded_by="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
-
-    assert note_identity.find_note(docs, note_id="lrn-shared") == live
-
-
 def test_an_edit_keeps_a_tombstone_even_when_the_source_says_superseded_by_null(kb, tmp_path):
     _add(tmp_path, _note("Retired idea", "v1"))
     (note,) = _files(kb)
@@ -442,27 +438,6 @@ def test_an_edit_keeps_a_tombstone_even_when_the_source_says_superseded_by_null(
     _add(tmp_path, _note("Retired idea", "v2", uid=uid, superseded_by=None), "edit.md")
 
     assert _fm(note)["status"] == "superseded" and _fm(note)["superseded_by"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-
-
-def test_find_note_follows_a_multi_hop_superseded_by_chain(kb):
-    docs = kb / "documents"
-    u2, u3 = okf.new_uid(), okf.new_uid()
-    (docs / "a.md").write_text(_note("A", "x", id="lrn-chain", status="superseded", superseded_by=u2))
-    (docs / "b.md").write_text(_note("B", "y", id="other", uid=u2, status="superseded", superseded_by=u3))
-    live = docs / "c.md"
-    live.write_text(_note("C", "z", id="other2", uid=u3))
-
-    assert note_identity.find_note(docs, note_id="lrn-chain") == live
-
-
-def test_find_note_survives_a_superseded_by_cycle(kb):
-    docs = kb / "documents"
-    u1, u2 = okf.new_uid(), okf.new_uid()
-    first = docs / "a.md"
-    first.write_text(_note("A", "x", id="lrn-loop", uid=u1, status="superseded", superseded_by=u2))
-    (docs / "b.md").write_text(_note("B", "y", uid=u2, status="superseded", superseded_by=u1))
-
-    assert note_identity.find_note(docs, note_id="lrn-loop") == first
 
 
 # ── concertmaster round 1 ───────────────────────────────────────────────────
@@ -497,16 +472,16 @@ def _tree(root: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted((root / "documents").iterdir())}
 
 
-def _assert_ends_right(root: Path, paths: dict[str, Path]) -> None:
+def _assert_ends_right(root: Path, paths: dict[str, Path], seed: dict[str, bytes]) -> None:
     fm = {name: _fm(p) for name, p in paths.items()}
     assert all(okf.is_uid(f["uid"]) for f in fm.values())
-    live = fm["dupe-new"]
-    assert "status" not in live
-    for old in ("dupe-old", "dupe-mid"):
-        assert fm[old]["status"] == "superseded" and fm[old]["superseded_by"] == live["uid"]
+    assert all("superseded_by" not in f for name, f in fm.items() if name != "gone")
     assert len(_files(root)) == 15
+    for name, p in paths.items():       # each note differs from its seed by at most the one uid line
+        old = seed[p.name].decode().splitlines()
+        assert [l for l in old if l not in p.read_text().splitlines()] == [], name
     again = _counts(_migrate(root).output)
-    assert again["notes given a uid"] == again["groups folded"] == again["notes superseded"] == 0
+    assert again["notes given a uid"] == 0
 
 
 def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monkeypatch):
@@ -522,10 +497,7 @@ def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monk
     monkeypatch.setattr(note_identity, "write_note", spy)
     assert _migrate(copy, "--apply").exit_code == 0
     total = len(writes)
-    assert total >= 13
-    # winners are written before the losers they are referenced by
-    first_loser = min(i for i, p in enumerate(writes) if p.name in ("dupe-old.md", "dupe-mid.md"))
-    assert writes.index(paths["dupe-new"]) < first_loser
+    assert total == 13          # one write per note that has no uid, nothing else
 
     for kill_at in range(1, total + 1):
         for p in _files(copy):
@@ -546,14 +518,14 @@ def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monk
         monkeypatch.setattr(note_identity, "write_note", real)
 
         assert _migrate(copy, "--apply").exit_code == 0, kill_at
-        _assert_ends_right(copy, paths)
+        _assert_ends_right(copy, paths, seed)
 
 
-def test_a_member_changed_between_scan_and_write_keeps_the_whole_group_untouched(copy, monkeypatch):
+def test_a_note_changed_between_scan_and_write_is_left_alone(copy, monkeypatch):
     from reflect_kb import note_id_migration
 
     paths = _seed_kb(copy)
-    target = paths["dupe-old"]                      # a loser, not the winner
+    target = paths["dupe-old"]
     reads: dict[Path, int] = {}
     real = note_identity.read_text
 
@@ -566,10 +538,9 @@ def test_a_member_changed_between_scan_and_write_keeps_the_whole_group_untouched
 
     report = note_id_migration.migrate(copy / "documents", apply=True)
 
-    assert report.groups_folded == 0 and report.skipped
-    for name in ("dupe-old", "dupe-mid", "dupe-new"):
-        assert _fm(paths[name]).get("status") != "superseded"
-    assert okf.is_uid(_fm(paths["solo"])["uid"])        # unrelated notes still migrate
+    assert report.skipped
+    assert "uid" not in _fm(target)                       # the changed note is not written over
+    assert okf.is_uid(_fm(paths["solo"])["uid"])          # the others still migrate
 
 
 def test_a_second_migration_cannot_run_while_one_holds_the_lock(copy):
@@ -720,16 +691,6 @@ def test_the_migration_lock_name_is_shared_with_the_plugin_side():
     assert note_lifecycle.LOCK_NAME == note_identity.LOCK_NAME
 
 
-def test_find_same_text_prefers_the_live_copy(kb):
-    docs = kb / "documents"
-    live_uid = okf.new_uid()
-    (docs / "a-dead.md").write_text(_note("Same", "words", status="superseded", superseded_by=live_uid))
-    live = docs / "b-live.md"
-    live.write_text(_note("Same", "words", uid=live_uid))
-
-    assert note_identity.find_same_text(docs, "Same", "words") == live
-
-
 def test_a_name_clash_that_resolves_to_an_existing_note_still_needs_confirmation(kb, tmp_path, monkeypatch):
     _add(tmp_path, _note("Existing", "v1"))
     (existing,) = _files(kb)
@@ -790,10 +751,10 @@ def test_a_busy_migration_leaves_no_report_file_behind(copy, tmp_path):
     report = tmp_path / "report.txt"
     with open(copy / note_identity.LOCK_NAME, "a+") as held:
         _filelock.lock(held)
-        result = _migrate(copy, "--apply", "--folded-list", str(report))
+        result = _migrate(copy, "--apply", "--review-list", str(report))
 
     assert result.exit_code == 2 and not report.exists()
-    assert _migrate(copy, "--apply", "--folded-list", str(report)).exit_code == 0 and report.exists()
+    assert _migrate(copy, "--apply", "--review-list", str(report)).exit_code == 0 and report.exists()
 
 
 def test_fleet_dedupe_update_takes_the_kb_write_lock(kb, monkeypatch):
@@ -819,3 +780,484 @@ def test_init_ignores_the_write_lock_file(kb, monkeypatch, tmp_path):
 
     ignored = subprocess.run(["git", "check-ignore", "-q", note_identity.LOCK_NAME], cwd=fresh, check=False)
     assert ignored.returncode == 0
+
+
+# ── concertmaster round 2: cuts ─────────────────────────────────────────────
+
+
+def _two_notes_with_one_id(kb: Path) -> tuple[Path, Path]:
+    docs = kb / "documents"
+    a, b = docs / "a.md", docs / "b.md"
+    a.write_text(_note("Shared one", "first", id="lrn-shared-111111", uid=okf.new_uid()))
+    b.write_text(_note("Shared two", "second", id="lrn-shared-111111", uid=okf.new_uid()))
+    return a, b
+
+
+def test_an_id_shared_by_several_notes_is_refused_even_with_force(kb, tmp_path):
+    a, b = _two_notes_with_one_id(kb)
+    before = {p: p.read_bytes() for p in _files(kb)}
+    src = tmp_path / "src.md"
+    src.write_text(_note("Shared one", "third", id="lrn-shared-111111"))
+
+    for args in ((), ("--force",)):
+        result = CliRunner().invoke(cli, ["add", str(src), *args])
+        assert result.exit_code == 2, result.output
+
+    assert {p: p.read_bytes() for p in _files(kb)} == before     # nothing written, no new file
+
+
+def test_a_file_without_the_uid_updates_a_note_by_old_id_only_with_force(kb, tmp_path):
+    docs = kb / "documents"
+    note = docs / "old-note.md"
+    note.write_text(_note("Old", "v1", id="lrn-old-222222"))
+    src = tmp_path / "src.md"
+    src.write_text(_note("Old", "v2", id="lrn-old-222222"))
+
+    refused = CliRunner().invoke(cli, ["add", str(src)])             # no TTY, no --force
+    assert refused.exit_code == 2 and "v1" in note.read_text()
+
+    forced = CliRunner().invoke(cli, ["add", str(src), "--force"])
+    assert forced.exit_code == 0 and "v2" in note.read_text() and len(_files(kb)) == 1
+
+
+@pytest.mark.parametrize("how", ["id", "name", "text"])
+def test_a_yes_at_a_prompt_is_not_the_uid(kb, how, monkeypatch):
+    note = kb / "documents" / "old-note.md"
+    note.write_text(_note("Old", "v1"))
+
+    class Tty:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(learnings_cli.sys, "stdin", Tty())
+    monkeypatch.setattr(learnings_cli.click, "confirm", lambda *a, **k: True)
+
+    with pytest.raises(SystemExit) as stop:
+        learnings_cli._confirm_overwrite(note, how, force=False)
+    assert stop.value.code == 2
+    learnings_cli._confirm_overwrite(note, how, force=True)          # --force is the only way
+
+
+def test_an_old_id_is_not_followed_through_superseded_by(kb, tmp_path):
+    docs = kb / "documents"
+    live_uid = okf.new_uid()
+    live = docs / "live.md"
+    live.write_text(_note("Live", "live text", id="lrn-live-444444", uid=live_uid))
+    dead = docs / "dead.md"
+    dead.write_text(_note("Dead", "dead text", id="lrn-dead-555555", status="superseded", superseded_by=live_uid))
+    live_before = live.read_bytes()
+    src = tmp_path / "src.md"
+    src.write_text(_note("Dead", "new text", id="lrn-dead-555555"))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert live.read_bytes() == live_before                           # the replacing note is never the target
+    assert "new text" in dead.read_text() and _fm(dead)["status"] == "superseded"   # the tombstone kept its note
+    assert len(_files(kb)) == 2
+
+
+def test_the_same_text_in_two_notes_is_refused_even_with_force(kb, tmp_path):
+    docs = kb / "documents"
+    (docs / "a.md").write_text(_note("Twin", "same words", uid=okf.new_uid()))
+    (docs / "b.md").write_text(_note("Twin", "same words", uid=okf.new_uid()))
+    before = {p: p.read_bytes() for p in _files(kb)}
+    src = tmp_path / "src.md"
+    src.write_text(_note("Twin", "same words"))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 2 and {p: p.read_bytes() for p in _files(kb)} == before
+
+
+def test_the_lookup_helpers_never_follow_a_chain():
+    assert not hasattr(note_identity, "follow_to_live") and not hasattr(note_identity, "find_note")
+
+
+def test_a_note_whose_keys_cannot_be_read_is_never_overwritten_from_elsewhere(kb, tmp_path):
+    uid = okf.new_uid()
+    note = kb / "documents" / "odd.md"
+    note.write_text("---\ntitle: Odd\nuid: " + uid + "\nstatus: stable\nstatus: retired\n---\n\nv1\n")
+    before = note.read_bytes()
+    src = tmp_path / "src.md"
+    src.write_text(_note("Odd", "v2", uid=uid))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 2 and note.read_bytes() == before     # a guessed tombstone could revive it
+
+
+# ── concertmaster round 2: fixes ────────────────────────────────────────────
+
+_HOLD_LOCK = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+which, docs = sys.argv[2], Path(sys.argv[3])
+if which == "engine":
+    from reflect_kb import note_identity
+    ctx = note_identity.kb_write_lock(docs, 0.0)
+else:
+    import note_lifecycle
+    ctx = note_lifecycle._kb_write_lock(docs)
+with ctx:
+    print("held", flush=True)
+    sys.stdin.readline()
+'''
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
+@pytest.mark.parametrize("holder", ["engine", "plugin"])
+@pytest.mark.parametrize("via", ["same path", "symlinked documents"])
+def test_two_processes_exclude_each_other_through_the_shared_lock(tmp_path, holder, via):
+    real = tmp_path / "real-kb" / "documents"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias-kb"
+    alias.mkdir()
+    (alias / "documents").symlink_to(real, target_is_directory=True)
+    contender = real if via == "same path" else alias / "documents"
+    proc = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(SCRIPTS), holder, str(real)],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "PYTHONPATH": str(REPO / "src")})
+    try:
+        assert proc.stdout.readline().strip() == "held"
+        sys.path.insert(0, str(SCRIPTS))
+        import note_lifecycle
+
+        if holder == "engine":                       # the plugin side must wait out the engine's lock
+            note_lifecycle.LOCK_WAIT_S = 0.3
+            with pytest.raises(note_lifecycle.TombstoneWriteError):
+                with note_lifecycle._kb_write_lock(contender):
+                    pytest.fail("the plugin took a lock the engine holds")
+        else:                                        # and the engine the plugin's
+            with pytest.raises(note_identity.KbBusy):
+                note_identity.acquire_kb_write_lock(contender, 0.3)
+    finally:
+        proc.stdin.write("\n")
+        proc.stdin.close()
+        proc.wait(timeout=20)
+    note_identity.release_kb_write_lock(note_identity.acquire_kb_write_lock(contender, 1.0))   # free again
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
+def test_the_engine_lock_belongs_to_the_resolved_folder(tmp_path):
+    real = tmp_path / "real-kb" / "documents"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias-kb"
+    alias.mkdir()
+    (alias / "documents").symlink_to(real, target_is_directory=True)
+
+    assert note_identity.lock_path(alias / "documents") == note_identity.lock_path(real)
+    assert note_identity.lock_path(real).parent == real.parent.resolve()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, locks and signals")
+def test_a_note_write_never_goes_through_a_link_planted_at_a_predictable_name(tmp_path):
+    note = tmp_path / "n.md"
+    note.write_text("old")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    for guess in (f".{note.name}.{os.getpid()}.tmp", f".{note.name}.tmp"):
+        (tmp_path / guess).symlink_to(victim)
+
+    note_identity.write_note(note, b"new")
+
+    assert victim.read_text() == "keep me" and note.read_bytes() == b"new"
+
+
+def test_a_new_note_is_complete_or_absent_never_half_written(tmp_path, monkeypatch):
+    path = tmp_path / "new-note.md"
+    real_fsync = os.fsync
+
+    def dies_while_writing(fd):
+        raise _Killed
+
+    monkeypatch.setattr(os, "fsync", dies_while_writing)
+    with pytest.raises(_Killed):
+        note_identity.create_note(path, b"x" * 100_000)
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
+    assert not path.exists()                                                  # never seen half written
+    assert [p.name for p in tmp_path.iterdir()] == []                         # and no litter
+
+    note_identity.create_note(path, b"whole")
+    assert path.read_bytes() == b"whole"
+
+
+def test_a_new_note_never_replaces_a_file_that_is_already_there(tmp_path):
+    path = tmp_path / "taken.md"
+    path.write_text("someone else's")
+
+    with pytest.raises(FileExistsError):
+        note_identity.create_note(path, b"mine")
+
+    assert path.read_text() == "someone else's" and [p.name for p in tmp_path.iterdir()] == ["taken.md"]
+
+
+def test_fleet_import_checks_for_the_same_text_again_under_the_lock(kb, monkeypatch):
+    first = importer_mod.ingest(FIXTURES, ["patterns"])
+    planted = {p.name: p.read_bytes() for p in _files(kb)}
+    for p in _files(kb):
+        p.unlink()
+    real_lock = note_identity.kb_write_lock
+    state = {"done": False}
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def other_writer_got_there_first(docs_dir, wait_s=0.0):
+        with real_lock(docs_dir, wait_s):
+            if not state["done"]:
+                state["done"] = True
+                for name, data in planted.items():        # another import wrote the same text while we waited
+                    (Path(docs_dir) / name).write_bytes(data)
+            yield
+
+    monkeypatch.setattr(note_identity, "kb_write_lock", other_writer_got_there_first)
+
+    again = importer_mod.ingest(FIXTURES, ["patterns"])
+
+    assert first.imported > 0 and again.errors == 0
+    assert {p.name for p in _files(kb)} == set(planted)                        # no second copy
+    assert again.deduped >= 1
+
+
+def _settings(path: Path, env: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"env": env}))
+
+
+@pytest.mark.parametrize("hidden_by", ["settings.local.json", "settings.json"])
+def test_the_live_folder_guard_reads_every_settings_file_on_its_own(copy, tmp_path, monkeypatch, hidden_by):
+    """A later file that sets the same variable must not hide an earlier file's live folder."""
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    project = tmp_path / "project"
+    cfg = tmp_path / "claude-config"
+    monkeypatch.chdir(project if project.exists() else (project.mkdir() or project))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    live = {"REFLECT_LEARNINGS_DIR": str(copy / "documents")}
+    other = {"REFLECT_LEARNINGS_DIR": str(tmp_path / "somewhere-else")}
+    if hidden_by == "settings.local.json":
+        _settings(cfg / "settings.json", live)
+        _settings(project / ".claude" / "settings.local.json", other)
+    else:
+        _settings(project / ".claude" / "settings.local.json", live)
+        _settings(project / ".claude" / "settings.json", other)
+
+    for args in ((), ("--apply",)):
+        result = _migrate(copy, *args)
+        assert result.exit_code == 2 and "refusing" in result.output, (hidden_by, args, result.output)
+    assert _snapshot(copy) == before
+
+
+# ── lead round 3 ────────────────────────────────────────────────────────────
+
+_OLD_UID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+
+@pytest.mark.parametrize("odd", ["status: [draft]", "id: lrn-a\nid: lrn-b", "status: stable\nstatus: retired"],
+                         ids=["flow status", "duplicated id", "duplicated status"])
+def test_migrate_ids_never_replaces_an_existing_uid_of_a_note_it_cannot_read(copy, odd):
+    docs = copy / "documents"
+    odd_note = docs / "odd.md"
+    odd_note.write_text(f"---\ntitle: Odd\nuid: {_OLD_UID}\n{odd}\n---\n\nbody\n")
+    fine = docs / "fine.md"
+    fine.write_text(_note("Fine", "x"))
+    before = odd_note.read_bytes()
+
+    result = _migrate(copy, "--apply")
+
+    assert result.exit_code == 0, result.output
+    assert odd_note.read_bytes() == before and _OLD_UID in odd_note.read_text()   # identity is permanent
+    assert okf.is_uid(_fm(fine)["uid"])                                           # the rest still migrates
+    assert "skipped (frontmatter not safe to edit, or changed during the run): 1" in result.output
+
+
+def test_set_uid_refuses_to_replace_a_different_valid_uid():
+    text = f"---\ntitle: t\nuid: {_OLD_UID}\n---\nb\n"
+
+    assert okf.set_uid(text, _OLD_UID) == text
+    with pytest.raises(ValueError):
+        okf.set_uid(text, okf.new_uid())
+
+
+def test_a_new_note_follows_the_umask_not_the_private_temp_file_mode(tmp_path):
+    old = os.umask(0o022)
+    try:
+        created, written = tmp_path / "created.md", tmp_path / "written.md"
+        note_identity.create_note(created, b"x")
+        note_identity.write_note(written, b"x")                 # a new file through the replace path
+    finally:
+        os.umask(old)
+
+    assert created.stat().st_mode & 0o777 == 0o644 and written.stat().st_mode & 0o777 == 0o644
+
+
+# ── concertmaster final list ────────────────────────────────────────────────
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+def test_a_symlinked_note_is_skipped_and_reported_never_turned_into_a_regular_file(copy, tmp_path):
+    docs = copy / "documents"
+    outside = tmp_path / "outside.md"
+    outside.write_text(_note("Outside", "x"))
+    (docs / "link.md").symlink_to(outside)
+    (docs / "real.md").write_text(_note("Real", "y"))
+
+    result = _migrate(copy, "--apply")
+
+    assert result.exit_code == 0, result.output
+    assert (docs / "link.md").is_symlink() and outside.read_text() == _note("Outside", "x")
+    assert "symlinked notes (left as is): 1" in result.output
+    assert okf.is_uid(_fm(docs / "real.md")["uid"])
+
+
+def test_add_stores_the_bytes_it_parsed_not_a_second_read(kb, tmp_path, monkeypatch):
+    src = tmp_path / "src.md"
+    src.write_text(_note("First title", "first body"))
+    real = learnings_cli.parse_frontmatter
+
+    def parse_then_the_file_changes(content):
+        out = real(content)
+        src.write_text(_note("Second title", "second body"))
+        return out
+
+    monkeypatch.setattr(learnings_cli, "parse_frontmatter", parse_then_the_file_changes)
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 0, result.output
+    (note,) = _files(kb)
+    assert "first body" in note.read_text() and "second body" not in note.read_text()
+
+
+def test_without_hard_links_a_new_note_fails_instead_of_being_published_half_written(tmp_path, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no hard links")))
+    path = tmp_path / "new.md"
+
+    with pytest.raises(OSError):
+        note_identity.create_note(path, b"whole text")
+
+    assert not path.exists() and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a directory cannot be opened for fsync")
+def test_the_folder_is_synced_after_a_note_is_replaced_or_created(tmp_path, monkeypatch):
+    import stat as stat_mod
+
+    events = []
+    real_replace, real_fsync, real_link = os.replace, os.fsync, os.link
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("dirsync" if stat_mod.S_ISDIR(os.fstat(fd).st_mode) else "filesync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda *a, **k: (events.append("replace"), real_replace(*a, **k))[1])
+    monkeypatch.setattr(os, "link", lambda *a, **k: (events.append("link"), real_link(*a, **k))[1])
+    note = tmp_path / "n.md"
+    note.write_text("old")
+
+    note_identity.write_note(note, b"new")
+    assert "dirsync" in events and events.index("dirsync") > events.index("replace")
+    events.clear()
+    note_identity.create_note(tmp_path / "fresh.md", b"x")
+    assert "dirsync" in events and events.index("dirsync") > events.index("link")
+
+
+def test_files_that_cannot_be_read_are_their_own_count(copy):
+    docs = copy / "documents"
+    (docs / "bad.md").write_bytes(b"---\ntitle: x\n---\n\xff\xfe\n")
+    (docs / "plain.md").write_text("no frontmatter here\n")
+    (docs / "fine.md").write_text(_note("Fine", "x"))
+
+    out = _migrate(copy).output
+
+    assert "files that cannot be read (left as is): 1" in out
+    assert "notes without frontmatter (left as is): 1" in out
+
+
+def test_a_uid_is_shown_only_once_it_is_written(copy, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    docs = copy / "documents"
+    (docs / "a.md").write_text(_note("A", "same", id="lrn-same-111111"))
+    (docs / "b.md").write_text(_note("B", "same", id="lrn-same-111111"))
+    target = docs / "a.md"
+    reads: dict[Path, int] = {}
+    real = note_identity.read_text
+
+    def racing(path):
+        reads[path] = reads.get(path, 0) + 1
+        text = real(path)
+        return text + "edited elsewhere\n" if path == target and reads[path] > 1 and text else text
+
+    monkeypatch.setattr(note_id_migration.note_identity, "read_text", racing)
+
+    report = note_id_migration.migrate(docs, apply=True)
+
+    tags = {line.split(": ")[1] for line in report.anonymous_review_lines()}
+    (line,) = report.anonymous_review_lines()
+    first, second = (t.strip() for t in line.split(": ", 1)[1].split(","))
+    assert "uid" not in _fm(target) and first.startswith("f:")          # not written: no uid shown for it
+    assert not second.startswith("f:")                                   # written: its real uid8
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a read-only directory that is enforced")
+def test_the_report_file_is_opened_before_the_first_change(copy, tmp_path):
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        result = _migrate(copy, "--apply", "--review-list", str(ro / "report.txt"))
+    finally:
+        ro.chmod(0o700)
+
+    assert result.exit_code == 2
+    assert _snapshot(copy) == before                                     # a report that cannot be made stops the run first
+
+
+def test_write_note_compares_the_bytes_right_before_the_replace(tmp_path, monkeypatch):
+    note = tmp_path / "n.md"
+    note.write_bytes(b"old")
+    real_copymode = note_identity.shutil.copymode
+
+    def editor_saves_now(src, dst):
+        real_copymode(src, dst)
+        note.write_bytes(b"old plus an editor's line")
+
+    monkeypatch.setattr(note_identity.shutil, "copymode", editor_saves_now)
+
+    with pytest.raises(note_identity.NoteChanged):
+        note_identity.write_note(note, b"new", expect=b"old")
+
+    assert note.read_bytes() == b"old plus an editor's line" and [p.name for p in tmp_path.iterdir()] == ["n.md"]
+
+
+def test_a_note_an_editor_saves_during_the_run_is_left_alone_by_migrate_ids(copy, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    docs = copy / "documents"
+    mine, other = docs / "mine.md", docs / "other.md"
+    mine.write_text(_note("Mine", "m"))
+    other.write_text(_note("Other", "o"))
+    real_copymode = note_identity.shutil.copymode
+
+    def editor_saves_now(src, dst):
+        real_copymode(src, dst)
+        if Path(dst).name.startswith(".mine.md."):
+            mine.write_text(mine.read_text() + "an editor's line\n")
+
+    monkeypatch.setattr(note_identity.shutil, "copymode", editor_saves_now)
+
+    report = note_id_migration.migrate(docs, apply=True)
+
+    assert "an editor's line" in mine.read_text() and "uid" not in _fm(mine)
+    assert report.skipped and okf.is_uid(_fm(other)["uid"])
+
+
+def test_migrate_ids_help_says_to_close_editors_and_take_a_backup():
+    out = CliRunner().invoke(cli, ["migrate-ids", "--help"]).output
+
+    flat = " ".join(out.lower().split())
+    assert "close any editor" in flat and "backup" in flat

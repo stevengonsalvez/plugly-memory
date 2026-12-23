@@ -42,6 +42,7 @@ from reflect_kb.okf_profile import (  # noqa: F401  (re-exported API)
     okf_additions,
     okf_problems,
     okf_warnings,
+    read_top_level_keys as read_keys,
     render_frontmatter,
     strict_iso8601,
     title_slug,
@@ -291,10 +292,24 @@ def set_keys(text: str, updates: Mapping[str, Any]) -> str:
 
 
 def set_uid(text: str, uid: str) -> str:
-    """Set the note's `uid`; unchanged text when it already carries it."""
+    """Set the note's `uid`; unchanged text when it already carries it. A note's uid is permanent:
+    ValueError when it already has a different valid one (or its keys cannot be read)."""
     if not is_uid(uid):
         raise ValueError(f"not a ULID: {uid!r}")
-    if parse_note(text)[0].get("uid") == uid:
+    have = _profile.read_top_level_keys(text, "uid").get("uid", "")
+    if have == uid:
+        return text
+    if is_uid(have):
+        raise ValueError(f"the note already has the uid {have}; a uid is never replaced")
+    return set_keys(text, {"uid": uid})
+
+
+def adopt_uid(text: str, uid: str) -> str:
+    """Make `uid` the note's uid, replacing any other. Only for an edit that lands on an existing
+    note: the identity of the note being edited wins over the one the incoming file carries."""
+    if not is_uid(uid):
+        raise ValueError(f"not a ULID: {uid!r}")
+    if _profile.read_top_level_keys(text, "uid").get("uid", "") == uid:
         return text
     return set_keys(text, {"uid": uid})
 

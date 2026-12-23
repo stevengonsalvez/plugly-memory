@@ -57,6 +57,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -99,6 +100,12 @@ except ImportError:
                 return data[k]
         return default
 
+# Wake/loop/orchestration notices: skipped before recall embeds them again.
+try:
+    import notice_filter
+except ImportError:
+    notice_filter = None  # type: ignore[assignment]
+
 # OKF v0.2 note profile (stdlib-only). Same import-or-fallback convention: in
 # layouts where scripts/ does not resolve, notes still carry OKF's one
 # required key (`type`) via the inline renderer in _note_frontmatter.
@@ -106,6 +113,26 @@ try:
     import okf_profile
 except ImportError:
     okf_profile = None  # type: ignore[assignment]
+
+
+def _create_whole(path: Path, text: str) -> None:
+    """Create a new note that appears whole or not at all and never replaces a file (FileExistsError):
+    write and sync a temp file beside it, then publish it with a hard link. Without hard links this
+    fails (OSError) rather than publish a note that could be left half written."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        if hasattr(os, "fchmod"):      # mkstemp is private; a new note follows the umask like any file
+            mask = os.umask(0)
+            os.umask(mask)
+            os.fchmod(fd, 0o666 & ~mask)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 def _new_uid() -> str:
@@ -499,8 +526,7 @@ def maybe_capture_minilearning(session_id: str, prompt: str) -> bool:
             "session_id": session_id,
             "captured_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }, body)
-        with open(path, "x", encoding="utf-8") as fh:   # exclusive: never over another note
-            fh.write(frontmatter + "\n" + body)
+        _create_whole(path, frontmatter + "\n" + body)   # whole or absent, never over another note
         forensics_log(_HOOK_NAME, f"mini-learning captured: {slug}")
     except Exception:
         return False
@@ -590,8 +616,7 @@ def maybe_capture_permission_reply(session_id: str, prompt: str) -> bool:
             "session_id": session_id,
             "captured_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }, body)
-        with open(path, "x", encoding="utf-8") as fh:   # exclusive: never over another note
-            fh.write(frontmatter + "\n" + body)
+        _create_whole(path, frontmatter + "\n" + body)   # whole or absent, never over another note
         forensics_log(_HOOK_NAME, f"permission-pattern captured: {slug} ({decision})")
     except Exception:
         return False
@@ -673,6 +698,14 @@ def _main_body() -> NoReturn:
 
     if len(prompt) < MIN_PROMPT_CHARS:
         emit("")
+
+    # Automated notices carry no question to recall against.
+    kind = notice_filter.notice_kind(prompt) if notice_filter else None
+    if kind:
+        notice_filter.record_skip(state_dir(), kind, prompt)
+        emit("")
+
+    os.environ.setdefault("REFLECT_CALLER", "prompt_hook")
 
     # Query recall with the prompt itself.
     markdown, _ = query_recall(prompt, session_id)

@@ -2,23 +2,21 @@
 
 Per note in documents/:
 
-* give it a `uid` (ULID, back-dated to the note's own age) when it lacks one;
-* fold exact duplicates left by an edit (#19): live notes with the **same
-  frontmatter `id` and the same body after trimming** keep the newest as the live
-  note and the rest become tombstones (`status: superseded`, `superseded_by: <live uid>`).
+* give it a `uid` (ULID, back-dated to the note's own age) when it lacks one.
 
-Nothing else changes. Notes that share an `id` but differ in body, or share a
-normalised title (lowercase, runs of non-alphanumerics as one space, same `scope`
-and `project`), are only listed for the owner to decide. Hook captures
-(`lrn-mini-*`, `lrn-perm-*`) never fold and are never listed. Bodies are compared
-as written (no Unicode normalisation). Notes already superseded, retired or
-deprecated take no part. **Newest** is the later `updated`, else `created`, else
-file mtime.
+Nothing else changes: no note is folded, superseded, retired, renamed or deleted, and
+no other line of a note is touched. Notes the owner may want to look at are only listed:
+live notes with the same frontmatter `id` and the same trimmed body (exact duplicates),
+the same `id` with another body, or the same normalised title (lowercase, runs of
+non-alphanumerics as one space, same `scope` and `project`). Hook captures
+(`lrn-mini-*`, `lrn-perm-*`) are never listed. Bodies are compared as written (no
+Unicode normalisation). Notes already superseded, retired or deprecated take no part.
 
-A run holds the KB write lock (add and retire wait on it), re-reads every member of a group right before writing it and
-skips the group if any changed, writes the winner before the losers that point at it,
-and keeps each file's mtime. A run killed after any write is simply run again.
-No file is deleted or renamed: the file count is the same before and after, and a
+A run holds the KB write lock (add and retire wait on it), re-reads each note right before
+writing it, compares its bytes once more right before the replace and leaves it alone if it changed,
+and keeps each file's mtime. Symlinked notes are never replaced (a replace would turn the link into a
+plain file): they are left alone and counted. A run killed
+after any write is simply run again. The file count is the same before and after, and a
 second run changes nothing.
 """
 
@@ -30,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from reflect_kb import note_identity, okf
 
@@ -51,9 +49,9 @@ class _Note:
     uid: str  # existing or newly minted
     had_uid: bool
     title: str
-    stamp: float
     mtime_ns: int
     live: bool
+    readable: bool = True
 
     @property
     def title_key(self) -> str:
@@ -79,41 +77,33 @@ class Report:
     files_before: int = 0
     files_after: int = 0
     notes_without_frontmatter: int = 0
+    unreadable_files: int = 0
+    symlinks: int = 0
     uids_assigned: int = 0
-    groups_folded: int = 0
-    notes_superseded: int = 0
+    written: set[Path] = field(default_factory=set)
     skipped: list[str] = field(default_factory=list)
-    folded: list[tuple[_Note, list[_Note]]] = field(default_factory=list)
     review: list[tuple[str, list[_Note]]] = field(default_factory=list)
-    group_sizes: dict[int, int] = field(default_factory=dict)
 
     @staticmethod
     def title_hash(note: _Note) -> str:
         return hashlib.sha256(note.title.encode("utf-8", "replace")).hexdigest()[:8]
 
     def ref(self, note: _Note) -> str:
-        """uid8 once the uid is on disk; a file-name hash while it is only planned."""
-        if note.had_uid or self.applied:
+        """uid8 once the uid is on disk; a file-name hash while it is only planned (or was not written)."""
+        if note.had_uid or note.path in self.written:
             return okf.uid8(note.uid)
         return "f:" + hashlib.sha256(note.path.stem.encode("utf-8", "replace")).hexdigest()[:8]
 
     def _tag(self, note: _Note) -> str:
         return f"{self.ref(note)}/{self.title_hash(note)}"
 
-    def anonymous_lines(self) -> list[str]:
-        """One line per folded group: only uid8 and title hashes, nothing readable."""
-        return [f"{self._tag(live)} <- " + ", ".join(self._tag(n) for n in dupes)
-                for live, dupes in self.folded]
-
     def anonymous_review_lines(self) -> list[str]:
+        """One line per group: only uid8 and title hashes, nothing readable."""
         return [f"{reason}: " + ", ".join(self._tag(n) for n in notes) for reason, notes in self.review]
 
     def detailed_lines(self) -> list[str]:
         """Full local detail (titles, file names). Never goes into a public place."""
         out = []
-        for live, dupes in self.folded:
-            out.append(f"LIVE  {self.ref(live)}  {live.path.name}  {live.title}")
-            out.extend(f"  OLD {self.ref(n)}  {n.path.name}  {n.title}" for n in dupes)
         for reason, notes in self.review:
             out.append(f"REVIEW {reason} (nothing was changed)")
             out.extend(f"  {self.ref(n)}  {n.path.name}  {n.title}" for n in notes)
@@ -144,31 +134,26 @@ def _load(path: Path, text: str) -> _Note | None:
         return None
     stamp = _epoch(fm.get("updated")) or _epoch(fm.get("created")) or _epoch(fm.get("captured_at"))
     st = path.stat()
-    uid = fm.get("uid")
+    try:
+        keys = okf.read_keys(text, *note_identity.IDENTITY_KEYS)
+        readable = True
+    except ValueError:
+        keys, readable = {}, False       # never guess: a note's uid is permanent, so it is left as it is
+    uid = keys.get("uid")
     had = okf.is_uid(uid)
     return _Note(
         path=path, text=text, fm=fm, body=body.strip(),
         uid=str(uid) if had else okf.new_uid(int((stamp or st.st_mtime) * 1000)),
         had_uid=had,
+        readable=readable,
         title=str(fm.get("title") or fm.get("name") or path.stem),
-        stamp=stamp or st.st_mtime,
         mtime_ns=st.st_mtime_ns,
-        live=not okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
-        and str(fm.get("status") or "").strip().lower() not in _NOT_LIVE,
+        live=not note_identity.is_tombstoned(keys) and keys.get("status", "").strip().lower() not in _NOT_LIVE,
     )
 
 
-def _exact_groups(notes: list[_Note]) -> list[list[_Note]]:
-    """Live non-hook notes with the same id and the same trimmed body."""
-    groups: dict[tuple[str, str], list[_Note]] = {}
-    for n in notes:
-        if n.note_id:
-            groups.setdefault((n.note_id, n.body), []).append(n)
-    return [g for g in groups.values() if len(g) > 1]
-
-
-def _review_groups(reps: list[_Note]) -> list[tuple[str, list[_Note]]]:
-    """What the owner has to decide: distinct notes sharing an id, or a title in one scope."""
+def _review_groups(candidates: list[_Note]) -> list[tuple[str, list[_Note]]]:
+    """What the owner may want to look at: a shared id (same or other body), or a title in one scope."""
     out: list[tuple[str, list[_Note]]] = []
     seen: set[frozenset[Path]] = set()
 
@@ -180,17 +165,18 @@ def _review_groups(reps: list[_Note]) -> list[tuple[str, list[_Note]]]:
 
     by_id: dict[str, list[_Note]] = {}
     by_title: dict[tuple[str, str], list[_Note]] = {}
-    for n in reps:
+    for n in candidates:
         if n.note_id:
             by_id.setdefault(n.note_id, []).append(n)
         key = n.title_key
         if key and not key.startswith("untitled"):
             by_title.setdefault((n.scope_key, key), []).append(n)
     for members in by_id.values():
-        add("same id, other body", members)
+        same_body = len({m.body for m in members}) == 1
+        add("same id, same body" if same_body else "same id, other body", members)
     for members in by_title.values():
         add("same title", members)
-    return sorted(out, key=lambda r: r[1][0].path.name)
+    return sorted(out, key=lambda r: (r[0], r[1][0].path.name))
 
 
 @contextmanager
@@ -203,100 +189,65 @@ def _migration_lock(docs_dir: Path):
         raise MigrationBusy("another migrate-ids run (or writer) is already running") from exc
 
 
-@dataclass
-class _Unit:
-    """Notes to re-check, then the writes to make, in order (winner before losers)."""
-
-    check: list[_Note]
-    writes: list[tuple[_Note, str]]
-    group: tuple[_Note, list[_Note]] | None = None
-
-
-def migrate(docs_dir: Path, *, apply: bool) -> Report:
+def migrate(docs_dir: Path, *, apply: bool, before_first_write: Callable[[], None] | None = None) -> Report:
+    """Scan, and with `apply` write the uids. `before_first_write` runs once, under the lock, before
+    anything is changed (a dry run calls it before returning): the report file is opened there, so a
+    report that cannot be made stops the run before the first change."""
     docs_dir = Path(docs_dir)
     paths = note_identity.note_files(docs_dir)
     report = Report(applied=apply, files_before=len(paths))
+    report.symlinks = len(note_identity.symlinked_notes(docs_dir))
 
     notes: list[_Note] = []
     for path in paths:
         text = note_identity.read_text(path)
-        note = _load(path, text) if text is not None else None
+        if text is None:
+            report.unreadable_files += 1
+            continue
+        note = _load(path, text)
         if note is None:
             report.notes_without_frontmatter += 1
             continue
+        if not note.readable:
+            report.skipped.append(f"{report.title_hash(note)}: its keys cannot be read safely, left as is")
+            continue
         notes.append(note)
 
-    candidates = [n for n in notes if n.live and not n.is_hook]
-    folds: list[tuple[_Note, list[_Note]]] = []
-    folded_paths: set[Path] = set()
-    for comp in _exact_groups(candidates):
-        comp.sort(key=lambda n: (n.stamp, n.mtime_ns, n.path.name))
-        folds.append((comp[-1], comp[:-1]))
-        folded_paths.update(n.path for n in comp[:-1])
-        report.group_sizes[len(comp)] = report.group_sizes.get(len(comp), 0) + 1
-    folds.sort(key=lambda f: f[0].path.name)
-    report.review = _review_groups([n for n in candidates if n.path not in folded_paths])
+    report.review = _review_groups([n for n in notes if n.live and not n.is_hook])
 
-    problems: list[str] = []
-    failed: set[Path] = set()
-
-    def edited(note: _Note, **tombstone: Any) -> str | None:
-        if note.path in failed:
-            return None
-        try:
-            text = note.text if note.had_uid else okf.set_uid(note.text, note.uid)
-            return okf.tombstone_note(text, **tombstone) if tombstone else text
-        except ValueError as exc:
-            problems.append(f"{report.title_hash(note)}: {exc}")
-            failed.add(note.path)
-            return None
-
-    units: list[_Unit] = []
-    in_group: set[Path] = set()
-    for live, dupes in folds:
-        winner = edited(live)
-        if winner is None:
-            continue
-        writes: list[tuple[_Note, str]] = [] if live.had_uid else [(live, winner)]
-        folded: list[_Note] = []
-        for dupe in dupes:
-            text = edited(dupe, status="superseded", superseded_by=live.uid)
-            if text is not None:
-                writes.append((dupe, text))
-                folded.append(dupe)
-        if folded:
-            units.append(_Unit([live, *folded], writes, (live, folded)))
-            in_group.update(n.path for n in [live, *folded])
+    writes: list[tuple[_Note, str]] = []
     for note in notes:
-        if not note.had_uid and note.path not in in_group:
-            text = edited(note)
-            if text is not None:
-                units.append(_Unit([note], [(note, text)]))
-    report.skipped = problems
-
-    def tally(done: list[_Unit]) -> None:
-        report.folded = [u.group for u in done if u.group]
-        report.groups_folded = len(report.folded)
-        report.notes_superseded = sum(len(d) for _, d in report.folded)
-        report.uids_assigned = sum(1 for u in done for n, _ in u.writes if not n.had_uid)
+        if note.had_uid:
+            continue
+        try:
+            writes.append((note, okf.set_uid(note.text, note.uid)))
+        except ValueError as exc:
+            report.skipped.append(f"{report.title_hash(note)}: {exc}")
 
     if not apply:
-        tally(units)
+        if before_first_write is not None:
+            before_first_write()
+        report.uids_assigned = len(writes)
         report.files_after = report.files_before
         return report
 
-    done: list[_Unit] = []
     with _migration_lock(docs_dir):
-        for unit in units:
-            # Re-read every member right before writing: a note edited since the scan is left alone,
-            # and so is the whole group it belongs to.
-            if any(note_identity.read_text(n.path) != n.text for n in unit.check):
-                report.skipped.append("a note changed during the run, its group was left as is")
+        if before_first_write is not None:
+            before_first_write()
+        for note, text in writes:
+            # Re-read right before writing: a note edited since the scan is left alone. The bytes are
+            # compared once more by write_note right before the replace (an editor saving in between).
+            if note_identity.read_text(note.path) != note.text:
+                report.skipped.append("a note changed during the run, it was left as is")
                 continue
-            for note, text in unit.writes:
-                note_identity.write_note(note.path, text.encode("utf-8"), mtime_ns=note.mtime_ns)
-            done.append(unit)
-    tally(done)
+            try:
+                note_identity.write_note(
+                    note.path, text.encode("utf-8"), mtime_ns=note.mtime_ns, expect=note.text.encode("utf-8"))
+            except note_identity.NoteChanged:
+                report.skipped.append("a note changed during the run, it was left as is")
+                continue
+            report.written.add(note.path)
+            report.uids_assigned += 1
     report.files_after = len(note_identity.note_files(docs_dir))
     if report.files_after != report.files_before:
         raise RuntimeError(f"note file count changed ({report.files_before} -> {report.files_after})")

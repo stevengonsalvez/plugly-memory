@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -27,9 +28,18 @@ class KbBusy(RuntimeError):
     """Another writer holds the KB write lock."""
 
 
+class NoteChanged(RuntimeError):
+    """The note's bytes changed between the last read and the replace (an editor saved): not overwritten."""
+
+
+def lock_path(docs_dir: Path) -> Path:
+    """The lock belongs to the resolved folder, so a symlinked documents/ and its target share it."""
+    return Path(docs_dir).resolve().parent / LOCK_NAME
+
+
 def acquire_kb_write_lock(docs_dir: Path, wait_s: float):
     """The open, locked handle (release with release_kb_write_lock); KbBusy after `wait_s`."""
-    handle = open(Path(docs_dir).parent / LOCK_NAME, "a+")
+    handle = open(lock_path(docs_dir), "a+")
     deadline = time.monotonic() + wait_s
     while True:
         try:
@@ -59,11 +69,34 @@ def kb_write_lock(docs_dir: Path, wait_s: float = 0.0):
 
 
 def note_files(docs_dir: Path) -> list[Path]:
-    """Every note in documents/ (flat, sorted). Sidecars and dot-dirs are not notes."""
+    """Every regular note in documents/ (flat, sorted). Sidecars, dot-dirs and symlinks are not notes:
+    replacing a link would turn it into a plain file (see symlinked_notes)."""
     try:
-        return sorted(p for p in Path(docs_dir).glob("*.md") if p.is_file())
+        return sorted(p for p in Path(docs_dir).glob("*.md") if p.is_file() and not p.is_symlink())
     except OSError:
         return []
+
+
+def symlinked_notes(docs_dir: Path) -> list[Path]:
+    """The `*.md` links in documents/, which are left alone and reported."""
+    try:
+        return sorted(p for p in Path(docs_dir).glob("*.md") if p.is_symlink())
+    except OSError:
+        return []
+
+
+def sync_dir(folder: Path) -> None:
+    """fsync the folder so a rename or link survives a crash (best effort where a folder cannot be opened)."""
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def read_text(path: Path) -> str | None:
@@ -73,18 +106,47 @@ def read_text(path: Path) -> str | None:
         return None
 
 
-def parse(text: str | None) -> dict[str, Any]:
-    """Frontmatter of `text`; {} when absent, unreadable or unparseable."""
+IDENTITY_KEYS = ("uid", "id", "content_hash", "status", "superseded_by")
+
+
+def identity(text: str | None) -> dict[str, str]:
+    """The identity and lifecycle keys of a note, read by the one frontmatter reader
+    (okf.read_keys, the same code the plugin uses); {} when the note cannot be read with certainty."""
     if text is None:
         return {}
     try:
-        return okf.parse_note(text)[0]
+        return okf.read_keys(text, *IDENTITY_KEYS)
     except ValueError:
         return {}
 
 
-def frontmatter_of(path: Path) -> dict[str, Any]:
-    return parse(read_text(path))
+class NoteUnreadable(ValueError):
+    """A note that mentions the key looked for, but whose keys cannot be read with certainty."""
+
+
+def _keys_if_mentions(path: Path, text: str, needle: str) -> dict[str, str]:
+    if needle not in text:
+        return {}
+    keys = identity(text)
+    if not keys and not _readable(text):
+        raise NoteUnreadable(f"{path.name} mentions {needle[:12]}... but its keys cannot be read safely")
+    return keys
+
+
+def _readable(text: str) -> bool:
+    try:
+        okf.read_keys(text, *IDENTITY_KEYS)
+    except ValueError:
+        return False
+    return True
+
+
+def identity_of(path: Path) -> dict[str, str]:
+    """Like identity() for a file; ValueError when the file or its keys cannot be read."""
+    text = read_text(path)
+    if text is None:
+        raise ValueError(f"{path.name} cannot be read")
+    return okf.read_keys(text, *IDENTITY_KEYS)
 
 
 def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
@@ -95,12 +157,31 @@ def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
             yield path, text
 
 
-def find_same_text(docs_dir: Path, title: str, body: str) -> Path | None:
-    """A note with this exact title and (trimmed) body: the same text added twice is one note.
+def is_tombstoned(keys: dict[str, str]) -> bool:
+    return okf.is_tombstone(keys.get("status"), keys.get("superseded_by"))
 
-    The live copy wins; when every match is a tombstone, follow it to the live note.
-    """
-    matches: list[tuple[Path, dict[str, Any]]] = []
+
+def find_by_uid(docs_dir: Path, uid: str) -> Path | None:
+    """The note carrying exactly this `uid`; None when there is none. NoteUnreadable when a note that
+    mentions it cannot be read with certainty."""
+    for path, text in iter_notes(docs_dir):
+        if _keys_if_mentions(path, text, uid).get("uid") == uid:
+            return path
+    return None
+
+
+def find_by_id(docs_dir: Path, note_id: str) -> list[Path]:
+    """Every note whose frontmatter `id` is `note_id`, live or not. Never follows `superseded_by`."""
+    found = []
+    for path, text in iter_notes(docs_dir):
+        if _keys_if_mentions(path, text, note_id).get("id") == note_id:
+            found.append(path)
+    return found
+
+
+def find_same_text(docs_dir: Path, title: str, body: str) -> list[Path]:
+    """Every note with this exact title and (trimmed) body."""
+    found = []
     for path, text in iter_notes(docs_dir):
         if title and title in text:
             try:
@@ -108,77 +189,63 @@ def find_same_text(docs_dir: Path, title: str, body: str) -> Path | None:
             except ValueError:
                 continue
             if str(fm.get("title") or "") == title and other.strip() == body.strip():
-                matches.append((path, fm))
-    live = next((p for p, fm in matches if not is_tombstoned(fm)), None)
-    if live is not None or not matches:
-        return live
-    for _, fm in matches:
-        if (found := follow_to_live(docs_dir, fm)) is not None:
-            return found
-    return matches[0][0]
+                found.append(path)
+    return found
 
 
-def is_tombstoned(fm: dict[str, Any]) -> bool:
-    return okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
+def _umask_mode() -> int:
+    """The mode a plain new file gets (0o666 minus the umask)."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
 
 
-def find_note(docs_dir: Path, *, uid: str | None = None, note_id: str | None = None) -> Path | None:
-    """The note carrying `uid`; else the note carrying frontmatter `id` == note_id.
-
-    Several notes can share an id (folded duplicates). The live one wins; when
-    every copy is a tombstone, follow `superseded_by` to the live note.
-    """
-    by_id: list[tuple[Path, dict[str, Any]]] = []
-    for path, text in iter_notes(docs_dir):
-        if uid and uid in text and parse(text).get("uid") == uid:
-            return path
-        if note_id and note_id in text:
-            fm = parse(text)
-            if str(fm.get("id") or "") == note_id:
-                by_id.append((path, fm))
-    live = next((p for p, fm in by_id if not is_tombstoned(fm)), None)
-    if live is not None or not by_id:
-        return live
-    for _, fm in by_id:
-        if (found := follow_to_live(docs_dir, fm)) is not None:
-            return found
-    return by_id[0][0]
+def _temp_beside(path: Path):
+    """A new, randomly named, exclusively created temp file beside `path`: (open handle, name).
+    Never an existing name and never through a link. mkstemp makes it private; it is chmod'ed to
+    what a plain new file would get (a replace of an existing note then keeps that note's mode)."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, _umask_mode())
+    return os.fdopen(fd, "wb"), name
 
 
-def follow_to_live(docs_dir: Path, fm: dict[str, Any], max_hops: int = 8) -> Path | None:
-    """Follow `superseded_by` from a tombstone to a live note; None at a dead end or a cycle."""
-    seen: set[str] = set()
-    for _ in range(max_hops):
-        target = str(fm.get("superseded_by") or "")
-        if not okf.is_uid(target) or target in seen:
-            return None
-        seen.add(target)
-        found = find_note(docs_dir, uid=target)
-        if found is None:
-            return None
-        fm = frontmatter_of(found)
-        if not is_tombstoned(fm):
-            return found
-    return None
+def _unlink_quietly(name: str) -> None:
+    if os.path.lexists(name):
+        os.unlink(name)
 
 
 def create_note(path: Path, data: bytes) -> None:
-    """Create a new note; FileExistsError when the name is taken (never overwrites)."""
-    with open(path, "xb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
+    """Create a new note that appears whole or not at all; FileExistsError when the name is taken.
+
+    The text is written and synced to a temp file beside it, then published with a hard link,
+    which never replaces an existing file, and the folder is synced. A kill leaves at most a hidden
+    temp file. Without hard links this fails (OSError) rather than publish a note that could be
+    left half written.
+    """
+    fh, tmp = _temp_beside(path)
+    try:
+        with fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, path)
+        sync_dir(path.parent)
+    finally:
+        _unlink_quietly(tmp)
 
 
-def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None) -> None:
-    """Replace a note atomically (temp file beside it), keeping its mode.
+def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None, expect: bytes | None = None) -> None:
+    """Replace a note atomically (new random temp file beside it), keeping its mode.
 
     `mtime_ns` is set on the temp file before the swap, so a kill never leaves the new
-    text with a new mtime.
+    text with a new mtime. `expect` is the text the new one was made from: it is compared with the file
+    right before the replace, and NoteChanged is raised (nothing written) if an editor saved meanwhile.
+    The folder is synced after the rename.
     """
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fh, tmp = _temp_beside(path)
     try:
-        with open(tmp, "wb") as fh:
+        with fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
@@ -186,7 +253,16 @@ def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None) -> None:
             shutil.copymode(path, tmp)
         if mtime_ns is not None:
             os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        if expect is not None and read_bytes(path) != expect:
+            raise NoteChanged(f"{path.name} changed while it was being rewritten")
         os.replace(tmp, path)
+        sync_dir(path.parent)
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        _unlink_quietly(tmp)
+
+
+def read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None

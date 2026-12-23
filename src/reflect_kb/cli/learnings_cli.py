@@ -121,15 +121,45 @@ def generate_document_id(title: str, body: str = "") -> str:
     return f"{slug}-{hash_suffix}"
 
 
+def _existing_keys(note: Path, how: str) -> dict[str, str]:
+    """The identity keys of the note about to be overwritten. A note whose keys cannot be read with
+    certainty is never overwritten from elsewhere (its tombstone would be a guess)."""
+    try:
+        return note_identity.identity_of(note)
+    except ValueError as exc:
+        if how == "self":
+            return {}
+        console.print(f"[red]Error: {note.name} cannot be read safely ({exc}); fix it by hand first.[/red]")
+        sys.exit(2)
+
+
+def _refuse_ambiguous(what: str, matches: list[Path]) -> None:
+    console.print(
+        f"[red]Error: {len(matches)} notes already carry this {what}; the add is refused, --force does not "
+        f"change that. Give the file the exact uid of the note to edit.[/red]")
+    sys.exit(2)
+
+
 def _resolve_note_target(
     docs_dir: Path, source: Path, frontmatter: Dict[str, Any], body: str,
 ) -> tuple[str, Path, str]:
     """(uid, destination, how the destination was found).
 
-    An add of a note that already exists rewrites that file (found by `uid`,
-    then frontmatter `id`, then the pre-uid file name), so an edit never makes
-    a second file. Only a genuinely new note gets a new `<slug>-<uid8>.md`.
+    A note edited where it lives is rewritten in place. A file from elsewhere updates an
+    existing note only when it names that note's exact `uid`; one that matches by the old
+    shared id, the pre-uid file name or the same text needs --force (see _confirm_overwrite),
+    and several matches are refused outright. Otherwise a new `<slug>-<uid8>.md` is made.
     """
+    try:
+        return _resolve_note_target_unchecked(docs_dir, source, frontmatter, body)
+    except note_identity.NoteUnreadable as exc:
+        console.print(f"[red]Error: {exc}; fix it by hand first.[/red]")
+        sys.exit(2)
+
+
+def _resolve_note_target_unchecked(
+    docs_dir: Path, source: Path, frontmatter: Dict[str, Any], body: str,
+) -> tuple[str, Path, str]:
     src_uid = frontmatter.get("uid")
     src_uid = src_uid if okf.is_uid(src_uid) else None
     note_id = str(frontmatter.get("id") or "").strip() or None
@@ -140,19 +170,27 @@ def _resolve_note_target(
             existing, how = source, "self"
     except OSError:
         pass
-    if existing is None and (src_uid or note_id):
-        existing = note_identity.find_note(docs_dir, uid=src_uid, note_id=note_id)
-        if existing is not None:
-            how = "uid" if src_uid and note_identity.frontmatter_of(existing).get("uid") == src_uid else "id"
+    if existing is None and src_uid:
+        existing = note_identity.find_by_uid(docs_dir, src_uid)
+        how = "uid" if existing is not None else ""
+    if existing is None and note_id:
+        by_id = note_identity.find_by_id(docs_dir, note_id)
+        if len(by_id) > 1:
+            _refuse_ambiguous("id", by_id)
+        if by_id:
+            existing, how = by_id[0], "id"
     if existing is None:
         legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
         if legacy.exists():
             existing, how = legacy, "name"
         else:
-            existing = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
-            how = "text" if existing is not None else ""
+            same = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
+            if len(same) > 1:
+                _refuse_ambiguous("text", same)
+            if same:
+                existing, how = same[0], "text"
     if existing is not None:
-        kept = note_identity.frontmatter_of(existing).get("uid")
+        kept = _existing_keys(existing, how).get("uid")
         return (kept if okf.is_uid(kept) else (src_uid or okf.new_uid())), existing, how
 
     uid = src_uid or okf.new_uid()
@@ -164,17 +202,16 @@ def _resolve_note_target(
 
 
 def _write_note_under_lock(
-    repo: Path, source: Path, frontmatter: Dict[str, Any], body: str, force: bool, restore: bool,
+    repo: Path, source: Path, raw: bytes, frontmatter: Dict[str, Any], body: str, force: bool, restore: bool,
 ) -> tuple[str, Path, str, str]:
     """Resolve the target and write the note while the KB write lock is held.
 
     Returns (stored text, destination, uid, how the destination was found).
     """
     uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
-    content = source.read_text()
+    content = raw.decode("utf-8")
     _confirm_overwrite(dest, how, force)
 
-    raw = source.read_bytes()
     for _attempt in range(5):
         stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
         if how != "new":
@@ -201,13 +238,19 @@ def _write_note_under_lock(
 
 
 def _confirm_overwrite(dest: Path, how: str, force: bool) -> None:
-    """Only a note edited where it lives is a plain edit. Anything else that lands on an existing
-    note (a file from elsewhere, even one naming its uid) overwrites it: --force, a confirmation,
-    or exit 2 without a TTY. Click's Exit(0) when the user declines."""
+    """Only a note edited where it lives is a plain edit. A file from elsewhere that names the
+    note's exact uid overwrites it with --force, or a confirmation (exit 2 without a TTY; Click's
+    Exit(0) when the user declines). One found any other way (old id, pre-uid name, same text)
+    is never a prompt: only --force overwrites it."""
     if not dest.exists() or how == "self":
         return
     if force:
         return
+    if how in ("id", "name", "text"):
+        console.print(
+            f"[red]Error: {dest.name} matches this file only by its old id, name or text. The add is "
+            f"refused. Give the file the note's uid to edit it, or re-run with --force to overwrite it.[/red]")
+        sys.exit(2)
     if not sys.stdin.isatty():
         console.print(
             f"[red]Error: document {dest.name} already exists and stdin is not a TTY.[/red]\n"
@@ -230,7 +273,7 @@ def _stored_text(
     `add --restore` was given.
     """
     stored = raw
-    old = note_identity.frontmatter_of(dest) if how != "new" else {}
+    old = _existing_keys(dest, how) if how != "new" else {}
     kept = {} if restore or not okf.is_tombstone(old.get("status"), old.get("superseded_by")) else {
         k: old[k] for k in ("status", "superseded_by") if old.get(k) not in (None, "")}
     try:
@@ -238,7 +281,7 @@ def _stored_text(
         normalized = okf.normalize_note(
             text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
         try:
-            normalized = okf.set_uid(normalized, uid)
+            normalized = okf.adopt_uid(normalized, uid)
         except ValueError as e:
             console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
         if normalized != text:
@@ -587,7 +630,8 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         reflect add --force ./my-solution.md   # non-interactive overwrite
     """
     source = Path(file_path)
-    content = source.read_text()
+    raw = source.read_bytes()          # read once: what is parsed is exactly what is stored
+    content = raw.decode("utf-8")
 
     frontmatter, body = parse_frontmatter(content)
 
@@ -609,7 +653,7 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         console.print(f"[red]Error: {exc}. Nothing was written; retry when it finishes.[/red]")
         sys.exit(2)
     try:
-        content, dest, uid, how = _write_note_under_lock(repo, source, frontmatter, body, force, restore)
+        content, dest, uid, how = _write_note_under_lock(repo, source, raw, frontmatter, body, force, restore)
     finally:
         note_identity.release_kb_write_lock(lock)
 
@@ -1112,29 +1156,30 @@ def timeline(explain_row):
     raise click.exceptions.Exit(rc)
 
 
-def _claude_settings_env() -> dict[str, str]:
-    """The `env` blocks of Claude settings: where the hooks get their variables from."""
+def _claude_settings_envs() -> list[dict[str, str]]:
+    """The `env` block of each Claude settings file, one dict per file (never merged: a later file
+    that sets the same variable must not hide an earlier file's value)."""
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
     files = [config / "settings.json", Path.cwd() / ".claude" / "settings.json",
              Path.cwd() / ".claude" / "settings.local.json"]
-    merged: dict[str, str] = {}
+    out: list[dict[str, str]] = []
     for f in files:
         try:
             env = json.loads(f.read_text(encoding="utf-8")).get("env", {})
         except (OSError, ValueError, AttributeError):
             continue
         if isinstance(env, dict):
-            merged.update({str(k): str(v) for k, v in env.items()})
-    return merged
+            out.append({str(k): str(v) for k, v in env.items()})
+    return out
 
 
 def _live_documents_dirs() -> list[Path]:
     """Every documents/ folder a live KB uses: the default, the env, and what the hooks see.
 
     The hooks read REFLECT_LEARNINGS_DIR (or its PLUGLY_MEMORY_ name) from Claude settings,
-    which a CLI shell may not have, so both places are read.
+    which a CLI shell may not have, so the process env and every settings file are read, each on its own.
     """
-    sources = [dict(os.environ), _claude_settings_env()]
+    sources = [dict(os.environ), *_claude_settings_envs()]
     dirs = [DEFAULT_REPO_PATH / DOCUMENTS_DIR, get_repo_path() / DOCUMENTS_DIR]
     for env in sources:
         for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR"):
@@ -1191,20 +1236,23 @@ def _create_report(target: Path) -> int:
               help="Write the changes (default: dry run, writes nothing)")
 @click.option("--i-have-a-backup", "backed_up", is_flag=True,
               help="Required to run on the live KB (~/.learnings, $GLOBAL_LEARNINGS_PATH, or the hooks' folder)")
-@click.option("--folded-list", "folded_list", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Also write the folded and review lists WITH titles and file names to this NEW file (mode 600)")
-def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[Path]):
-    """One-time migration to stable note ids (uid) and folded exact duplicates.
+@click.option("--review-list", "review_list", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Also write the review list WITH titles and file names to this NEW file (mode 600)")
+def migrate_ids(kb: Path, apply_: bool, backed_up: bool, review_list: Optional[Path]):
+    """One-time migration to stable note ids (uid).
 
-    Adds a uid to every note. Folds only notes with the same frontmatter id and the
-    same body after trimming: the newest stays, the rest get `status: superseded` and
-    `superseded_by`. Notes that share an id with another body, or share a title, are
-    only listed for you to decide; nothing about them changes. Never deletes or renames
-    a file. Dry run unless --apply. Reindex after applying: note text changed.
+    Close any editor that has notes open and take a backup (reflect export) first: a note saved
+    between the last read and the replace is left as it is, but a bad run cannot be undone.
+
+    Adds a uid line to every note that has none and changes nothing else: no note is
+    folded, retired, renamed or deleted. Exact duplicates (same frontmatter id and same
+    body after trimming), notes sharing an id with another body, and notes sharing a
+    title are only listed for you to decide. Dry run unless --apply. Reindex after
+    applying: note text changed.
 
     Examples:
         reflect migrate-ids --kb ./copy-of-kb
-        reflect migrate-ids --kb ./copy-of-kb --apply --folded-list ./report.txt
+        reflect migrate-ids --kb ./copy-of-kb --apply --review-list ./report.txt
     """
     from reflect_kb import note_id_migration
 
@@ -1217,10 +1265,13 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     if not docs.is_dir():
         click.echo(f"no {DOCUMENTS_DIR}/ under {kb}", err=True)
         raise click.exceptions.Exit(2)
-    report_path = _check_report_path(folded_list, kb) if folded_list is not None else None
+    report_path = _check_report_path(review_list, kb) if review_list is not None else None
 
+    report_fd: list[int] = []
     try:
-        report = note_id_migration.migrate(docs, apply=apply_)
+        report = note_id_migration.migrate(
+            docs, apply=apply_,
+            before_first_write=(lambda: report_fd.append(_create_report(report_path))) if report_path else None)
     except note_id_migration.MigrationBusy as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
@@ -1228,23 +1279,19 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     click.echo(f"files before: {report.files_before}")
     click.echo(f"files after: {report.files_after}")
     click.echo(f"notes given a uid: {report.uids_assigned}")
-    click.echo(f"groups folded: {report.groups_folded}")
-    click.echo(f"notes superseded: {report.notes_superseded}")
     click.echo(f"groups for the owner to review: {len(report.review)}")
     click.echo(f"notes without frontmatter (left as is): {report.notes_without_frontmatter}")
+    click.echo(f"files that cannot be read (left as is): {report.unreadable_files}")
+    click.echo(f"symlinked notes (left as is): {report.symlinks}")
     click.echo(f"skipped (frontmatter not safe to edit, or changed during the run): {len(report.skipped)}")
-    click.echo("fold rule: same id and same trimmed body; same title or same id with another body only listed")
-    click.echo("group sizes: " + (", ".join(f"{s}x{c}" for s, c in sorted(report.group_sizes.items())) or "none"))
-    click.echo("folded list (live <- superseded, each as uid8/title-hash8):")
-    for line in report.anonymous_lines():
-        click.echo(f"  {line}")
+    click.echo("nothing is folded or retired: duplicates are only listed")
     click.echo("review list (nothing changed, each as uid8/title-hash8):")
     for line in report.anonymous_review_lines():
         click.echo(f"  {line}")
-    if report_path is not None:
-        with os.fdopen(_create_report(report_path), "w", encoding="utf-8") as fh:
+    if report_fd:
+        with os.fdopen(report_fd[0], "w", encoding="utf-8") as fh:
             fh.write("\n".join(report.detailed_lines()) + "\n")
-    if apply_ and (report.uids_assigned or report.notes_superseded):
+    if apply_ and report.uids_assigned:
         click.echo("note text changed: run 'reflect reindex --force' to refresh the index")
 
 
@@ -1296,6 +1343,7 @@ from reflect_kb.cli.issues_cli import issues_group as _issues_group  # noqa: E40
 from reflect_kb.cli.serve_cli import serve_command as _serve_command  # noqa: E402
 from reflect_kb.cli.fleet_cli import fleet_group as _fleet_group  # noqa: E402
 from reflect_kb.cli.sync_cli import sync_group as _sync_group  # noqa: E402
+from reflect_kb.cli.daemon_cli import daemon_group as _daemon_group  # noqa: E402
 
 cli.add_command(_metrics_group)
 cli.add_command(errors_group)
@@ -1303,6 +1351,7 @@ cli.add_command(_issues_group)
 cli.add_command(_serve_command)
 cli.add_command(_fleet_group)
 cli.add_command(_sync_group)
+cli.add_command(_daemon_group)
 
 
 if __name__ == "__main__":

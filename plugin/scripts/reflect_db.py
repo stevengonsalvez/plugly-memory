@@ -1658,31 +1658,42 @@ def update_learning_status(
             conn=conn,
             autocommit=False,
         )
-    if status in (LearningStatus.SUPERSEDED.value, LearningStatus.REVERTED.value):
-        _tombstone_note(
+        request = _stage_tombstone(
             conn, learning_id,
             "superseded" if status == LearningStatus.SUPERSEDED.value else "retired",
-        )
+        ) if status in (LearningStatus.SUPERSEDED.value, LearningStatus.REVERTED.value) else None
+    _finish_tombstone(conn, learning_id, request)
 
 
-def _tombstone_note(
+def _stage_tombstone(
     conn: sqlite3.Connection, learning_id: str, status: str, superseded_by: Optional[str] = None,
-) -> None:
-    """Mirror a retirement into the learning's note (tombstone); never fails the caller."""
+) -> Optional[str]:
+    """Inside the retirement's own transaction: write down the note write still to do, so a kill
+    after the commit and before the note is written loses nothing. A failure here aborts the whole
+    transaction (the retirement is rolled back, not committed without its note write). Only a plugin
+    without the lifecycle module skips it."""
+    try:
+        import note_lifecycle
+    except ImportError:
+        return None
+    if superseded_by is None:
+        row = conn.execute(
+            "SELECT superseded_by_learning_id FROM learnings WHERE id = ?", (learning_id,)
+        ).fetchone()
+        superseded_by = row[0] if row else None
+    return note_lifecycle.stage_pending(
+        conn, learning_id, status, superseded_by, note_lifecycle.documents_dir())
+
+
+def _finish_tombstone(conn: sqlite3.Connection, learning_id: str, request: Optional[str]) -> None:
+    """After the retirement committed: write the note, then clear the staged request (only if it is
+    still the same one). A failure leaves it pending. Never fails the caller."""
+    if not request:
+        return
     try:
         import note_lifecycle
 
-        if superseded_by is None:
-            row = conn.execute(
-                "SELECT superseded_by_learning_id FROM learnings WHERE id = ?", (learning_id,)
-            ).fetchone()
-            superseded_by = row[0] if row else None
-        folder = note_lifecycle.documents_dir()
-        try:
-            note_lifecycle.tombstone_learning(conn, learning_id, status, superseded_by, folder)
-        except note_lifecycle.TombstoneWriteError as exc:
-            note_lifecycle.record_pending(conn, learning_id, status, superseded_by, str(exc), folder)
-        else:
+        if note_lifecycle.finish_pending(conn, learning_id, request):
             note_lifecycle.retry_pending(conn)
     except Exception:
         pass
@@ -2132,10 +2143,11 @@ def detect_and_resolve_contradictions(
                 conn=conn,
                 autocommit=False,
             )
+            request = _stage_tombstone(conn, older_id, "superseded", learning_id)
         _append_contradiction_jsonl(
             conn, {"type": CONTRADICTION_EVENT_TYPE, "created_at": _now_iso(), **details},
         )
-        _tombstone_note(conn, older_id, "superseded", learning_id)
+        _finish_tombstone(conn, older_id, request)
         resolved.append(details)
     return resolved
 

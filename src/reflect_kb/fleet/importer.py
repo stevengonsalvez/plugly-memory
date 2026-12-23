@@ -398,7 +398,7 @@ def _paths_by_content_hash(docs_dir: Path) -> dict[str, Path]:
     for path, text in note_identity.iter_notes(docs_dir):
         if "content_hash" not in text:
             continue
-        value = note_identity.parse(text).get("content_hash")
+        value = note_identity.identity(text).get("content_hash")
         if isinstance(value, str) and value:
             found.setdefault(value, path)
     return found
@@ -462,18 +462,29 @@ def ingest(
                 # The ledger names the file that was finally written, so it is recorded after the create.
                 prior = ledger_mod.load_ledger(ledger_file).get("entries", {}).get(hash_, {})
                 occurrences = int(prior.get("count", 0)) + 1
+                taken_meanwhile = None
                 for _attempt in range(5):
                     dest = docs_dir / f"{doc_id}.md"
                     content = doc.render(doc_id, occurrences, uid)
                     try:
                         with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
-                            note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
+                            # Whoever held the lock before us may have imported this very text.
+                            taken_meanwhile = _paths_by_content_hash(docs_dir).get(hash_) or (
+                                legacy if legacy.exists() else None)
+                            if taken_meanwhile is None:
+                                note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
                         break
                     except FileExistsError:
                         uid = okf.new_uid()
                         doc_id = okf.note_stem(doc.title, uid)
                 else:
                     raise OSError("no free file name for the imported note")
+                if taken_meanwhile is not None:
+                    entry = ledger_mod.record_occurrence(hash_, taken_meanwhile.stem, path=ledger_file)
+                    _bump_occurrences(taken_meanwhile, int(entry.get("count", 1)))
+                    imported_by_hash[hash_] = taken_meanwhile
+                    result.deduped += 1
+                    continue
                 ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
                 imported_by_hash[hash_] = dest
                 frontmatter, _ = parse_frontmatter(content)
