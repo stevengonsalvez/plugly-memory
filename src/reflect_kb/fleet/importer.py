@@ -33,6 +33,7 @@ from typing import Any, Iterable, Optional
 import yaml
 
 from reflect_kb import note_identity, okf
+from reflect_kb.cli import learnings_cli
 from reflect_kb.cli.learnings_cli import (
     DOCUMENTS_DIR,
     generate_document_id,
@@ -378,16 +379,17 @@ def _bump_occurrences(dest: Path, occurrences: int) -> None:
     The dedupe key (``content_hash``) is over title+body only, so touching a
     frontmatter field never changes the hash or the filename.
     """
-    try:
-        content = dest.read_text(encoding="utf-8")
-        frontmatter, body = parse_frontmatter(content)
-    except OSError:
-        return
-    if not frontmatter:
-        return
-    frontmatter["occurrences"] = occurrences
-    front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
-    note_identity.write_note(dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"))
+    with note_identity.kb_write_lock(dest.parent, learnings_cli.WRITE_LOCK_WAIT_S):  # read and write under one lock
+        try:
+            content = dest.read_text(encoding="utf-8")
+            frontmatter, body = parse_frontmatter(content)
+        except OSError:
+            return
+        if not frontmatter:
+            return
+        frontmatter["occurrences"] = occurrences
+        front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+        note_identity.write_note(dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"))
 
 
 def _paths_by_content_hash(docs_dir: Path) -> dict[str, Path]:
@@ -464,7 +466,8 @@ def ingest(
                     dest = docs_dir / f"{doc_id}.md"
                     content = doc.render(doc_id, occurrences, uid)
                     try:
-                        note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
+                        with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
+                            note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
                         break
                     except FileExistsError:
                         uid = okf.new_uid()

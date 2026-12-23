@@ -937,7 +937,7 @@ def init():
         gitignore = repo / ".gitignore"
         if not gitignore.exists():
             gitignore.write_text(
-                ".venv/\n__pycache__/\n*.pyc\nnano_graphrag_cache/\n"
+                f".venv/\n__pycache__/\n*.pyc\nnano_graphrag_cache/\n{note_identity.LOCK_NAME}\n"
             )
 
         subprocess.run(
