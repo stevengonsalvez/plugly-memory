@@ -1158,29 +1158,30 @@ def timeline(explain_row):
     raise click.exceptions.Exit(rc)
 
 
-def _claude_settings_env() -> dict[str, str]:
-    """The `env` blocks of Claude settings: where the hooks get their variables from."""
+def _claude_settings_envs() -> list[dict[str, str]]:
+    """The `env` block of each Claude settings file, one dict per file (never merged: a later file
+    that sets the same variable must not hide an earlier file's value)."""
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
     files = [config / "settings.json", Path.cwd() / ".claude" / "settings.json",
              Path.cwd() / ".claude" / "settings.local.json"]
-    merged: dict[str, str] = {}
+    out: list[dict[str, str]] = []
     for f in files:
         try:
             env = json.loads(f.read_text(encoding="utf-8")).get("env", {})
         except (OSError, ValueError, AttributeError):
             continue
         if isinstance(env, dict):
-            merged.update({str(k): str(v) for k, v in env.items()})
-    return merged
+            out.append({str(k): str(v) for k, v in env.items()})
+    return out
 
 
 def _live_documents_dirs() -> list[Path]:
     """Every documents/ folder a live KB uses: the default, the env, and what the hooks see.
 
     The hooks read REFLECT_LEARNINGS_DIR (or its PLUGLY_MEMORY_ name) from Claude settings,
-    which a CLI shell may not have, so both places are read.
+    which a CLI shell may not have, so the process env and every settings file are read, each on its own.
     """
-    sources = [dict(os.environ), _claude_settings_env()]
+    sources = [dict(os.environ), *_claude_settings_envs()]
     dirs = [DEFAULT_REPO_PATH / DOCUMENTS_DIR, get_repo_path() / DOCUMENTS_DIR]
     for env in sources:
         for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR"):
