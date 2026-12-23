@@ -28,6 +28,10 @@ class KbBusy(RuntimeError):
     """Another writer holds the KB write lock."""
 
 
+class NoteChanged(RuntimeError):
+    """The note's bytes changed between the last read and the replace (an editor saved): not overwritten."""
+
+
 def lock_path(docs_dir: Path) -> Path:
     """The lock belongs to the resolved folder, so a symlinked documents/ and its target share it."""
     return Path(docs_dir).resolve().parent / LOCK_NAME
@@ -65,11 +69,34 @@ def kb_write_lock(docs_dir: Path, wait_s: float = 0.0):
 
 
 def note_files(docs_dir: Path) -> list[Path]:
-    """Every note in documents/ (flat, sorted). Sidecars and dot-dirs are not notes."""
+    """Every regular note in documents/ (flat, sorted). Sidecars, dot-dirs and symlinks are not notes:
+    replacing a link would turn it into a plain file (see symlinked_notes)."""
     try:
-        return sorted(p for p in Path(docs_dir).glob("*.md") if p.is_file())
+        return sorted(p for p in Path(docs_dir).glob("*.md") if p.is_file() and not p.is_symlink())
     except OSError:
         return []
+
+
+def symlinked_notes(docs_dir: Path) -> list[Path]:
+    """The `*.md` links in documents/, which are left alone and reported."""
+    try:
+        return sorted(p for p in Path(docs_dir).glob("*.md") if p.is_symlink())
+    except OSError:
+        return []
+
+
+def sync_dir(folder: Path) -> None:
+    """fsync the folder so a rename or link survives a crash (best effort where a folder cannot be opened)."""
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def read_text(path: Path) -> str | None:
@@ -192,9 +219,9 @@ def create_note(path: Path, data: bytes) -> None:
     """Create a new note that appears whole or not at all; FileExistsError when the name is taken.
 
     The text is written and synced to a temp file beside it, then published with a hard link,
-    which never replaces an existing file. A kill leaves at most a hidden temp file.
-    shortcut: a filesystem without hard links falls back to an exclusive create, which a kill
-    can leave half written; upgrade when such a KB location matters.
+    which never replaces an existing file, and the folder is synced. A kill leaves at most a hidden
+    temp file. Without hard links this fails (OSError) rather than publish a note that could be
+    left half written.
     """
     fh, tmp = _temp_beside(path)
     try:
@@ -202,24 +229,19 @@ def create_note(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            raise
-        except OSError:
-            with open(path, "xb") as direct:
-                direct.write(data)
-                direct.flush()
-                os.fsync(direct.fileno())
+        os.link(tmp, path)
+        sync_dir(path.parent)
     finally:
         _unlink_quietly(tmp)
 
 
-def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None) -> None:
+def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None, expect: bytes | None = None) -> None:
     """Replace a note atomically (new random temp file beside it), keeping its mode.
 
     `mtime_ns` is set on the temp file before the swap, so a kill never leaves the new
-    text with a new mtime.
+    text with a new mtime. `expect` is the text the new one was made from: it is compared with the file
+    right before the replace, and NoteChanged is raised (nothing written) if an editor saved meanwhile.
+    The folder is synced after the rename.
     """
     fh, tmp = _temp_beside(path)
     try:
@@ -231,6 +253,16 @@ def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None) -> None:
             shutil.copymode(path, tmp)
         if mtime_ns is not None:
             os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        if expect is not None and read_bytes(path) != expect:
+            raise NoteChanged(f"{path.name} changed while it was being rewritten")
         os.replace(tmp, path)
+        sync_dir(path.parent)
     finally:
         _unlink_quietly(tmp)
+
+
+def read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None

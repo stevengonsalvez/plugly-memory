@@ -117,8 +117,8 @@ except ImportError:
 
 def _create_whole(path: Path, text: str) -> None:
     """Create a new note that appears whole or not at all and never replaces a file (FileExistsError):
-    write and sync a temp file beside it, then publish it with a hard link.
-    shortcut: without hard links it falls back to an exclusive create, which a kill can leave half written."""
+    write and sync a temp file beside it, then publish it with a hard link. Without hard links this
+    fails (OSError) rather than publish a note that could be left half written."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         if hasattr(os, "fchmod"):      # mkstemp is private; a new note follows the umask like any file
@@ -129,15 +129,7 @@ def _create_whole(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            raise
-        except OSError:
-            with open(path, "x", encoding="utf-8") as direct:
-                direct.write(text)
-                direct.flush()
-                os.fsync(direct.fileno())
+        os.link(tmp, path)
     finally:
         if os.path.lexists(tmp):
             os.unlink(tmp)
