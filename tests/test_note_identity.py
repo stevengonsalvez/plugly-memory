@@ -427,16 +427,6 @@ def test_symlinked_documents_dir_of_the_live_kb_is_refused(kb, tmp_path):
     assert _snapshot(kb) == before
 
 
-def test_find_note_follows_superseded_by_when_every_copy_is_a_tombstone(kb):
-    docs = kb / "documents"
-    live = docs / "live.md"
-    live.write_text(_note("L", "x", id="other", uid="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
-    (docs / "dead.md").write_text(_note("D", "y", id="lrn-shared", status="superseded",
-                                        superseded_by="01ARZ3NDEKTSV4RRFFQ69G5FAV"))
-
-    assert note_identity.find_note(docs, note_id="lrn-shared") == live
-
-
 def test_an_edit_keeps_a_tombstone_even_when_the_source_says_superseded_by_null(kb, tmp_path):
     _add(tmp_path, _note("Retired idea", "v1"))
     (note,) = _files(kb)
@@ -446,27 +436,6 @@ def test_an_edit_keeps_a_tombstone_even_when_the_source_says_superseded_by_null(
     _add(tmp_path, _note("Retired idea", "v2", uid=uid, superseded_by=None), "edit.md")
 
     assert _fm(note)["status"] == "superseded" and _fm(note)["superseded_by"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-
-
-def test_find_note_follows_a_multi_hop_superseded_by_chain(kb):
-    docs = kb / "documents"
-    u2, u3 = okf.new_uid(), okf.new_uid()
-    (docs / "a.md").write_text(_note("A", "x", id="lrn-chain", status="superseded", superseded_by=u2))
-    (docs / "b.md").write_text(_note("B", "y", id="other", uid=u2, status="superseded", superseded_by=u3))
-    live = docs / "c.md"
-    live.write_text(_note("C", "z", id="other2", uid=u3))
-
-    assert note_identity.find_note(docs, note_id="lrn-chain") == live
-
-
-def test_find_note_survives_a_superseded_by_cycle(kb):
-    docs = kb / "documents"
-    u1, u2 = okf.new_uid(), okf.new_uid()
-    first = docs / "a.md"
-    first.write_text(_note("A", "x", id="lrn-loop", uid=u1, status="superseded", superseded_by=u2))
-    (docs / "b.md").write_text(_note("B", "y", uid=u2, status="superseded", superseded_by=u1))
-
-    assert note_identity.find_note(docs, note_id="lrn-loop") == first
 
 
 # ── concertmaster round 1 ───────────────────────────────────────────────────
@@ -720,16 +689,6 @@ def test_the_migration_lock_name_is_shared_with_the_plugin_side():
     assert note_lifecycle.LOCK_NAME == note_identity.LOCK_NAME
 
 
-def test_find_same_text_prefers_the_live_copy(kb):
-    docs = kb / "documents"
-    live_uid = okf.new_uid()
-    (docs / "a-dead.md").write_text(_note("Same", "words", status="superseded", superseded_by=live_uid))
-    live = docs / "b-live.md"
-    live.write_text(_note("Same", "words", uid=live_uid))
-
-    assert note_identity.find_same_text(docs, "Same", "words") == live
-
-
 def test_a_name_clash_that_resolves_to_an_existing_note_still_needs_confirmation(kb, tmp_path, monkeypatch):
     _add(tmp_path, _note("Existing", "v1"))
     (existing,) = _files(kb)
@@ -818,3 +777,95 @@ def test_init_ignores_the_write_lock_file(kb, monkeypatch, tmp_path):
     assert CliRunner().invoke(cli, ["init"]).exit_code == 0
 
     assert note_identity.LOCK_NAME in (fresh / ".gitignore").read_text().splitlines()
+
+
+# ── concertmaster round 2: cuts ─────────────────────────────────────────────
+
+
+def _two_notes_with_one_id(kb: Path) -> tuple[Path, Path]:
+    docs = kb / "documents"
+    a, b = docs / "a.md", docs / "b.md"
+    a.write_text(_note("Shared one", "first", id="lrn-shared-111111", uid=okf.new_uid()))
+    b.write_text(_note("Shared two", "second", id="lrn-shared-111111", uid=okf.new_uid()))
+    return a, b
+
+
+def test_an_id_shared_by_several_notes_is_refused_even_with_force(kb, tmp_path):
+    a, b = _two_notes_with_one_id(kb)
+    before = {p: p.read_bytes() for p in _files(kb)}
+    src = tmp_path / "src.md"
+    src.write_text(_note("Shared one", "third", id="lrn-shared-111111"))
+
+    for args in ((), ("--force",)):
+        result = CliRunner().invoke(cli, ["add", str(src), *args])
+        assert result.exit_code == 2, result.output
+
+    assert {p: p.read_bytes() for p in _files(kb)} == before     # nothing written, no new file
+
+
+def test_a_file_without_the_uid_updates_a_note_by_old_id_only_with_force(kb, tmp_path):
+    docs = kb / "documents"
+    note = docs / "old-note.md"
+    note.write_text(_note("Old", "v1", id="lrn-old-222222"))
+    src = tmp_path / "src.md"
+    src.write_text(_note("Old", "v2", id="lrn-old-222222"))
+
+    refused = CliRunner().invoke(cli, ["add", str(src)])             # no TTY, no --force
+    assert refused.exit_code == 2 and "v1" in note.read_text()
+
+    forced = CliRunner().invoke(cli, ["add", str(src), "--force"])
+    assert forced.exit_code == 0 and "v2" in note.read_text() and len(_files(kb)) == 1
+
+
+@pytest.mark.parametrize("how", ["id", "name", "text"])
+def test_a_yes_at_a_prompt_is_not_the_uid(kb, how, monkeypatch):
+    note = kb / "documents" / "old-note.md"
+    note.write_text(_note("Old", "v1"))
+
+    class Tty:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(learnings_cli.sys, "stdin", Tty())
+    monkeypatch.setattr(learnings_cli.click, "confirm", lambda *a, **k: True)
+
+    with pytest.raises(SystemExit) as stop:
+        learnings_cli._confirm_overwrite(note, how, force=False)
+    assert stop.value.code == 2
+    learnings_cli._confirm_overwrite(note, how, force=True)          # --force is the only way
+
+
+def test_an_old_id_is_not_followed_through_superseded_by(kb, tmp_path):
+    docs = kb / "documents"
+    live_uid = okf.new_uid()
+    live = docs / "live.md"
+    live.write_text(_note("Live", "live text", id="lrn-live-444444", uid=live_uid))
+    dead = docs / "dead.md"
+    dead.write_text(_note("Dead", "dead text", id="lrn-dead-555555", status="superseded", superseded_by=live_uid))
+    live_before = live.read_bytes()
+    src = tmp_path / "src.md"
+    src.write_text(_note("Dead", "new text", id="lrn-dead-555555"))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert live.read_bytes() == live_before                           # the replacing note is never the target
+    assert "new text" in dead.read_text() and _fm(dead)["status"] == "superseded"   # the tombstone kept its note
+    assert len(_files(kb)) == 2
+
+
+def test_the_same_text_in_two_notes_is_refused_even_with_force(kb, tmp_path):
+    docs = kb / "documents"
+    (docs / "a.md").write_text(_note("Twin", "same words", uid=okf.new_uid()))
+    (docs / "b.md").write_text(_note("Twin", "same words", uid=okf.new_uid()))
+    before = {p: p.read_bytes() for p in _files(kb)}
+    src = tmp_path / "src.md"
+    src.write_text(_note("Twin", "same words"))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 2 and {p: p.read_bytes() for p in _files(kb)} == before
+
+
+def test_the_lookup_helpers_never_follow_a_chain():
+    assert not hasattr(note_identity, "follow_to_live") and not hasattr(note_identity, "find_note")

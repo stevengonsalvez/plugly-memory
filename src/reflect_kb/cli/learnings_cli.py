@@ -121,14 +121,22 @@ def generate_document_id(title: str, body: str = "") -> str:
     return f"{slug}-{hash_suffix}"
 
 
+def _refuse_ambiguous(what: str, matches: list[Path]) -> None:
+    console.print(
+        f"[red]Error: {len(matches)} notes already carry this {what}; the add is refused, --force does not "
+        f"change that. Give the file the exact uid of the note to edit.[/red]")
+    sys.exit(2)
+
+
 def _resolve_note_target(
     docs_dir: Path, source: Path, frontmatter: Dict[str, Any], body: str,
 ) -> tuple[str, Path, str]:
     """(uid, destination, how the destination was found).
 
-    An add of a note that already exists rewrites that file (found by `uid`,
-    then frontmatter `id`, then the pre-uid file name), so an edit never makes
-    a second file. Only a genuinely new note gets a new `<slug>-<uid8>.md`.
+    A note edited where it lives is rewritten in place. A file from elsewhere updates an
+    existing note only when it names that note's exact `uid`; one that matches by the old
+    shared id, the pre-uid file name or the same text needs --force (see _confirm_overwrite),
+    and several matches are refused outright. Otherwise a new `<slug>-<uid8>.md` is made.
     """
     src_uid = frontmatter.get("uid")
     src_uid = src_uid if okf.is_uid(src_uid) else None
@@ -140,17 +148,25 @@ def _resolve_note_target(
             existing, how = source, "self"
     except OSError:
         pass
-    if existing is None and (src_uid or note_id):
-        existing = note_identity.find_note(docs_dir, uid=src_uid, note_id=note_id)
-        if existing is not None:
-            how = "uid" if src_uid and note_identity.frontmatter_of(existing).get("uid") == src_uid else "id"
+    if existing is None and src_uid:
+        existing = note_identity.find_by_uid(docs_dir, src_uid)
+        how = "uid" if existing is not None else ""
+    if existing is None and note_id:
+        by_id = note_identity.find_by_id(docs_dir, note_id)
+        if len(by_id) > 1:
+            _refuse_ambiguous("id", by_id)
+        if by_id:
+            existing, how = by_id[0], "id"
     if existing is None:
         legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
         if legacy.exists():
             existing, how = legacy, "name"
         else:
-            existing = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
-            how = "text" if existing is not None else ""
+            same = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
+            if len(same) > 1:
+                _refuse_ambiguous("text", same)
+            if same:
+                existing, how = same[0], "text"
     if existing is not None:
         kept = note_identity.frontmatter_of(existing).get("uid")
         return (kept if okf.is_uid(kept) else (src_uid or okf.new_uid())), existing, how
@@ -201,13 +217,19 @@ def _write_note_under_lock(
 
 
 def _confirm_overwrite(dest: Path, how: str, force: bool) -> None:
-    """Only a note edited where it lives is a plain edit. Anything else that lands on an existing
-    note (a file from elsewhere, even one naming its uid) overwrites it: --force, a confirmation,
-    or exit 2 without a TTY. Click's Exit(0) when the user declines."""
+    """Only a note edited where it lives is a plain edit. A file from elsewhere that names the
+    note's exact uid overwrites it with --force, or a confirmation (exit 2 without a TTY; Click's
+    Exit(0) when the user declines). One found any other way (old id, pre-uid name, same text)
+    is never a prompt: only --force overwrites it."""
     if not dest.exists() or how == "self":
         return
     if force:
         return
+    if how in ("id", "name", "text"):
+        console.print(
+            f"[red]Error: {dest.name} matches this file only by its old id, name or text. The add is "
+            f"refused. Give the file the note's uid to edit it, or re-run with --force to overwrite it.[/red]")
+        sys.exit(2)
     if not sys.stdin.isatty():
         console.print(
             f"[red]Error: document {dest.name} already exists and stdin is not a TTY.[/red]\n"

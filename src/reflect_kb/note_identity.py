@@ -95,12 +95,30 @@ def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
             yield path, text
 
 
-def find_same_text(docs_dir: Path, title: str, body: str) -> Path | None:
-    """A note with this exact title and (trimmed) body: the same text added twice is one note.
+def is_tombstoned(fm: dict[str, Any]) -> bool:
+    return okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
 
-    The live copy wins; when every match is a tombstone, follow it to the live note.
-    """
-    matches: list[tuple[Path, dict[str, Any]]] = []
+
+def find_by_uid(docs_dir: Path, uid: str) -> Path | None:
+    """The note carrying exactly this `uid`; None when there is none."""
+    for path, text in iter_notes(docs_dir):
+        if uid in text and parse(text).get("uid") == uid:
+            return path
+    return None
+
+
+def find_by_id(docs_dir: Path, note_id: str) -> list[Path]:
+    """Every note whose frontmatter `id` is `note_id`, live or not. Never follows `superseded_by`."""
+    found = []
+    for path, text in iter_notes(docs_dir):
+        if note_id in text and str(parse(text).get("id") or "") == note_id:
+            found.append(path)
+    return found
+
+
+def find_same_text(docs_dir: Path, title: str, body: str) -> list[Path]:
+    """Every note with this exact title and (trimmed) body."""
+    found = []
     for path, text in iter_notes(docs_dir):
         if title and title in text:
             try:
@@ -108,58 +126,8 @@ def find_same_text(docs_dir: Path, title: str, body: str) -> Path | None:
             except ValueError:
                 continue
             if str(fm.get("title") or "") == title and other.strip() == body.strip():
-                matches.append((path, fm))
-    live = next((p for p, fm in matches if not is_tombstoned(fm)), None)
-    if live is not None or not matches:
-        return live
-    for _, fm in matches:
-        if (found := follow_to_live(docs_dir, fm)) is not None:
-            return found
-    return matches[0][0]
-
-
-def is_tombstoned(fm: dict[str, Any]) -> bool:
-    return okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
-
-
-def find_note(docs_dir: Path, *, uid: str | None = None, note_id: str | None = None) -> Path | None:
-    """The note carrying `uid`; else the note carrying frontmatter `id` == note_id.
-
-    Several notes can share an id (folded duplicates). The live one wins; when
-    every copy is a tombstone, follow `superseded_by` to the live note.
-    """
-    by_id: list[tuple[Path, dict[str, Any]]] = []
-    for path, text in iter_notes(docs_dir):
-        if uid and uid in text and parse(text).get("uid") == uid:
-            return path
-        if note_id and note_id in text:
-            fm = parse(text)
-            if str(fm.get("id") or "") == note_id:
-                by_id.append((path, fm))
-    live = next((p for p, fm in by_id if not is_tombstoned(fm)), None)
-    if live is not None or not by_id:
-        return live
-    for _, fm in by_id:
-        if (found := follow_to_live(docs_dir, fm)) is not None:
-            return found
-    return by_id[0][0]
-
-
-def follow_to_live(docs_dir: Path, fm: dict[str, Any], max_hops: int = 8) -> Path | None:
-    """Follow `superseded_by` from a tombstone to a live note; None at a dead end or a cycle."""
-    seen: set[str] = set()
-    for _ in range(max_hops):
-        target = str(fm.get("superseded_by") or "")
-        if not okf.is_uid(target) or target in seen:
-            return None
-        seen.add(target)
-        found = find_note(docs_dir, uid=target)
-        if found is None:
-            return None
-        fm = frontmatter_of(found)
-        if not is_tombstoned(fm):
-            return found
-    return None
+                found.append(path)
+    return found
 
 
 def create_note(path: Path, data: bytes) -> None:
