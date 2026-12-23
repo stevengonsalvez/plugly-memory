@@ -15,12 +15,20 @@ sys.path.insert(0, str(PLUGIN_ROOT / "skills" / "recall" / "hooks"))
 import notice_filter  # noqa: E402
 import user_prompt_submit_recall as hook  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _no_caller_leak(monkeypatch):
+    """The hook sets REFLECT_CALLER in os.environ; undo it after every test."""
+    monkeypatch.setenv("REFLECT_CALLER", "x")
+    monkeypatch.delenv("REFLECT_CALLER")
+
+
 NOTICES = [
     ("Fallback wake: check the queue and continue", "fallback_wake"),
     ("  Fallback wake: nothing new", "fallback_wake"),
     ("You have 1 orchestration message waiting in your inbox", "orchestration_message"),
     ("You have 12 unread orchestration messages", "orchestration_message"),
     ("<<autonomous-loop-dynamic>>", "loop_sentinel"),
+    ("  <<autonomous-loop-dynamic>>\n", "loop_sentinel"),
     ("<task-notification>\n<task-id>1</task-id>", "task_notification"),
 ]
 
@@ -33,6 +41,8 @@ REAL_PROMPTS = [
     "Explain how the autonomous-loop sentinel works",
     "add a loop to retry the wake call three times",
     "Can you wake the daemon and check the cache hit rate?",
+    "<<autonomous-loop-dynamic>>\nFix the failing test in src/foo.py",
+    "<<autonomous-loop>> then rerun the suite and report",
 ]
 
 
@@ -75,9 +85,7 @@ def test_hook_still_recalls_a_real_prompt_that_looks_similar(monkeypatch, tmp_pa
 
 
 def test_hook_tags_its_daemon_calls(monkeypatch, tmp_path, capsys):
-    monkeypatch.delenv("REFLECT_CALLER", raising=False)
-    _run_hook(monkeypatch, tmp_path, "How do I make the embedding cache bigger?", capsys)
     import os
 
+    _run_hook(monkeypatch, tmp_path, "How do I make the embedding cache bigger?", capsys)
     assert os.environ["REFLECT_CALLER"] == "prompt_hook"
-    monkeypatch.delenv("REFLECT_CALLER")

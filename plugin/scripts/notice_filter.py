@@ -22,14 +22,15 @@ _SKIP_LOG_MAX_BYTES = 256 * 1024
 NOTICE_PATTERNS = {
     "fallback_wake": re.compile(r"Fallback wake:"),
     "orchestration_message": re.compile(r"You have \d+ (?:unread |new )?orchestration messages?\b"),
-    "loop_sentinel": re.compile(r"<<autonomous-loop[\w-]*>>"),
+    # Only when it is the whole prompt: a loop prompt that carries a task must still recall.
+    "loop_sentinel": re.compile(r"<<autonomous-loop[\w-]*>>\Z"),
     "task_notification": re.compile(r"<task-notification>"),
 }
 
 
 def notice_kind(prompt: str) -> Optional[str]:
     """Name of the notice pattern the prompt starts with, else None."""
-    text = prompt.lstrip()
+    text = prompt.strip()
     for name, pattern in NOTICE_PATTERNS.items():
         if pattern.match(text):
             return name
