@@ -4,6 +4,20 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
+## [Unreleased]
+
+### Model daemon CPU
+
+The daemon caches embeddings per text (bounded LRU + TTL), caps torch and
+OMP/MKL threads (default 2), runs at nice 10, and counts calls per caller
+(`reflect daemon stats`). The prompt hook skips wake and orchestration
+notices. Knobs: `REFLECT_EMBED_CACHE_SIZE`, `REFLECT_EMBED_CACHE_TTL`,
+`REFLECT_DAEMON_THREADS`, `REFLECT_DAEMON_NICE`.
+
+**Upgrade:** a running daemon keeps the code it started with, and recall
+traffic keeps it from idle-exiting. After upgrading run `reflect daemon stop`
+once; the next call starts the new build.
+
 ## [6.0.1] - 2026-12-13
 
 ### Learning notes are Open Knowledge Format (OKF) v0.2 concepts
