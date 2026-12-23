@@ -146,6 +146,8 @@ _resolve_reflect_bin() {
     echo "${HOME}/.local/bin/plugly-memory"
 }
 REFLECT_BIN="${REFLECT_DRAIN_REFLECT_BIN:-$(_resolve_reflect_bin)}"
+# Tags the drain's daemon calls (reindex, dedup embeds) for `reflect daemon stats`.
+export REFLECT_CALLER=drain
 # Raised 180 -> 300 alongside MAX_TURNS 8 -> 16: the wall-clock cap must stay
 # above the turn budget's worst case, or a run that would cleanly stop at
 # max_turns (return 2, dropped) instead gets SIGTERMed with no envelope and is
