@@ -49,6 +49,7 @@ class _Note:
     title: str
     mtime_ns: int
     live: bool
+    readable: bool = True
 
     @property
     def title_key(self) -> str:
@@ -128,13 +129,18 @@ def _load(path: Path, text: str) -> _Note | None:
         return None
     stamp = _epoch(fm.get("updated")) or _epoch(fm.get("created")) or _epoch(fm.get("captured_at"))
     st = path.stat()
-    keys = note_identity.identity(text)
+    try:
+        keys = okf.read_keys(text, *note_identity.IDENTITY_KEYS)
+        readable = True
+    except ValueError:
+        keys, readable = {}, False       # never guess: a note's uid is permanent, so it is left as it is
     uid = keys.get("uid")
     had = okf.is_uid(uid)
     return _Note(
         path=path, text=text, fm=fm, body=body.strip(),
         uid=str(uid) if had else okf.new_uid(int((stamp or st.st_mtime) * 1000)),
         had_uid=had,
+        readable=readable,
         title=str(fm.get("title") or fm.get("name") or path.stem),
         mtime_ns=st.st_mtime_ns,
         live=not note_identity.is_tombstoned(keys) and keys.get("status", "").strip().lower() not in _NOT_LIVE,
@@ -189,6 +195,9 @@ def migrate(docs_dir: Path, *, apply: bool) -> Report:
         note = _load(path, text) if text is not None else None
         if note is None:
             report.notes_without_frontmatter += 1
+            continue
+        if not note.readable:
+            report.skipped.append(f"{report.title_hash(note)}: its keys cannot be read safely, left as is")
             continue
         notes.append(note)
 

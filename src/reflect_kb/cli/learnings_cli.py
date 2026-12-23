@@ -282,7 +282,7 @@ def _stored_text(
         normalized = okf.normalize_note(
             text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
         try:
-            normalized = okf.set_uid(normalized, uid)
+            normalized = okf.adopt_uid(normalized, uid)
         except ValueError as e:
             console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
         if normalized != text:
