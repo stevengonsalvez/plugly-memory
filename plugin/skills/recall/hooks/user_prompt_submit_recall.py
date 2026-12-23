@@ -99,6 +99,12 @@ except ImportError:
                 return data[k]
         return default
 
+# Wake/loop/orchestration notices: skipped before recall embeds them again.
+try:
+    import notice_filter
+except ImportError:
+    notice_filter = None  # type: ignore[assignment]
+
 # OKF v0.2 note profile (stdlib-only). Same import-or-fallback convention: in
 # layouts where scripts/ does not resolve, notes still carry OKF's one
 # required key (`type`) via the inline renderer in _note_frontmatter.
@@ -659,6 +665,14 @@ def _main_body() -> NoReturn:
 
     if len(prompt) < MIN_PROMPT_CHARS:
         emit("")
+
+    # Automated notices carry no question to recall against.
+    kind = notice_filter.notice_kind(prompt) if notice_filter else None
+    if kind:
+        notice_filter.record_skip(state_dir(), kind, prompt)
+        emit("")
+
+    os.environ.setdefault("REFLECT_CALLER", "prompt_hook")
 
     # Query recall with the prompt itself.
     markdown, _ = query_recall(prompt, session_id)

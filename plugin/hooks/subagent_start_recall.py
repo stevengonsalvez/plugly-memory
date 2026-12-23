@@ -112,6 +112,7 @@ def _query_recall(query: str) -> str:
 
 
 def _main_body() -> None:
+    os.environ.setdefault("REFLECT_CALLER", "subagent_start")
     data = read_stdin_json()
     query = _build_query(data)
     context = _query_recall(query)

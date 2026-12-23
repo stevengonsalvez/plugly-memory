@@ -756,6 +756,7 @@ UV_BIN = shutil.which("uv")
 def _main_body() -> NoReturn:
     """The real work. Wrapped by ``main()`` in a top-level catch so any
     uncaught exception silent-fails to an empty inject + last-event log."""
+    os.environ.setdefault("REFLECT_CALLER", "session_start")
     # Hooks receive JSON on stdin. Claude sets ``CLAUDE_PROJECT_DIR`` so we
     # historically ignored stdin for cwd derivation, but Copilot does NOT
     # set that env — it sends ``cwd`` on stdin (camelCase harness, but the
