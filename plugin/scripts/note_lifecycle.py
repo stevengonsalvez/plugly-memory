@@ -39,6 +39,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import okf_profile  # noqa: E402
 
 TOMBSTONE_STATUSES = ("superseded", "retired")
+_PENDING_DDL = """CREATE TABLE IF NOT EXISTS note_tombstone_pending (
+    learning_id TEXT PRIMARY KEY, status TEXT NOT NULL, superseded_by_learning_id TEXT,
+    error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1)"""
+
+
+class TombstoneWriteError(OSError):
+    """The note could not be written; the retirement must be kept and tried again."""
 # Ledger statuses that already mean "not live"; a rebuild leaves these rows alone.
 _DB_RETIRED = ("superseded", "reverted", "archived", "rejected")
 _KEY_LINE = re.compile(r"^([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$")
@@ -158,19 +165,77 @@ def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8) -> Path:
 
 
 def _notes_for_row(row: sqlite3.Row, docs_dir: Path) -> list[Path]:
-    """Every note of the learning: its artifact (or the live note that replaced it) and all id copies."""
+    """Every note of the learning inside `docs_dir`: its artifact (or the live note that replaced it,
+    if it is the note meant) and all copies sharing its id."""
     found: list[Path] = []
     artifact = Path(str(row["artifact_path"] or "")).expanduser()
-    if str(artifact).endswith(".md") and artifact.is_file():
+    if (str(artifact).endswith(".md") and artifact.is_file() and _inside(docs_dir, artifact)
+            and _is_the_note_meant(artifact.read_bytes().decode("utf-8", "replace"), row)):
         found.append(resolve_live(docs_dir, artifact))
         found.append(artifact)
     found += find_note_paths(docs_dir, {str(row["content_hash"] or "")})
-    return list(dict.fromkeys(found))
+    return list(dict.fromkeys(p for p in found if _inside(docs_dir, p)))
 
 
 def _is_tombstoned(text: str) -> bool:
     meta = read_keys(text, "status", "superseded_by")
-    return meta.get("status") in TOMBSTONE_STATUSES or bool(meta.get("superseded_by"))
+    return okf_profile.is_tombstone(meta.get("status"), meta.get("superseded_by"))
+
+
+def _inside(docs_dir: Path, path: Path) -> bool:
+    try:
+        return docs_dir.resolve() in path.resolve().parents
+    except OSError:
+        return False
+
+
+def _is_the_note_meant(text: str, row: sqlite3.Row) -> bool:
+    """The note carries the row's id (content_hash), or the row has none and the title agrees."""
+    meta = read_keys(text, "uid", "id", "content_hash", "title")
+    wanted = str(row["content_hash"] or "")
+    if wanted:
+        return wanted in (meta.get("id"), meta.get("content_hash"), meta.get("uid"))
+    return bool(meta.get("title")) and meta.get("title") == str(row["title"] or "")
+
+
+def _ensure_pending(conn: sqlite3.Connection) -> None:
+    conn.execute(_PENDING_DDL)
+
+
+def pending_count(conn: sqlite3.Connection) -> int:
+    _ensure_pending(conn)
+    return int(conn.execute("SELECT COUNT(*) FROM note_tombstone_pending").fetchone()[0])
+
+
+def record_pending(conn: sqlite3.Connection, learning_id: str, status: str,
+                   superseded_by_learning_id: Optional[str], error: str) -> None:
+    """Keep a retirement whose note write failed; retry_pending tries it again."""
+    _ensure_pending(conn)
+    with conn:
+        conn.execute(
+            "INSERT INTO note_tombstone_pending (learning_id, status, superseded_by_learning_id, error) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(learning_id) DO UPDATE SET "
+            "status = excluded.status, superseded_by_learning_id = excluded.superseded_by_learning_id, "
+            "error = excluded.error, attempts = attempts + 1",
+            (learning_id, status, superseded_by_learning_id, error[:200]))
+
+
+def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> int:
+    """Try every kept retirement again; returns how many are now written (or have no note left)."""
+    _ensure_pending(conn)
+    rows = conn.execute(
+        "SELECT learning_id, status, superseded_by_learning_id FROM note_tombstone_pending").fetchall()
+    done = 0
+    for learning_id, status, superseded_by in rows:
+        try:
+            tombstone_learning(conn, learning_id, status, superseded_by, docs_dir)
+        except TombstoneWriteError as exc:
+            record_pending(conn, learning_id, status, superseded_by, str(exc))
+            continue
+        with conn:
+            conn.execute("DELETE FROM note_tombstone_pending WHERE learning_id = ?", (learning_id,))
+        done += 1
+    return done
 
 
 def tombstone_learning(
@@ -190,7 +255,7 @@ def tombstone_learning(
     try:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT id, content_hash, artifact_path FROM learnings WHERE id = ?", (learning_id,)
+            "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?", (learning_id,)
         ).fetchone()
         notes = _notes_for_row(row, docs_dir) if row else []
         if not notes:
@@ -198,7 +263,7 @@ def tombstone_learning(
         live_uid = None
         if superseded_by_learning_id:
             live_row = conn.execute(
-                "SELECT id, content_hash, artifact_path FROM learnings WHERE id = ?",
+                "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?",
                 (superseded_by_learning_id,),
             ).fetchone()
             live_notes = _notes_for_row(live_row, docs_dir) if live_row else []
@@ -209,8 +274,13 @@ def tombstone_learning(
         # already a tombstone keeps its state.
         for note in notes:
             if not _is_tombstoned(note.read_bytes().decode("utf-8")):
-                tombstone(note, status, live_uid)
+                try:
+                    tombstone(note, status, live_uid)
+                except OSError as exc:
+                    raise TombstoneWriteError(f"{note.name}: {exc}") from exc
         return notes[0]
+    except TombstoneWriteError:
+        raise
     except (OSError, UnicodeDecodeError, ValueError, sqlite3.Error):
         return None
 
@@ -223,6 +293,7 @@ def rebuild_lifecycle(conn: sqlite3.Connection, docs_dir: Optional[Path] = None)
     """
     docs_dir = docs_dir or documents_dir()
     conn.row_factory = sqlite3.Row
+    retry_pending(conn, docs_dir)
     rows = conn.execute(
         "SELECT id, content_hash, status, is_latest, superseded_by_learning_id FROM learnings"
     ).fetchall()
@@ -236,8 +307,8 @@ def rebuild_lifecycle(conn: sqlite3.Connection, docs_dir: Optional[Path] = None)
     row_by_uid: dict[str, sqlite3.Row] = {}
     for _, text in _notes(docs_dir):
         meta = read_keys(text, "uid", "id", "content_hash", "status", "superseded_by")
-        keys = {meta.get("id", ""), meta.get("content_hash", "")} - {""}
-        if meta.get("status") in TOMBSTONE_STATUSES or meta.get("superseded_by"):
+        keys = {meta.get("id", ""), meta.get("content_hash", ""), meta.get("uid", "")} - {""}
+        if okf_profile.is_tombstone(meta.get("status"), meta.get("superseded_by")):
             notes.append(meta)
         else:
             live_keys |= keys
@@ -249,7 +320,7 @@ def rebuild_lifecycle(conn: sqlite3.Connection, docs_dir: Optional[Path] = None)
     with conn:
         for meta in notes:
             # A learning with a live copy is still live: a folded duplicate must not retire its row.
-            targets = [r for h in (meta.get("id", ""), meta.get("content_hash", ""))
+            targets = [r for h in (meta.get("id", ""), meta.get("content_hash", ""), meta.get("uid", ""))
                        if h not in live_keys for r in by_hash.get(h, [])]
             if not targets:
                 summary["rows_unmatched"] += 1

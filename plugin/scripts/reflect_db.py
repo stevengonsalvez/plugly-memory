@@ -1677,7 +1677,12 @@ def _tombstone_note(
                 "SELECT superseded_by_learning_id FROM learnings WHERE id = ?", (learning_id,)
             ).fetchone()
             superseded_by = row[0] if row else None
-        note_lifecycle.tombstone_learning(conn, learning_id, status, superseded_by)
+        try:
+            note_lifecycle.tombstone_learning(conn, learning_id, status, superseded_by)
+        except note_lifecycle.TombstoneWriteError as exc:
+            note_lifecycle.record_pending(conn, learning_id, status, superseded_by, str(exc))
+        else:
+            note_lifecycle.retry_pending(conn)
     except Exception:
         pass
 
