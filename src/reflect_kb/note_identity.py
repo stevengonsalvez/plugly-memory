@@ -10,11 +10,52 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from reflect_kb import okf
+from reflect_kb import _filelock, okf
+
+# One lock for every writer of a KB's notes (add, migrate-ids, retire). It sits beside
+# documents/, not in it. plugin/scripts/note_lifecycle.py uses the same name.
+LOCK_NAME = ".notes-write.lock"
+
+
+class KbBusy(RuntimeError):
+    """Another writer holds the KB write lock."""
+
+
+def acquire_kb_write_lock(docs_dir: Path, wait_s: float):
+    """The open, locked handle (release with release_kb_write_lock); KbBusy after `wait_s`."""
+    handle = open(Path(docs_dir).parent / LOCK_NAME, "a+")
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            _filelock.lock(handle, blocking=False)
+            return handle
+        except (BlockingIOError, OSError) as exc:
+            if time.monotonic() >= deadline:
+                handle.close()
+                raise KbBusy("another writer holds the notes lock (a migration or edit is running)") from exc
+            time.sleep(0.05)
+
+
+def release_kb_write_lock(handle) -> None:
+    try:
+        _filelock.unlock(handle)
+    finally:
+        handle.close()
+
+
+@contextmanager
+def kb_write_lock(docs_dir: Path, wait_s: float = 0.0):
+    handle = acquire_kb_write_lock(docs_dir, wait_s)
+    try:
+        yield
+    finally:
+        release_kb_write_lock(handle)
 
 
 def note_files(docs_dir: Path) -> list[Path]:
@@ -55,7 +96,11 @@ def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
 
 
 def find_same_text(docs_dir: Path, title: str, body: str) -> Path | None:
-    """A note with this exact title and (trimmed) body: the same text added twice is one note."""
+    """A note with this exact title and (trimmed) body: the same text added twice is one note.
+
+    The live copy wins; when every match is a tombstone, follow it to the live note.
+    """
+    matches: list[tuple[Path, dict[str, Any]]] = []
     for path, text in iter_notes(docs_dir):
         if title and title in text:
             try:
@@ -63,8 +108,14 @@ def find_same_text(docs_dir: Path, title: str, body: str) -> Path | None:
             except ValueError:
                 continue
             if str(fm.get("title") or "") == title and other.strip() == body.strip():
-                return path
-    return None
+                matches.append((path, fm))
+    live = next((p for p, fm in matches if not is_tombstoned(fm)), None)
+    if live is not None or not matches:
+        return live
+    for _, fm in matches:
+        if (found := follow_to_live(docs_dir, fm)) is not None:
+            return found
+    return matches[0][0]
 
 
 def is_tombstoned(fm: dict[str, Any]) -> bool:

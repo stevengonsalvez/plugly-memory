@@ -15,7 +15,7 @@ as written (no Unicode normalisation). Notes already superseded, retired or
 deprecated take no part. **Newest** is the later `updated`, else `created`, else
 file mtime.
 
-A run holds one lock, re-reads every member of a group right before writing it and
+A run holds the KB write lock (add and retire wait on it), re-reads every member of a group right before writing it and
 skips the group if any changed, writes the winner before the losers that point at it,
 and keeps each file's mtime. A run killed after any write is simply run again.
 No file is deleted or renamed: the file count is the same before and after, and a
@@ -32,11 +32,10 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from reflect_kb import _filelock, note_identity, okf
+from reflect_kb import note_identity, okf
 
 _NOT_LIVE = frozenset({"deprecated", "archived"})
 _HOOK_ID_PREFIXES = ("lrn-mini-", "lrn-perm-")
-LOCK_NAME = ".migrate-ids.lock"
 
 
 class MigrationBusy(RuntimeError):
@@ -196,16 +195,12 @@ def _review_groups(reps: list[_Note]) -> list[tuple[str, list[_Note]]]:
 
 @contextmanager
 def _migration_lock(docs_dir: Path):
-    """One migration at a time per KB: the lock file sits beside documents/, not in it."""
-    with open(docs_dir.parent / LOCK_NAME, "a+") as handle:
-        try:
-            _filelock.lock(handle, blocking=False)
-        except (BlockingIOError, OSError) as exc:
-            raise MigrationBusy("another migrate-ids run is already running") from exc
-        try:
+    """The KB write lock, taken without waiting: add and retire wait on it, a second migration refuses."""
+    try:
+        with note_identity.kb_write_lock(docs_dir, 0.0):
             yield
-        finally:
-            _filelock.unlock(handle)
+    except note_identity.KbBusy as exc:
+        raise MigrationBusy("another migrate-ids run (or writer) is already running") from exc
 
 
 @dataclass
