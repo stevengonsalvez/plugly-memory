@@ -121,6 +121,10 @@ def _create_whole(path: Path, text: str) -> None:
     shortcut: without hard links it falls back to an exclusive create, which a kill can leave half written."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
+        if hasattr(os, "fchmod"):      # mkstemp is private; a new note follows the umask like any file
+            mask = os.umask(0)
+            os.umask(mask)
+            os.fchmod(fd, 0o666 & ~mask)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
@@ -132,6 +136,8 @@ def _create_whole(path: Path, text: str) -> None:
         except OSError:
             with open(path, "x", encoding="utf-8") as direct:
                 direct.write(text)
+                direct.flush()
+                os.fsync(direct.fileno())
     finally:
         if os.path.lexists(tmp):
             os.unlink(tmp)

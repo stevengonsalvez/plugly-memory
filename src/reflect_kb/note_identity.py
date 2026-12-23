@@ -166,10 +166,20 @@ def find_same_text(docs_dir: Path, title: str, body: str) -> list[Path]:
     return found
 
 
+def _umask_mode() -> int:
+    """The mode a plain new file gets (0o666 minus the umask)."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def _temp_beside(path: Path):
     """A new, randomly named, exclusively created temp file beside `path`: (open handle, name).
-    Never an existing name and never through a link."""
+    Never an existing name and never through a link. mkstemp makes it private; it is chmod'ed to
+    what a plain new file would get (a replace of an existing note then keeps that note's mode)."""
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, _umask_mode())
     return os.fdopen(fd, "wb"), name
 
 
