@@ -202,17 +202,16 @@ def _resolve_note_target_unchecked(
 
 
 def _write_note_under_lock(
-    repo: Path, source: Path, frontmatter: Dict[str, Any], body: str, force: bool, restore: bool,
+    repo: Path, source: Path, raw: bytes, frontmatter: Dict[str, Any], body: str, force: bool, restore: bool,
 ) -> tuple[str, Path, str, str]:
     """Resolve the target and write the note while the KB write lock is held.
 
     Returns (stored text, destination, uid, how the destination was found).
     """
     uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
-    content = source.read_text()
+    content = raw.decode("utf-8")
     _confirm_overwrite(dest, how, force)
 
-    raw = source.read_bytes()
     for _attempt in range(5):
         stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
         if how != "new":
@@ -631,7 +630,8 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         reflect add --force ./my-solution.md   # non-interactive overwrite
     """
     source = Path(file_path)
-    content = source.read_text()
+    raw = source.read_bytes()          # read once: what is parsed is exactly what is stored
+    content = raw.decode("utf-8")
 
     frontmatter, body = parse_frontmatter(content)
 
@@ -653,7 +653,7 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         console.print(f"[red]Error: {exc}. Nothing was written; retry when it finishes.[/red]")
         sys.exit(2)
     try:
-        content, dest, uid, how = _write_note_under_lock(repo, source, frontmatter, body, force, restore)
+        content, dest, uid, how = _write_note_under_lock(repo, source, raw, frontmatter, body, force, restore)
     finally:
         note_identity.release_kb_write_lock(lock)
 
@@ -1243,6 +1243,9 @@ def _create_report(target: Path) -> int:
 def migrate_ids(kb: Path, apply_: bool, backed_up: bool, review_list: Optional[Path]):
     """One-time migration to stable note ids (uid).
 
+    Close any editor that has notes open and take a backup (reflect export) first: a note saved
+    between the last read and the replace is left as it is, but a bad run cannot be undone.
+
     Adds a uid line to every note that has none and changes nothing else: no note is
     folded, retired, renamed or deleted. Exact duplicates (same frontmatter id and same
     body after trimming), notes sharing an id with another body, and notes sharing a
@@ -1266,8 +1269,11 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, review_list: Optional[P
         raise click.exceptions.Exit(2)
     report_path = _check_report_path(review_list, kb) if review_list is not None else None
 
+    report_fd: list[int] = []
     try:
-        report = note_id_migration.migrate(docs, apply=apply_)
+        report = note_id_migration.migrate(
+            docs, apply=apply_,
+            before_first_write=(lambda: report_fd.append(_create_report(report_path))) if report_path else None)
     except note_id_migration.MigrationBusy as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
@@ -1277,13 +1283,15 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, review_list: Optional[P
     click.echo(f"notes given a uid: {report.uids_assigned}")
     click.echo(f"groups for the owner to review: {len(report.review)}")
     click.echo(f"notes without frontmatter (left as is): {report.notes_without_frontmatter}")
+    click.echo(f"files that cannot be read (left as is): {report.unreadable_files}")
+    click.echo(f"symlinked notes (left as is): {report.symlinks}")
     click.echo(f"skipped (frontmatter not safe to edit, or changed during the run): {len(report.skipped)}")
     click.echo("nothing is folded or retired: duplicates are only listed")
     click.echo("review list (nothing changed, each as uid8/title-hash8):")
     for line in report.anonymous_review_lines():
         click.echo(f"  {line}")
-    if report_path is not None:
-        with os.fdopen(_create_report(report_path), "w", encoding="utf-8") as fh:
+    if report_fd:
+        with os.fdopen(report_fd[0], "w", encoding="utf-8") as fh:
             fh.write("\n".join(report.detailed_lines()) + "\n")
     if apply_ and report.uids_assigned:
         click.echo("note text changed: run 'reflect reindex --force' to refresh the index")

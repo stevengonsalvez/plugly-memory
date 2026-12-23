@@ -13,7 +13,9 @@ non-alphanumerics as one space, same `scope` and `project`). Hook captures
 Unicode normalisation). Notes already superseded, retired or deprecated take no part.
 
 A run holds the KB write lock (add and retire wait on it), re-reads each note right before
-writing it and leaves it alone if it changed, and keeps each file's mtime. A run killed
+writing it, compares its bytes once more right before the replace and leaves it alone if it changed,
+and keeps each file's mtime. Symlinked notes are never replaced (a replace would turn the link into a
+plain file): they are left alone and counted. A run killed
 after any write is simply run again. The file count is the same before and after, and a
 second run changes nothing.
 """
@@ -26,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from reflect_kb import note_identity, okf
 
@@ -75,7 +77,10 @@ class Report:
     files_before: int = 0
     files_after: int = 0
     notes_without_frontmatter: int = 0
+    unreadable_files: int = 0
+    symlinks: int = 0
     uids_assigned: int = 0
+    written: set[Path] = field(default_factory=set)
     skipped: list[str] = field(default_factory=list)
     review: list[tuple[str, list[_Note]]] = field(default_factory=list)
 
@@ -84,8 +89,8 @@ class Report:
         return hashlib.sha256(note.title.encode("utf-8", "replace")).hexdigest()[:8]
 
     def ref(self, note: _Note) -> str:
-        """uid8 once the uid is on disk; a file-name hash while it is only planned."""
-        if note.had_uid or self.applied:
+        """uid8 once the uid is on disk; a file-name hash while it is only planned (or was not written)."""
+        if note.had_uid or note.path in self.written:
             return okf.uid8(note.uid)
         return "f:" + hashlib.sha256(note.path.stem.encode("utf-8", "replace")).hexdigest()[:8]
 
@@ -184,15 +189,22 @@ def _migration_lock(docs_dir: Path):
         raise MigrationBusy("another migrate-ids run (or writer) is already running") from exc
 
 
-def migrate(docs_dir: Path, *, apply: bool) -> Report:
+def migrate(docs_dir: Path, *, apply: bool, before_first_write: Callable[[], None] | None = None) -> Report:
+    """Scan, and with `apply` write the uids. `before_first_write` runs once, under the lock, before
+    anything is changed (a dry run calls it before returning): the report file is opened there, so a
+    report that cannot be made stops the run before the first change."""
     docs_dir = Path(docs_dir)
     paths = note_identity.note_files(docs_dir)
     report = Report(applied=apply, files_before=len(paths))
+    report.symlinks = len(note_identity.symlinked_notes(docs_dir))
 
     notes: list[_Note] = []
     for path in paths:
         text = note_identity.read_text(path)
-        note = _load(path, text) if text is not None else None
+        if text is None:
+            report.unreadable_files += 1
+            continue
+        note = _load(path, text)
         if note is None:
             report.notes_without_frontmatter += 1
             continue
@@ -213,17 +225,28 @@ def migrate(docs_dir: Path, *, apply: bool) -> Report:
             report.skipped.append(f"{report.title_hash(note)}: {exc}")
 
     if not apply:
+        if before_first_write is not None:
+            before_first_write()
         report.uids_assigned = len(writes)
         report.files_after = report.files_before
         return report
 
     with _migration_lock(docs_dir):
+        if before_first_write is not None:
+            before_first_write()
         for note, text in writes:
-            # Re-read right before writing: a note edited since the scan is left alone.
+            # Re-read right before writing: a note edited since the scan is left alone. The bytes are
+            # compared once more by write_note right before the replace (an editor saving in between).
             if note_identity.read_text(note.path) != note.text:
                 report.skipped.append("a note changed during the run, it was left as is")
                 continue
-            note_identity.write_note(note.path, text.encode("utf-8"), mtime_ns=note.mtime_ns)
+            try:
+                note_identity.write_note(
+                    note.path, text.encode("utf-8"), mtime_ns=note.mtime_ns, expect=note.text.encode("utf-8"))
+            except note_identity.NoteChanged:
+                report.skipped.append("a note changed during the run, it was left as is")
+                continue
+            report.written.add(note.path)
             report.uids_assigned += 1
     report.files_after = len(note_identity.note_files(docs_dir))
     if report.files_after != report.files_before:
