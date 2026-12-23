@@ -87,6 +87,27 @@ def identity(text: str | None) -> dict[str, str]:
         return {}
 
 
+class NoteUnreadable(ValueError):
+    """A note that mentions the key looked for, but whose keys cannot be read with certainty."""
+
+
+def _keys_if_mentions(path: Path, text: str, needle: str) -> dict[str, str]:
+    if needle not in text:
+        return {}
+    keys = identity(text)
+    if not keys and not _readable(text):
+        raise NoteUnreadable(f"{path.name} mentions {needle[:12]}... but its keys cannot be read safely")
+    return keys
+
+
+def _readable(text: str) -> bool:
+    try:
+        okf.read_keys(text, *IDENTITY_KEYS)
+    except ValueError:
+        return False
+    return True
+
+
 def identity_of(path: Path) -> dict[str, str]:
     """Like identity() for a file; ValueError when the file or its keys cannot be read."""
     text = read_text(path)
@@ -108,9 +129,10 @@ def is_tombstoned(keys: dict[str, str]) -> bool:
 
 
 def find_by_uid(docs_dir: Path, uid: str) -> Path | None:
-    """The note carrying exactly this `uid`; None when there is none."""
+    """The note carrying exactly this `uid`; None when there is none. NoteUnreadable when a note that
+    mentions it cannot be read with certainty."""
     for path, text in iter_notes(docs_dir):
-        if uid in text and identity(text).get("uid") == uid:
+        if _keys_if_mentions(path, text, uid).get("uid") == uid:
             return path
     return None
 
@@ -119,7 +141,7 @@ def find_by_id(docs_dir: Path, note_id: str) -> list[Path]:
     """Every note whose frontmatter `id` is `note_id`, live or not. Never follows `superseded_by`."""
     found = []
     for path, text in iter_notes(docs_dir):
-        if note_id in text and identity(text).get("id") == note_id:
+        if _keys_if_mentions(path, text, note_id).get("id") == note_id:
             found.append(path)
     return found
 

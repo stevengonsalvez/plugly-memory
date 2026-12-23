@@ -150,6 +150,16 @@ def _resolve_note_target(
     shared id, the pre-uid file name or the same text needs --force (see _confirm_overwrite),
     and several matches are refused outright. Otherwise a new `<slug>-<uid8>.md` is made.
     """
+    try:
+        return _resolve_note_target_unchecked(docs_dir, source, frontmatter, body)
+    except note_identity.NoteUnreadable as exc:
+        console.print(f"[red]Error: {exc}; fix it by hand first.[/red]")
+        sys.exit(2)
+
+
+def _resolve_note_target_unchecked(
+    docs_dir: Path, source: Path, frontmatter: Dict[str, Any], body: str,
+) -> tuple[str, Path, str]:
     src_uid = frontmatter.get("uid")
     src_uid = src_uid if okf.is_uid(src_uid) else None
     note_id = str(frontmatter.get("id") or "").strip() or None
