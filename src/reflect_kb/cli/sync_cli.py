@@ -38,7 +38,10 @@ def sync_check(kb: Path | None, as_json: bool):
         click.echo(f"no {DOCUMENTS_DIR}/ under {root}", err=True)
         raise click.exceptions.Exit(2)
     try:
-        report = outbound.scan_kb(root, policy=outbound.load_policy())
+        policy = outbound.load_policy()
+        for warning in policy.warnings:
+            click.echo(f"warning: {warning}", err=True)
+        report = outbound.scan_kb(root, policy=policy)
     except outbound.OutboundConfigError as exc:
         click.echo(f"sync config error, nothing would be shared: {exc}", err=True)
         raise click.exceptions.Exit(2) from exc

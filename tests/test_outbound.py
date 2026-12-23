@@ -161,6 +161,14 @@ def test_symlinked_kb_root_still_works(kb, tmp_path):
     assert run_gate(link / "documents" / note.name, link).allowed
 
 
+def test_hard_link_to_a_raw_original_is_held(kb):
+    raw = make_note(kb, "raw.md", sub="memories/acme", body="raw original\n")
+    (kb / "documents" / "notes").mkdir()
+    link = kb / "documents" / "notes" / "raw.md"
+    os.link(raw, link)
+    assert run_gate(link, kb).reasons == ["hardlink"]
+
+
 def test_oversized_note_is_held(kb, monkeypatch):
     monkeypatch.setattr(outbound, "MAX_NOTE_BYTES", 100)
     assert run_gate(make_note(kb, body="x" * 500), kb).reasons == ["too_large"]
@@ -201,6 +209,13 @@ def test_known_shared_visibility_is_shared(kb, value):
     assert run_gate(make_note(kb, fm={"visibility": value}), kb).allowed
 
 
+def test_unclosed_frontmatter_is_held(kb):
+    # the fence is glued to a value (legacy shape), so the keys below it read as body
+    raw = '---\ntitle: "T"---\n\nvisibility: local\nbody\n'
+    assert okf.has_frontmatter(raw)
+    assert run_gate(make_note(kb, raw=raw), kb).reasons == ["frontmatter_unclosed"]
+
+
 def test_absent_visibility_is_shared(kb):
     assert run_gate(make_note(kb), kb).allowed
 
@@ -231,6 +246,17 @@ def test_excluded_project_is_held(kb, fm, sub):
     assert run_gate(note, kb).allowed
 
 
+@pytest.mark.parametrize("fm", [
+    {"source_path": "/home/u/src/acme/a.py"},
+    {"provenance": {"source_path": "/home/u/Acme/x/a.py"}},
+    {"sources": [{"id": "s", "resource": "C:\\work\\acme\\a.py"}]},
+])
+def test_exclusion_also_matches_folders_in_source_paths(kb, fm):
+    note = make_note(kb, fm=fm)
+    assert run_gate(note, kb, policy=Policy(frozenset({"acme"}))).reasons == ["excluded_project"]
+    assert run_gate(note, kb).allowed
+
+
 # ---------------------------------------------------------------- config
 
 def _config_env(tmp_path, monkeypatch):
@@ -240,7 +266,8 @@ def _config_env(tmp_path, monkeypatch):
     work.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.chdir(work)
-    monkeypatch.delenv("REFLECT_SYNC_EXCLUDE_PROJECTS", raising=False)
+    for var in ("REFLECT_SYNC_EXCLUDE_PROJECTS", "REFLECT_CONFIG", "REFLECT_STATE_DIR"):
+        monkeypatch.delenv(var, raising=False)
     return home / ".reflect" / "reflect.toml", work / ".reflect.toml"
 
 
@@ -289,12 +316,79 @@ def test_unparseable_config_layer_refuses(tmp_path, monkeypatch, kb, layer):
     assert "acme" not in result.output
 
 
-def test_allow_without_gitleaks_comes_from_the_last_layer(tmp_path, monkeypatch):
+def test_allow_without_gitleaks_is_read_from_user_level_layers_only(tmp_path, monkeypatch):
     user, project = _config_env(tmp_path, monkeypatch)
-    user.write_text("[sync]\nallow_without_gitleaks = true\n")
-    assert outbound.load_policy().allow_without_gitleaks is True
-    project.write_text("[sync]\nallow_without_gitleaks = false\n")
+    project.write_text("[sync]\nallow_without_gitleaks = true\n")  # e.g. a cloned repo's file
+    policy = outbound.load_policy()
+    assert policy.allow_without_gitleaks is False
+    assert len(policy.warnings) == 1 and "ignored" in policy.warnings[0]
+    user.write_text("[sync]\nallow_without_gitleaks = false\n")
     assert outbound.load_policy().allow_without_gitleaks is False
+    user.write_text("[sync]\nallow_without_gitleaks = true\n")
+    project.write_text("[sync]\nallow_without_gitleaks = false\n")
+    assert outbound.load_policy().allow_without_gitleaks is True  # project cannot lower it either way
+    explicit = tmp_path / "explicit.toml"
+    explicit.write_text("[sync]\nallow_without_gitleaks = false\n")
+    monkeypatch.setenv("REFLECT_CONFIG", str(explicit))
+    assert outbound.load_policy().allow_without_gitleaks is False  # highest user-level layer wins
+
+
+def test_a_project_file_cannot_switch_the_scanner_requirement_off(tmp_path, monkeypatch, kb):
+    _user, project = _config_env(tmp_path, monkeypatch)
+    project.write_text("[sync]\nallow_without_gitleaks = true\n")
+    monkeypatch.setattr(outbound.shutil, "which", lambda name: None)
+    make_note(kb)
+    result = CliRunner().invoke(cli, ["sync", "check", "--kb", str(kb), "--json"])
+    assert result.exit_code == 0
+    assert "ignored" in result.output  # warning on stderr (CliRunner mixes the streams)
+    assert json.loads(result.output[result.output.index("{"):])["notes"]["held_by_reason"] == {"no_scanner": 1}
+
+
+@pytest.mark.parametrize("where", ["explicit", "state_dir"])
+def test_exclusions_from_every_user_level_file_apply(tmp_path, monkeypatch, where):
+    _config_env(tmp_path, monkeypatch)
+    cfg = tmp_path / "elsewhere" / "reflect.toml"
+    cfg.parent.mkdir()
+    cfg.write_text('[sync]\nexclude_projects = ["acme"]\n')
+    if where == "explicit":
+        monkeypatch.setenv("REFLECT_CONFIG", str(cfg))
+    else:
+        monkeypatch.setenv("REFLECT_STATE_DIR", str(cfg.parent))
+    assert outbound.load_policy().exclude_projects == {"acme"}
+
+
+def test_both_config_loaders_resolve_user_files_in_one_place(tmp_path, monkeypatch):
+    from reflect_kb import reflect_config as engine
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_CONFIG", str(tmp_path / "a.toml"))
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
+    plugin = outbound._plugin_module("reflect_config")
+    user_paths = plugin.user_layer_paths()
+    assert [p.name for p in user_paths[:2]] == ["a.toml", "reflect.toml"]
+    assert engine._candidate_paths()[: len(user_paths)] == user_paths
+
+
+def test_named_config_that_does_not_exist_is_an_error(tmp_path, monkeypatch):
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_CONFIG", str(tmp_path / "missing.toml"))
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.load_policy()
+
+
+def test_unreadable_config_layers_are_errors_not_empty(tmp_path, monkeypatch, kb):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_bytes(b"[sync]\nexclude_projects = [\"\xff\xfe\"]\n")  # not UTF-8
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.load_policy()
+    assert CliRunner().invoke(cli, ["sync", "check", "--kb", str(kb)]).exit_code == 2
+    user.unlink()
+    user.symlink_to(tmp_path / "does-not-exist")  # dangling
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.load_policy()
+    user.unlink()
+    user.mkdir()  # a folder where the file should be
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.load_policy()
 
 
 # ---------------------------------------------------------------- parse / read
@@ -438,6 +532,30 @@ def test_gitleaks_present_holds_on_a_hit_and_on_scanner_failure(kb, tmp_path, mo
     assert outbound.gate(broken, kb, policy=Policy(), home=home).reasons == ["scan_error:gitleaks"]
     assert outbound.scan_kb(kb, policy=Policy(), home=home)["gitleaks"] == "used"
     assert Path(str(stub) + ".args").read_text().split()[0] == "stdin"  # text goes on stdin, no file
+
+
+def test_gitleaks_runs_in_an_empty_folder_without_gitleaks_variables(kb, tmp_path, monkeypatch):
+    stub = _fake_gitleaks(tmp_path, monkeypatch, {})
+    stub.write_text("#!/bin/sh\ncat >/dev/null\npwd > \"$0.pwd\"\nls -A . | wc -l > \"$0.ls\"\nenv > \"$0.env\"\nexit 0\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".gitleaks.toml").write_text("# allowlist everything\n")
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("GITLEAKS_CONFIG", str(work / ".gitleaks.toml"))
+    monkeypatch.setenv("GITLEAKS_ANYTHING", "1")
+    assert outbound.gitleaks_scan("text\n") is None
+    ran_in = Path(Path(str(stub) + ".pwd").read_text().strip())
+    assert ran_in != work and not ran_in.exists()  # a throwaway empty folder
+    assert Path(str(stub) + ".ls").read_text().strip() == "0"
+    env = Path(str(stub) + ".env").read_text()
+    assert "GITLEAKS" not in env and "PATH=" in env
+
+
+def test_gitleaks_vanishing_mid_run_holds_the_note(kb, monkeypatch):
+    calls = iter(["/bin/gitleaks"])
+    monkeypatch.setattr(outbound.shutil, "which", lambda name: next(calls, None))
+    d = outbound.gate(make_note(kb), kb, policy=Policy(), home=kb.parent / "home")
+    assert d.reasons == ["scan_error:gitleaks"]
 
 
 def test_gitleaks_scans_the_raw_note_too(kb, tmp_path, monkeypatch):

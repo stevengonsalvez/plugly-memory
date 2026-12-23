@@ -33,7 +33,7 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -41,6 +41,7 @@ from typing import Any
 
 from reflect_kb import okf
 from reflect_kb.note_identity import LOCK_NAME
+from reflect_kb.plugin_scripts import plugin_module
 
 # reflect_kb.issues re-exports the sanitize function over its module name.
 _sanitize = importlib.import_module("reflect_kb.issues.sanitize")
@@ -173,17 +174,7 @@ def classify(rel: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _plugin_scripts() -> Path:
-    bundled = Path(__file__).parent / "_plugin"
-    root = bundled if bundled.is_dir() else Path(__file__).resolve().parents[2] / "plugin"
-    return root / "scripts"
-
-
-def _plugin_module(name: str) -> Any:
-    scripts = str(_plugin_scripts())
-    if scripts not in sys.path:
-        sys.path.append(scripts)
-    return importlib.import_module(name)
+_plugin_module = plugin_module
 
 
 @dataclass(frozen=True)
@@ -192,13 +183,18 @@ class Policy:
 
     exclude_projects: frozenset[str] = frozenset()
     allow_without_gitleaks: bool = False
+    warnings: tuple[str, ...] = field(default=(), compare=False)
 
 
 def load_policy() -> Policy:
     """Read the sync policy from every reflect.toml layer plus the environment.
 
-    Exclusions are the union of all layers (a layer can only add). A layer that
-    cannot be parsed, or a value of the wrong type, raises OutboundConfigError.
+    Exclusions are the union of all layers (a layer can only add). The opt-out
+    sync.allow_without_gitleaks is read from user-level layers only: a
+    ./.reflect.toml belongs to whatever folder the process runs in, so it must
+    not be able to switch the scanner requirement off (it is ignored, with a
+    warning). A layer that cannot be read or parsed, or a value of the wrong
+    type, raises OutboundConfigError.
     """
     cfg = _plugin_module("reflect_config")
     try:
@@ -206,20 +202,26 @@ def load_policy() -> Policy:
         flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
         raise OutboundConfigError(str(exc)) from exc
+    values = [v for _level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
-        lists.append(env.split(","))
+        values.append(env.split(","))
     names: set[str] = set()
-    for value in lists:
+    for value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise OutboundConfigError("sync.exclude_projects must be a list of strings")
         names |= {v.strip().casefold() for v in value if v.strip()}
     allow = False
-    for flag in flags:
-        if not isinstance(flag, bool):
+    warnings: list[str] = []
+    for level, flag in flags:
+        if level == "project":
+            warnings.append("sync.allow_without_gitleaks in ./.reflect.toml is ignored: "
+                            "set it in a user-level reflect.toml")
+        elif not isinstance(flag, bool):
             raise OutboundConfigError("sync.allow_without_gitleaks must be true or false")
-        allow = flag
-    return Policy(frozenset(names), allow)
+        else:
+            allow = flag
+    return Policy(frozenset(names), allow, tuple(warnings))
 
 
 # ---------------------------------------------------------------------------
@@ -242,11 +244,16 @@ def gitleaks_scan(text: str) -> str | None:
     """
     binary = shutil.which("gitleaks")
     if binary is None:
-        return None
+        return "scan_error:gitleaks"  # callers check availability first, so it vanished mid-run
+    # An empty cwd and no GITLEAKS_* variables: a .gitleaks.toml, .gitleaksignore or
+    # GITLEAKS_CONFIG in the caller's folder must not be able to allowlist a hit.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS")}
     try:
-        done = subprocess.run(
-            [binary, "stdin", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error"],
-            input=text.encode("utf-8"), capture_output=True, timeout=GITLEAKS_TIMEOUT_S, check=False)
+        with tempfile.TemporaryDirectory(prefix="reflect-outbound-") as empty:
+            done = subprocess.run(
+                [binary, "stdin", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error"],
+                input=text.encode("utf-8"), capture_output=True, timeout=GITLEAKS_TIMEOUT_S,
+                check=False, cwd=empty, env=env)
     except (OSError, subprocess.SubprocessError):
         return "scan_error:gitleaks"
     if done.returncode == 0:
@@ -392,6 +399,16 @@ def _flatten(value: Any) -> list[str]:
     return [str(value).strip()]
 
 
+def _source_values(fm: dict[str, Any]) -> list[str]:
+    """Every path-like source the note names, as written (before any rewrite)."""
+    prov = fm.get("provenance")
+    values = _flatten(fm.get("source_path")) + (_flatten(prov.get("source_path")) if isinstance(prov, dict) else [])
+    for entry in fm.get("sources") if isinstance(fm.get("sources"), list) else []:
+        if isinstance(entry, dict):
+            values += _flatten(entry.get("resource"))
+    return values
+
+
 def _project_labels(fm: dict[str, Any]) -> frozenset[str]:
     """Names the note gives its project: each value, and the last folder of a path value."""
     labels: set[str] = set()
@@ -413,6 +430,8 @@ def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], exclude
             names.add(value.casefold())
             names |= {s.casefold() for s in _segments(value)}
     names |= {p.casefold() for p in rel_parts[1:-1]}
+    for value in _source_values(fm):
+        names |= {s.casefold() for s in _segments(value)}
     return bool(names & excluded)
 
 
@@ -459,8 +478,11 @@ def _read(path: Path) -> tuple[str | None, str | None]:
     except OSError as exc:
         return None, "symlink" if exc.errno == errno.ELOOP else "unreadable"
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             return None, "unreadable"
+        if st.st_nlink > 1:  # a hard link can be a raw original under another name
+            return None, "hardlink"
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(MAX_NOTE_BYTES + 1)
     except OSError:
@@ -524,6 +546,8 @@ def gate(
 
     if not okf.has_frontmatter(raw):
         return _held(kind, "no_frontmatter")
+    if not okf.has_closing_fence(raw):  # a legacy glued fence can hide keys in the body
+        return _held(kind, "frontmatter_unclosed")
     try:
         fm, _body = okf.parse_note(raw)
     except ValueError:
@@ -540,7 +564,7 @@ def gate(
         return _held(kind, "frontmatter_unparseable")
     text, stripped, home_changed = _shared_text(rewritten, home_re)
     try:
-        if not okf.has_frontmatter(text):
+        if not okf.has_closing_fence(text):
             raise ValueError("frontmatter lost")
         okf.parse_note(text)
     except ValueError:
