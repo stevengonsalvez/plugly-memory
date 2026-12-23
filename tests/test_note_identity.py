@@ -37,6 +37,8 @@ def kb(tmp_path, monkeypatch):
     monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(root))
     monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv("REFLECT_LEARNINGS_DIR", raising=False)
+    monkeypatch.delenv("PLUGLY_MEMORY_LEARNINGS_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(learnings_cli, "DEFAULT_REPO_PATH", home / ".learnings")
     monkeypatch.setattr(learnings_cli, "_sync_qmd", lambda: None)
 
@@ -574,7 +576,7 @@ def test_a_second_migration_cannot_run_while_one_holds_the_lock(copy):
 
     _seed_kb(copy)
     before = _snapshot(copy)
-    with open(copy / ".migrate-ids.lock", "a+") as held:
+    with open(copy / note_identity.LOCK_NAME, "a+") as held:
         _filelock.lock(held)
         result = _migrate(copy, "--apply")
 
@@ -680,3 +682,114 @@ def test_fleet_new_files_are_created_exclusively(kb, monkeypatch):
 
     assert taken.read_text() == "someone else's note\n"
     assert result.imported > 0 and result.errors == 0
+
+
+# ── lead review of cm round 1 ───────────────────────────────────────────────
+
+
+def test_add_during_a_held_migration_lock_refuses_and_never_interleaves(copy, kb, tmp_path, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    paths = _seed_kb(copy)
+    monkeypatch.setattr(learnings_cli, "WRITE_LOCK_WAIT_S", 0.2)
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(copy))
+    seen: dict = {}
+    real = note_identity.write_note
+
+    def spy(path, data, **kw):
+        if "result" not in seen:                       # the migration is mid-run and holds the lock
+            src = tmp_path / "edit.md"
+            src.write_text(_note("Only one of me", "edited meanwhile", uid=_fm(paths["solo"]).get("uid") or okf.new_uid()))
+            seen["result"] = CliRunner().invoke(cli, ["add", str(src), "--force"])
+            seen["solo"] = paths["solo"].read_text()
+        return real(path, data, **kw)
+
+    monkeypatch.setattr(note_identity, "write_note", spy)
+    monkeypatch.setattr(note_id_migration.note_identity, "write_note", spy)
+    note_id_migration.migrate(copy / "documents", apply=True)
+
+    assert seen["result"].exit_code == 2 and "edited meanwhile" not in seen["solo"]
+    assert "edited meanwhile" not in paths["solo"].read_text()
+
+
+def test_the_migration_lock_name_is_shared_with_the_plugin_side():
+    sys.path.insert(0, str(SCRIPTS))
+    import note_lifecycle
+
+    assert note_lifecycle.LOCK_NAME == note_identity.LOCK_NAME
+
+
+def test_find_same_text_prefers_the_live_copy(kb):
+    docs = kb / "documents"
+    live_uid = okf.new_uid()
+    (docs / "a-dead.md").write_text(_note("Same", "words", status="superseded", superseded_by=live_uid))
+    live = docs / "b-live.md"
+    live.write_text(_note("Same", "words", uid=live_uid))
+
+    assert note_identity.find_same_text(docs, "Same", "words") == live
+
+
+def test_a_name_clash_that_resolves_to_an_existing_note_still_needs_confirmation(kb, tmp_path, monkeypatch):
+    _add(tmp_path, _note("Existing", "v1"))
+    (existing,) = _files(kb)
+    fixed = okf.new_uid()
+    taken = kb / "documents" / f"{okf.note_stem('Clash', fixed)}.md"
+    real_create = note_identity.create_note
+
+    def appears_then_create(path, data):
+        taken.write_text("someone else's note\n")        # taken between the free-name check and the create
+        real_create(path, data)
+
+    monkeypatch.setattr(note_identity, "create_note", appears_then_create)
+    real_resolve = learnings_cli._resolve_note_target
+    calls = {"n": 0}
+
+    def racing(docs_dir, source, frontmatter, body):
+        calls["n"] += 1
+        return (fixed, taken, "new") if calls["n"] == 1 else (okf.new_uid(), existing, "text")
+
+    monkeypatch.setattr(learnings_cli, "_resolve_note_target", racing)
+    src = tmp_path / "clash.md"
+    src.write_text(_note("Clash", "v2"))
+
+    result = CliRunner().invoke(cli, ["add", str(src)])             # no --force, no TTY
+
+    assert result.exit_code == 2 and "v1" in existing.read_text()
+    monkeypatch.setattr(learnings_cli, "_resolve_note_target", real_resolve)
+
+
+def test_the_fleet_ledger_names_the_file_that_was_finally_written(kb, monkeypatch):
+    from reflect_kb.fleet import ledger as ledger_mod
+
+    real = okf.new_uid
+    fixed = real()
+    seq = {"n": 0}
+
+    def fake(*a, **k):
+        seq["n"] += 1
+        return fixed if seq["n"] == 1 else real()
+
+    monkeypatch.setattr(okf, "new_uid", fake)
+    stem = importer_mod.ingest(FIXTURES, ["patterns"], dry_run=True).new_doc_ids[0]
+    seq["n"] = 0
+    (kb / "documents" / f"{stem}.md").write_text("someone else's note\n")
+
+    importer_mod.ingest(FIXTURES, ["patterns"])
+    monkeypatch.setattr(okf, "new_uid", real)
+
+    recorded = {e["doc_id"] for e in ledger_mod.load_ledger()["entries"].values()}
+    written = {p.stem for p in _files(kb)} - {stem}
+    assert recorded == written
+
+
+def test_a_busy_migration_leaves_no_report_file_behind(copy, tmp_path):
+    from reflect_kb import _filelock
+
+    _seed_kb(copy)
+    report = tmp_path / "report.txt"
+    with open(copy / note_identity.LOCK_NAME, "a+") as held:
+        _filelock.lock(held)
+        result = _migrate(copy, "--apply", "--folded-list", str(report))
+
+    assert result.exit_code == 2 and not report.exists()
+    assert _migrate(copy, "--apply", "--folded-list", str(report)).exit_code == 0 and report.exists()

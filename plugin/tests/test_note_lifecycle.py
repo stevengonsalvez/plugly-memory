@@ -279,3 +279,102 @@ def test_rebuild_does_not_add_a_table_to_a_db_that_has_no_pending_retirements(do
 
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert "note_tombstone_pending" not in tables
+
+
+# ── lead review of cm round 1 ───────────────────────────────────────────────
+
+
+def _pending_row(conn):
+    return conn.execute("SELECT learning_id, docs_dir FROM note_tombstone_pending").fetchall()
+
+
+def test_a_missing_notes_folder_keeps_the_retirement_and_retry_uses_the_folder_it_was_made_for(tmp_path, conn, monkeypatch):
+    gone = tmp_path / "later" / "documents"
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(gone))
+    lid = reflect_db.add_learning("folder not there yet", content_hash="lrn-late-777777", conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert note_lifecycle.pending_count(conn) == 1
+    assert note_lifecycle.retry_pending(conn, tmp_path / "unrelated") == 0       # still missing: kept
+    assert note_lifecycle.pending_count(conn) == 1
+    gone.mkdir(parents=True)
+    note = _note(gone, "late", "lrn-late-777777")
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(tmp_path / "somewhere-else"))   # env moved on
+    assert note_lifecycle.retry_pending(conn) == 1
+    assert _keys(note, "status") == {"status": "retired"} and note_lifecycle.pending_count(conn) == 0
+
+
+def test_a_read_error_keeps_the_retirement(docs, conn, monkeypatch):
+    note = _note(docs, "unreadable", "lrn-read-888888")
+    lid = reflect_db.add_learning("read fails", content_hash="lrn-read-888888", conn=conn)
+    monkeypatch.setattr(note_lifecycle, "_is_tombstoned", lambda text: (_ for _ in ()).throw(OSError("EIO")))
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert note_lifecycle.pending_count(conn) == 1
+    monkeypatch.undo()
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(docs))
+    assert note_lifecycle.retry_pending(conn) == 1 and _keys(note, "status") == {"status": "retired"}
+
+
+def test_a_failed_uid_write_on_the_replacing_note_keeps_the_retirement(docs, conn, monkeypatch):
+    old = _note(docs, "old", "lrn-old-999999")
+    new = _note(docs, "new", "lrn-new-aaaaaa")                       # no uid yet
+    reflect_db.add_learning("use foo", content_hash="lrn-old-999999", conn=conn)
+    monkeypatch.setattr(note_lifecycle, "ensure_uid", lambda path: None)
+
+    reflect_db.add_learning("never use foo", content_hash="lrn-new-aaaaaa", conn=conn)
+
+    assert "status" not in old.read_text()                           # not half-tombstoned without its link
+    assert note_lifecycle.pending_count(conn) == 1
+    monkeypatch.undo()
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(docs))
+    assert note_lifecycle.retry_pending(conn) == 1
+    assert _keys(old, "status")["status"] == "superseded" and okf_profile.is_uid(_keys(new, "uid")["uid"])
+
+
+def test_a_note_that_does_not_exist_is_done_not_kept(docs, conn):
+    lid = reflect_db.add_learning("db only", content_hash="lrn-none-bbbbbb", conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert note_lifecycle.pending_count(conn) == 0
+
+
+def test_a_retire_during_a_held_kb_write_lock_is_kept_not_interleaved(docs, conn):
+    import fcntl
+
+    note = _note(docs, "locked", "lrn-lock-cccccc")
+    lid = reflect_db.add_learning("locked out", content_hash="lrn-lock-cccccc", conn=conn)
+    with open(docs.parent / note_lifecycle.LOCK_NAME, "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        note_lifecycle.LOCK_WAIT_S = 0.2
+        reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert "status" not in note.read_text() and note_lifecycle.pending_count(conn) == 1
+
+
+def test_resolve_live_reads_status_like_every_other_reader(docs):
+    live = _note(docs, "live", "lrn-live-dddddd", uid=(u := okf_profile.new_uid()))
+    shapes = {
+        "Superseded": ("status: Superseded", True),
+        "quoted": ('status: "retired"', True),
+        "comment": ("status: superseded  # moved", True),
+        "null link": ("superseded_by: null", False),
+        "stable": ("status: stable", False),
+    }
+    for name, (line, dead) in shapes.items():
+        path = docs / f"shape-{name.replace(' ', '-')}.md"
+        link = f"superseded_by: {u}\n" if dead else ""
+        path.write_text(f"---\nid: lrn-shape-{name[:3]}\n{line}\n{link}---\nb\n")
+        expected = live if dead else path
+        assert note_lifecycle.resolve_live(docs, path) == expected, name
+
+
+def test_resolve_live_does_not_stop_at_a_status_only_tombstone(docs):
+    u_mid = okf_profile.new_uid()
+    start = _note(docs, "start", "lrn-start-eeeeee", status="superseded", superseded_by=u_mid)
+    _note(docs, "mid", "lrn-mid-ffffff", uid=u_mid, status="Superseded")        # dead, no link onward
+
+    assert note_lifecycle.resolve_live(docs, start) == start                    # a dead end, not the dead middle note
