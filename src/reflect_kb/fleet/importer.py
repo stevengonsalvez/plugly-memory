@@ -450,15 +450,16 @@ def ingest(
                     result.new_doc_ids.append(okf.note_stem(doc.title, uid))
                 continue
 
-            uid = okf.new_uid()
-            doc_id = dest.stem if dest else okf.note_stem(doc.title, uid)
-            entry = ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
-            occurrences = int(entry.get("count", 1))
-
             if dest is not None:
-                _bump_occurrences(dest, occurrences)
+                entry = ledger_mod.record_occurrence(hash_, dest.stem, path=ledger_file)
+                _bump_occurrences(dest, int(entry.get("count", 1)))
                 result.deduped += 1
             else:
+                uid = okf.new_uid()
+                doc_id = okf.note_stem(doc.title, uid)
+                # The ledger names the file that was finally written, so it is recorded after the create.
+                prior = ledger_mod.load_ledger(ledger_file).get("entries", {}).get(hash_, {})
+                occurrences = int(prior.get("count", 0)) + 1
                 for _attempt in range(5):
                     dest = docs_dir / f"{doc_id}.md"
                     content = doc.render(doc_id, occurrences, uid)
@@ -470,6 +471,7 @@ def ingest(
                         doc_id = okf.note_stem(doc.title, uid)
                 else:
                     raise OSError("no free file name for the imported note")
+                ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
                 imported_by_hash[hash_] = dest
                 frontmatter, _ = parse_frontmatter(content)
                 _write_sidecar(dest, content, frontmatter or {})
