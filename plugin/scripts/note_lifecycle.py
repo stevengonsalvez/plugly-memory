@@ -28,7 +28,7 @@ Stdlib only (no YAML): the keys are read by `okf_profile.read_top_level_keys`, t
 the engine uses too, which refuses a note it cannot read with certainty.
 
     python note_lifecycle.py rebuild [--db reflect.db] [--learnings ~/.learnings]
-    python note_lifecycle.py pending [--db reflect.db] [--learnings ~/.learnings] [--rebind]
+    python note_lifecycle.py pending [--db reflect.db] [--learnings ~/.learnings] [--rebind] [--retry] [--drop ID]
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ _PENDING_DDL = """CREATE TABLE IF NOT EXISTS note_tombstone_pending (
     learning_id TEXT PRIMARY KEY, status TEXT NOT NULL, superseded_by_learning_id TEXT,
     docs_dir TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
-    request_id TEXT NOT NULL DEFAULT '')"""
+    request_id TEXT NOT NULL DEFAULT '', seen_state TEXT NOT NULL DEFAULT '')"""
 # One lock for every writer of a KB's notes; engine side: reflect_kb.note_identity.LOCK_NAME.
 LOCK_NAME = ".notes-write.lock"
 LOCK_WAIT_S = 10.0
@@ -65,6 +65,11 @@ _KEYS = ("uid", "id", "content_hash", "status", "superseded_by")
 
 class TombstoneWriteError(OSError):
     """The note could not be written; the retirement must be kept and tried again."""
+
+
+class UnresolvedNote(TombstoneWriteError):
+    """No note of a known uid for the learning (yet). Only a change in the folder can fix it, so the
+    retry waits for one (`pending --retry` forces a look)."""
 
 
 def lock_path(docs_dir: Path) -> Path:
@@ -202,7 +207,7 @@ def _note_for_row(row: sqlite3.Row, docs_dir: Path) -> Optional[Path]:
         _, keys = _read_note(artifact)
         if wanted in (keys.get("id"), keys.get("content_hash"), keys.get("uid")):
             if not okf_profile.is_uid(keys.get("uid")):
-                raise TombstoneWriteError(f"{artifact.name} has no uid yet (run reflect migrate-ids)")
+                raise UnresolvedNote(f"{artifact.name} has no uid yet (run reflect migrate-ids)")
             return artifact.resolve()
     if okf_profile.is_uid(wanted):
         return _find_uid(docs_dir, wanted)
@@ -229,6 +234,15 @@ def _resolved(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def _folder_state(folder: Path) -> str:
+    """A cheap fingerprint of the folder (identity and mtime): any note added, replaced or removed changes it."""
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return ""
+    return f"{st.st_ino}:{st.st_mtime_ns}"
+
+
 def stage_pending(conn: sqlite3.Connection, learning_id: str, status: str,
                   superseded_by_learning_id: Optional[str], docs_dir: Path) -> str:
     """Record the note write still to do, inside the caller's open transaction (no commit here), so a
@@ -246,35 +260,48 @@ def stage_pending(conn: sqlite3.Connection, learning_id: str, status: str,
     return request_id
 
 
-def finish_pending(conn: sqlite3.Connection, learning_id: str, request_id: str) -> bool:
-    """Do the note write of one staged request. The row is cleared (or its error updated) only while it
-    is still that same request: a newer request for the learning is never cleared by an older one."""
+def finish_pending(conn: sqlite3.Connection, learning_id: str, request_id: str,
+                   docs_dir: Optional[Path] = None, *, skip_if_unchanged: bool = False) -> bool:
+    """Do the note write of one staged request; True when the note is now written.
+
+    The row is cleared (or its error updated) only while it is still that same request: a newer request
+    for the learning is never cleared by an older one. A learning that is no longer retired (approved
+    again meanwhile) gets no tombstone and its row is cleared. A row with no stored folder uses `docs_dir`.
+    With `skip_if_unchanged`, a row that failed for want of a note of a known uid is not looked at again
+    until the folder changed.
+    """
     row = conn.execute(
-        "SELECT status, superseded_by_learning_id, docs_dir FROM note_tombstone_pending "
+        "SELECT status, superseded_by_learning_id, docs_dir, seen_state FROM note_tombstone_pending "
         "WHERE learning_id = ? AND request_id = ?", (learning_id, request_id)).fetchone()
     if row is None:
         return False
-    status, superseded_by, stored = row[0], row[1], row[2]
+    status, superseded_by, stored, seen = row[0], row[1], row[2], row[3]
+    folder = Path(stored) if stored else _resolved(docs_dir or documents_dir())
+    if skip_if_unchanged and seen and seen == _folder_state(folder):
+        return False
     try:
-        tombstone_learning(conn, learning_id, status, superseded_by, Path(stored) if stored else None)
+        outcome = tombstone_learning(conn, learning_id, status, superseded_by, folder)
     except TombstoneWriteError as exc:
+        state = _folder_state(folder) if isinstance(exc, UnresolvedNote) else ""
         with conn:
             conn.execute(
-                "UPDATE note_tombstone_pending SET error = ?, attempts = attempts + 1 "
-                "WHERE learning_id = ? AND request_id = ?", (str(exc)[:200], learning_id, request_id))
+                "UPDATE note_tombstone_pending SET error = ?, attempts = attempts + 1, seen_state = ? "
+                "WHERE learning_id = ? AND request_id = ?", (str(exc)[:200], state, learning_id, request_id))
         return False
     with conn:
         conn.execute("DELETE FROM note_tombstone_pending WHERE learning_id = ? AND request_id = ?",
                      (learning_id, request_id))
-    return True
+    return outcome != "revived"
 
 
-def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> int:
+def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None, *, force: bool = False) -> int:
     """Try every kept retirement again; returns how many are now written.
 
     A row acts only on the folder it was made for AND that is this one (`docs_dir`, else the configured
     folder): a database that was restored or copied from elsewhere never makes this write into a path
-    stored inside it. Such rows are set aside, untouched, and listed by :func:`pending_rows`.
+    stored inside it. Such rows are set aside, untouched, and listed by :func:`pending_rows`. A row that
+    found no note of a known uid is not looked at again (no folder read, no lock) until the folder
+    changed, unless `force`.
     """
     if not _has_pending_table(conn):     # never create the table just to look: exports must round-trip
         return 0
@@ -284,9 +311,17 @@ def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> 
     for learning_id, stored, request_id in rows:
         if stored and _resolved(stored) != here:
             continue
-        if finish_pending(conn, learning_id, request_id):
+        if finish_pending(conn, learning_id, request_id, here, skip_if_unchanged=not force):
             done += 1
     return done
+
+
+def drop_pending(conn: sqlite3.Connection, learning_id: str) -> int:
+    """The owner gives up on one kept retirement (its note will never be written)."""
+    if not _has_pending_table(conn):
+        return 0
+    with conn:
+        return conn.execute("DELETE FROM note_tombstone_pending WHERE learning_id = ?", (learning_id,)).rowcount
 
 
 def pending_rows(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -325,8 +360,8 @@ def tombstone_learning(
 ) -> str:
     """Tombstone the note whose exact uid is known for a DB learning.
 
-    Returns "tombstoned" (written, or the note already was one), or "no-note" when the learning is
-    not in the DB any more. Raises TombstoneWriteError for everything else that left the note
+    Returns "tombstoned" (written, or the note already was one), "no-note" when the learning is not in
+    the DB any more, or "revived" when it is no longer retired (approved again meanwhile): nothing is written. Raises TombstoneWriteError for everything else that left the note
     unwritten, so the retirement stays pending: the folder is missing or unlistable, no note of a
     known uid is found for the learning (or for the learning that replaces it), a note cannot be
     read, a write fails, or the notes lock is busy.
@@ -339,19 +374,23 @@ def tombstone_learning(
         # Pick the note under the lock: one written by whoever held it before us is seen.
         with _kb_write_lock(docs_dir):
             columns = "id, title, content_hash, artifact_path"
-            row = conn.execute(f"SELECT {columns} FROM learnings WHERE id = ?", (learning_id,)).fetchone()
+            row = conn.execute(
+                f"SELECT {columns}, status AS lifecycle_status, is_latest FROM learnings WHERE id = ?",
+                (learning_id,)).fetchone()
             if row is None:
                 return "no-note"
+            if row["lifecycle_status"] not in _DB_RETIRED and row["is_latest"]:
+                return "revived"
             note = _note_for_row(row, docs_dir)
             if note is None:
-                raise TombstoneWriteError("no note with a known uid for this learning")
+                raise UnresolvedNote("no note with a known uid for this learning")
             live_uid = None
             if superseded_by_learning_id:
                 live_row = conn.execute(
                     f"SELECT {columns} FROM learnings WHERE id = ?", (superseded_by_learning_id,)).fetchone()
                 live_note = _note_for_row(live_row, docs_dir) if live_row else None
                 if live_note is None:
-                    raise TombstoneWriteError("the replacing learning has no note with a known uid")
+                    raise UnresolvedNote("the replacing learning has no note with a known uid")
                 if live_note != note:
                     live_uid = _read_note(live_note)[1].get("uid")
             text, _ = _read_note(note)
@@ -442,6 +481,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         if name == "pending":
             p.add_argument("--rebind", action="store_true",
                            help="point retirements set aside for another folder at this one")
+            p.add_argument("--retry", action="store_true",
+                           help="look again now, even where the folder has not changed")
+            p.add_argument("--drop", metavar="LEARNING_ID", default=None,
+                           help="give up on one kept retirement (its note is never written)")
     args = ap.parse_args(argv)
 
     conn, docs = _connect(args)
@@ -450,6 +493,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.rebind:
         print(f"rebound={rebind_pending(conn, docs)}")
+    if args.drop:
+        print(f"dropped={drop_pending(conn, args.drop)}")
+    if args.retry:
+        print(f"written={retry_pending(conn, docs, force=True)}")
     rows = pending_rows(conn, docs)
     print(f"pending={len(rows)}")
     for r in rows:

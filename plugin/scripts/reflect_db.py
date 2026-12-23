@@ -1669,19 +1669,20 @@ def _stage_tombstone(
     conn: sqlite3.Connection, learning_id: str, status: str, superseded_by: Optional[str] = None,
 ) -> Optional[str]:
     """Inside the retirement's own transaction: write down the note write still to do, so a kill
-    after the commit and before the note is written loses nothing. Never fails the caller."""
+    after the commit and before the note is written loses nothing. A failure here aborts the whole
+    transaction (the retirement is rolled back, not committed without its note write). Only a plugin
+    without the lifecycle module skips it."""
     try:
         import note_lifecycle
-
-        if superseded_by is None:
-            row = conn.execute(
-                "SELECT superseded_by_learning_id FROM learnings WHERE id = ?", (learning_id,)
-            ).fetchone()
-            superseded_by = row[0] if row else None
-        return note_lifecycle.stage_pending(
-            conn, learning_id, status, superseded_by, note_lifecycle.documents_dir())
-    except Exception:
+    except ImportError:
         return None
+    if superseded_by is None:
+        row = conn.execute(
+            "SELECT superseded_by_learning_id FROM learnings WHERE id = ?", (learning_id,)
+        ).fetchone()
+        superseded_by = row[0] if row else None
+    return note_lifecycle.stage_pending(
+        conn, learning_id, status, superseded_by, note_lifecycle.documents_dir())
 
 
 def _finish_tombstone(conn: sqlite3.Connection, learning_id: str, request: Optional[str]) -> None:
