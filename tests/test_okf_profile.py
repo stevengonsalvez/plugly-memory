@@ -1045,3 +1045,23 @@ def test_the_reader_and_the_writer_agree_on_which_key_line_is_meant():
     written = okf_profile.set_top_level_keys(text, {"status": "retired"})
     assert okf_profile.read_top_level_keys(written, "status") == {"status": "retired"}
     assert written.count("status") == 1
+
+
+# ── concertmaster final list: item 4 ───────────────────────────────────────
+
+
+@pytest.mark.parametrize("line", ["superseded_by: # optional", "superseded_by:   # optional, a uid", "superseded_by: ''"])
+def test_a_comment_only_superseded_by_is_empty_and_retires_nothing(line):
+    text = f"---\nstatus: stable\n{line}\n---\nb\n"
+    keys = okf_profile.read_top_level_keys(text, "status", "superseded_by")
+
+    assert keys["superseded_by"] == ""
+    assert okf_profile.is_tombstone(keys["status"], keys["superseded_by"]) is False
+    assert yaml.safe_load(text.split("---")[1]).get("superseded_by") in (None, "")
+
+
+def test_only_a_valid_uid_link_implies_a_retirement():
+    assert okf_profile.is_tombstone("stable", "01ARZ3NDEKTSV4RRFFQ69G5FAV") is True
+    assert okf_profile.is_tombstone("stable", "# optional") is False
+    assert okf_profile.is_tombstone("stable", "lrn-some-old-id") is False
+    assert okf_profile.is_tombstone("retired", "") is True and okf_profile.is_tombstone("superseded", None) is True

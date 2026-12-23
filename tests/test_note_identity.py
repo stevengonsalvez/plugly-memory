@@ -1091,3 +1091,172 @@ def test_a_new_note_follows_the_umask_not_the_private_temp_file_mode(tmp_path):
         os.umask(old)
 
     assert created.stat().st_mode & 0o777 == 0o644 and written.stat().st_mode & 0o777 == 0o644
+
+
+# ── concertmaster final list ────────────────────────────────────────────────
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+def test_a_symlinked_note_is_skipped_and_reported_never_turned_into_a_regular_file(copy, tmp_path):
+    docs = copy / "documents"
+    outside = tmp_path / "outside.md"
+    outside.write_text(_note("Outside", "x"))
+    (docs / "link.md").symlink_to(outside)
+    (docs / "real.md").write_text(_note("Real", "y"))
+
+    result = _migrate(copy, "--apply")
+
+    assert result.exit_code == 0, result.output
+    assert (docs / "link.md").is_symlink() and outside.read_text() == _note("Outside", "x")
+    assert "symlinked notes (left as is): 1" in result.output
+    assert okf.is_uid(_fm(docs / "real.md")["uid"])
+
+
+def test_add_stores_the_bytes_it_parsed_not_a_second_read(kb, tmp_path, monkeypatch):
+    src = tmp_path / "src.md"
+    src.write_text(_note("First title", "first body"))
+    real = learnings_cli.parse_frontmatter
+
+    def parse_then_the_file_changes(content):
+        out = real(content)
+        src.write_text(_note("Second title", "second body"))
+        return out
+
+    monkeypatch.setattr(learnings_cli, "parse_frontmatter", parse_then_the_file_changes)
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 0, result.output
+    (note,) = _files(kb)
+    assert "first body" in note.read_text() and "second body" not in note.read_text()
+
+
+def test_without_hard_links_a_new_note_fails_instead_of_being_published_half_written(tmp_path, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no hard links")))
+    path = tmp_path / "new.md"
+
+    with pytest.raises(OSError):
+        note_identity.create_note(path, b"whole text")
+
+    assert not path.exists() and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a directory cannot be opened for fsync")
+def test_the_folder_is_synced_after_a_note_is_replaced_or_created(tmp_path, monkeypatch):
+    import stat as stat_mod
+
+    events = []
+    real_replace, real_fsync, real_link = os.replace, os.fsync, os.link
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("dirsync" if stat_mod.S_ISDIR(os.fstat(fd).st_mode) else "filesync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda *a, **k: (events.append("replace"), real_replace(*a, **k))[1])
+    monkeypatch.setattr(os, "link", lambda *a, **k: (events.append("link"), real_link(*a, **k))[1])
+    note = tmp_path / "n.md"
+    note.write_text("old")
+
+    note_identity.write_note(note, b"new")
+    assert "dirsync" in events and events.index("dirsync") > events.index("replace")
+    events.clear()
+    note_identity.create_note(tmp_path / "fresh.md", b"x")
+    assert "dirsync" in events and events.index("dirsync") > events.index("link")
+
+
+def test_files_that_cannot_be_read_are_their_own_count(copy):
+    docs = copy / "documents"
+    (docs / "bad.md").write_bytes(b"---\ntitle: x\n---\n\xff\xfe\n")
+    (docs / "plain.md").write_text("no frontmatter here\n")
+    (docs / "fine.md").write_text(_note("Fine", "x"))
+
+    out = _migrate(copy).output
+
+    assert "files that cannot be read (left as is): 1" in out
+    assert "notes without frontmatter (left as is): 1" in out
+
+
+def test_a_uid_is_shown_only_once_it_is_written(copy, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    docs = copy / "documents"
+    (docs / "a.md").write_text(_note("A", "same", id="lrn-same-111111"))
+    (docs / "b.md").write_text(_note("B", "same", id="lrn-same-111111"))
+    target = docs / "a.md"
+    reads: dict[Path, int] = {}
+    real = note_identity.read_text
+
+    def racing(path):
+        reads[path] = reads.get(path, 0) + 1
+        text = real(path)
+        return text + "edited elsewhere\n" if path == target and reads[path] > 1 and text else text
+
+    monkeypatch.setattr(note_id_migration.note_identity, "read_text", racing)
+
+    report = note_id_migration.migrate(docs, apply=True)
+
+    tags = {line.split(": ")[1] for line in report.anonymous_review_lines()}
+    (line,) = report.anonymous_review_lines()
+    first, second = (t.strip() for t in line.split(": ", 1)[1].split(","))
+    assert "uid" not in _fm(target) and first.startswith("f:")          # not written: no uid shown for it
+    assert not second.startswith("f:")                                   # written: its real uid8
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a read-only directory that is enforced")
+def test_the_report_file_is_opened_before_the_first_change(copy, tmp_path):
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        result = _migrate(copy, "--apply", "--review-list", str(ro / "report.txt"))
+    finally:
+        ro.chmod(0o700)
+
+    assert result.exit_code == 2
+    assert _snapshot(copy) == before                                     # a report that cannot be made stops the run first
+
+
+def test_write_note_compares_the_bytes_right_before_the_replace(tmp_path, monkeypatch):
+    note = tmp_path / "n.md"
+    note.write_bytes(b"old")
+    real_copymode = note_identity.shutil.copymode
+
+    def editor_saves_now(src, dst):
+        real_copymode(src, dst)
+        note.write_bytes(b"old plus an editor's line")
+
+    monkeypatch.setattr(note_identity.shutil, "copymode", editor_saves_now)
+
+    with pytest.raises(note_identity.NoteChanged):
+        note_identity.write_note(note, b"new", expect=b"old")
+
+    assert note.read_bytes() == b"old plus an editor's line" and [p.name for p in tmp_path.iterdir()] == ["n.md"]
+
+
+def test_a_note_an_editor_saves_during_the_run_is_left_alone_by_migrate_ids(copy, monkeypatch):
+    from reflect_kb import note_id_migration
+
+    docs = copy / "documents"
+    mine, other = docs / "mine.md", docs / "other.md"
+    mine.write_text(_note("Mine", "m"))
+    other.write_text(_note("Other", "o"))
+    real_copymode = note_identity.shutil.copymode
+
+    def editor_saves_now(src, dst):
+        real_copymode(src, dst)
+        if Path(dst).name.startswith(".mine.md."):
+            mine.write_text(mine.read_text() + "an editor's line\n")
+
+    monkeypatch.setattr(note_identity.shutil, "copymode", editor_saves_now)
+
+    report = note_id_migration.migrate(docs, apply=True)
+
+    assert "an editor's line" in mine.read_text() and "uid" not in _fm(mine)
+    assert report.skipped and okf.is_uid(_fm(other)["uid"])
+
+
+def test_migrate_ids_help_says_to_close_editors_and_take_a_backup():
+    out = CliRunner().invoke(cli, ["migrate-ids", "--help"]).output
+
+    flat = " ".join(out.lower().split())
+    assert "close any editor" in flat and "backup" in flat
