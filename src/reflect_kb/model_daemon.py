@@ -76,6 +76,12 @@ Env knobs:
 - ``REFLECT_IDLE_TIMEOUT``  — daemon idle seconds before exit (default 1800, 0 = never).
 - ``REFLECT_DAEMON_TIMEOUT``— client per-request seconds (default 120; covers a
   cold model load happening inside the daemon).
+- ``REFLECT_DAEMON_THREADS``  — torch intra/inter-op and OMP/MKL threads (default 2, 0 = library default).
+- ``REFLECT_DAEMON_NICE``     — nice level applied at daemon start (default 10, 0 = unchanged).
+- ``REFLECT_EMBED_CACHE_SIZE`` — embedding cache entries, one per text (default 4096, 0 = off).
+- ``REFLECT_EMBED_CACHE_TTL``  — embedding cache seconds (default 3600, 0 = no expiry).
+- ``REFLECT_CALLER``          — short tag a caller sets so the daemon counts its calls
+  (`prompt_hook`, `session_start`, `drain` ...); read with `reflect daemon stats`.
 """
 
 from __future__ import annotations
@@ -83,6 +89,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import resource
 import select
 import socket
 import stat
@@ -94,7 +101,9 @@ import time
 from pathlib import Path
 from typing import Optional, Sequence
 
+from reflect_kb.daemon_stats import DaemonStats, clean_caller
 from reflect_kb.device import embedding_device
+from reflect_kb.embed_cache import EmbeddingCache
 from reflect_kb.identity import getenv
 
 # Model names are read from the env ONCE, here. The embedding model is
@@ -544,16 +553,22 @@ def _daemon_call(payload: dict) -> Optional[dict]:
     return resp
 
 
+def _caller_tag() -> str:
+    return clean_caller(getenv("REFLECT_CALLER", "other"))
+
+
 def daemon_embed(texts: Sequence[str]) -> Optional[list]:
     """Unit-normalized vectors via the daemon, or None → caller loads in-proc.
     Texts are sent verbatim — truncation policy belongs to the caller."""
-    resp = _daemon_call({"op": "embed", "texts": list(texts)})
+    resp = _daemon_call({"op": "embed", "texts": list(texts), "caller": _caller_tag()})
     return resp["vectors"] if resp else None
 
 
 def daemon_rerank(query: str, texts: Sequence[str]) -> Optional[list]:
     """Cross-encoder logits via the daemon, or None → caller loads in-proc."""
-    resp = _daemon_call({"op": "rerank", "query": query, "texts": list(texts)})
+    resp = _daemon_call(
+        {"op": "rerank", "query": query, "texts": list(texts), "caller": _caller_tag()}
+    )
     return resp["scores"] if resp else None
 
 
@@ -575,6 +590,11 @@ class _Server:
     def __init__(self) -> None:
         self._embedder = None
         self._reranker = None
+        self.cache = EmbeddingCache(
+            int(_env_float("REFLECT_EMBED_CACHE_SIZE", 4096)),
+            _env_float("REFLECT_EMBED_CACHE_TTL", 3600.0),
+        )
+        self.stats = DaemonStats(_stats_path())
         # One mutex guards admission and the exit decision, so a request is
         # either admitted before the daemon decides to exit (and keeps it
         # alive) or refused after (the client retries). Without it the
@@ -640,6 +660,7 @@ class _Server:
                     EMBEDDING_MODEL_NAME,
                     device=embedding_device(encode_threaded=True),
                 )
+                _limit_torch_threads()
             finally:
                 release_singleflight()
         return self._embedder
@@ -652,6 +673,7 @@ class _Server:
 
                 reranker = CrossEncoderReranker()
                 reranker._load()  # nested acquire is an idempotent no-op
+                _limit_torch_threads()
                 self._reranker = reranker
             finally:
                 release_singleflight()
@@ -663,19 +685,109 @@ class _Server:
             return {"ok": True}
         if op == "shutdown":
             return {"ok": True, "bye": True}
+        caller = clean_caller(req.get("caller"))
         if op == "embed":
             texts = [str(t) for t in (req.get("texts") or [])]
-            model = self._load_embedder()
-            vectors = model.encode(texts, normalize_embeddings=True)
-            return {"ok": True, "vectors": vectors.tolist()}
+            vectors, hits = self._embed_cached(texts)
+            self._record("embed", caller, texts, hits)
+            return {"ok": True, "vectors": vectors}
         if op == "rerank":
             texts = [str(t) for t in (req.get("texts") or [])]
             scores = self._load_reranker().score(str(req.get("query", "")), texts)
+            self._record("rerank", caller, texts, 0)
             return {"ok": True, "scores": scores}
         return {"ok": False, "error": f"unknown op: {op}"}
 
+    def _embed_cached(self, texts: list) -> tuple:
+        """(vectors, hit count): only texts the cache lacks reach the model, each once."""
+        with self.mu:
+            found = [self.cache.get(t) for t in texts]
+        missing = list(dict.fromkeys(t for t, v in zip(texts, found) if v is None))
+        fresh: dict = {}
+        if missing:
+            encoded = self._load_embedder().encode(missing, normalize_embeddings=True)
+            fresh = dict(zip(missing, encoded))
+            with self.mu:
+                for t, v in fresh.items():
+                    self.cache.put(t, v)
+        vectors = [(v if v is not None else fresh[t]).tolist() for t, v in zip(texts, found)]
+        return vectors, len(texts) - len(missing)
+
+    def _record(self, op: str, caller: str, texts: list, hits: int) -> None:
+        self.stats.record(
+            op, caller, len(texts), sum(len(t) for t in texts), hits, len(texts) - hits if op == "embed" else 0
+        )
+        self.stats.flush_if_due(
+            extra={"peak_rss_kb": _peak_rss_kb(), "cache_entries": len(self.cache)}
+        )
+
 
 _DAEMON_LOCK_FD = None  # held for the daemon's lifetime; kernel frees it on death
+
+_THREAD_ENV = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _stats_path() -> Optional[Path]:
+    try:
+        return _runtime_path(".stats.json")
+    except OSError:
+        return None
+
+
+def stats_path() -> Optional[Path]:
+    """Where a running daemon of this key writes its counters (None: no safe dir)."""
+    return _stats_path()
+
+
+def _peak_rss_kb() -> int:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak // 1024 if sys.platform == "darwin" else peak  # bytes on macOS, kB on Linux
+
+
+def _daemon_threads() -> int:
+    return max(0, int(_env_float("REFLECT_DAEMON_THREADS", 2)))
+
+
+def _apply_process_limits() -> None:
+    """Cap math-library threads (before torch is imported) and lower priority,
+    so a busy host's other work is not starved by embedding."""
+    threads = _daemon_threads()
+    if threads:
+        for name in _THREAD_ENV:
+            os.environ[name] = str(threads)
+    target = int(_env_float("REFLECT_DAEMON_NICE", 10))
+    if target > 0 and hasattr(os, "nice"):
+        try:
+            os.nice(max(0, target - os.getpriority(os.PRIO_PROCESS, 0)))
+        except OSError:
+            pass
+
+
+_TORCH_LIMITED = False
+
+
+def _limit_torch_threads() -> None:
+    """Intra/inter-op thread caps, once, after torch is imported by a model load."""
+    global _TORCH_LIMITED
+    threads = _daemon_threads()
+    if _TORCH_LIMITED or not threads:
+        return
+    try:
+        import torch
+    except ImportError:
+        return
+    _TORCH_LIMITED = True
+    torch.set_num_threads(threads)
+    try:
+        torch.set_num_interop_threads(threads)
+    except RuntimeError:  # parallel work already started in this process
+        pass
 
 
 def _take_daemon_lock() -> bool:
@@ -798,6 +910,7 @@ def serve(ack_fd: Optional[int] = None) -> None:
     _ack(ack_fd, owned)
     if not owned:
         return  # a live daemon already serves this key: theirs wins
+    _apply_process_limits()
     try:
         _serve_locked()
     finally:
