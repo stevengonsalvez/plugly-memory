@@ -73,18 +73,26 @@ def read_text(path: Path) -> str | None:
         return None
 
 
-def parse(text: str | None) -> dict[str, Any]:
-    """Frontmatter of `text`; {} when absent, unreadable or unparseable."""
+IDENTITY_KEYS = ("uid", "id", "content_hash", "status", "superseded_by")
+
+
+def identity(text: str | None) -> dict[str, str]:
+    """The identity and lifecycle keys of a note, read by the one frontmatter reader
+    (okf.read_keys, the same code the plugin uses); {} when the note cannot be read with certainty."""
     if text is None:
         return {}
     try:
-        return okf.parse_note(text)[0]
+        return okf.read_keys(text, *IDENTITY_KEYS)
     except ValueError:
         return {}
 
 
-def frontmatter_of(path: Path) -> dict[str, Any]:
-    return parse(read_text(path))
+def identity_of(path: Path) -> dict[str, str]:
+    """Like identity() for a file; ValueError when the file or its keys cannot be read."""
+    text = read_text(path)
+    if text is None:
+        raise ValueError(f"{path.name} cannot be read")
+    return okf.read_keys(text, *IDENTITY_KEYS)
 
 
 def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
@@ -95,14 +103,14 @@ def iter_notes(docs_dir: Path) -> Iterator[tuple[Path, str]]:
             yield path, text
 
 
-def is_tombstoned(fm: dict[str, Any]) -> bool:
-    return okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
+def is_tombstoned(keys: dict[str, str]) -> bool:
+    return okf.is_tombstone(keys.get("status"), keys.get("superseded_by"))
 
 
 def find_by_uid(docs_dir: Path, uid: str) -> Path | None:
     """The note carrying exactly this `uid`; None when there is none."""
     for path, text in iter_notes(docs_dir):
-        if uid in text and parse(text).get("uid") == uid:
+        if uid in text and identity(text).get("uid") == uid:
             return path
     return None
 
@@ -111,7 +119,7 @@ def find_by_id(docs_dir: Path, note_id: str) -> list[Path]:
     """Every note whose frontmatter `id` is `note_id`, live or not. Never follows `superseded_by`."""
     found = []
     for path, text in iter_notes(docs_dir):
-        if note_id in text and str(parse(text).get("id") or "") == note_id:
+        if note_id in text and identity(text).get("id") == note_id:
             found.append(path)
     return found
 

@@ -42,6 +42,7 @@ from reflect_kb.okf_profile import (  # noqa: F401  (re-exported API)
     okf_additions,
     okf_problems,
     okf_warnings,
+    read_top_level_keys as read_keys,
     render_frontmatter,
     strict_iso8601,
     title_slug,

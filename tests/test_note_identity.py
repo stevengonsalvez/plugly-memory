@@ -869,3 +869,16 @@ def test_the_same_text_in_two_notes_is_refused_even_with_force(kb, tmp_path):
 
 def test_the_lookup_helpers_never_follow_a_chain():
     assert not hasattr(note_identity, "follow_to_live") and not hasattr(note_identity, "find_note")
+
+
+def test_a_note_whose_keys_cannot_be_read_is_never_overwritten_from_elsewhere(kb, tmp_path):
+    uid = okf.new_uid()
+    note = kb / "documents" / "odd.md"
+    note.write_text("---\ntitle: Odd\nuid: " + uid + "\nstatus: stable\nstatus: retired\n---\n\nv1\n")
+    before = note.read_bytes()
+    src = tmp_path / "src.md"
+    src.write_text(_note("Odd", "v2", uid=uid))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 2 and note.read_bytes() == before     # a guessed tombstone could revive it

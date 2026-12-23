@@ -398,7 +398,7 @@ def _paths_by_content_hash(docs_dir: Path) -> dict[str, Path]:
     for path, text in note_identity.iter_notes(docs_dir):
         if "content_hash" not in text:
             continue
-        value = note_identity.parse(text).get("content_hash")
+        value = note_identity.identity(text).get("content_hash")
         if isinstance(value, str) and value:
             found.setdefault(value, path)
     return found

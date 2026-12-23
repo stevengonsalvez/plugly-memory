@@ -257,6 +257,81 @@ def note_stem(title: str, uid: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _frontmatter_lines(text: str) -> tuple[list[str], int]:
+    """(lines, index of the closing fence); ValueError when there is no closed frontmatter block."""
+    lines = text.split("\n")
+    if not lines or not re.match(r"^---\s*(?:#.*)?$", lines[0].rstrip()):
+        raise ValueError("note has no frontmatter block")
+    end = next((i for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") == "---"), None)
+    if end is None:
+        raise ValueError("frontmatter is not closed")
+    return lines, end
+
+
+def _key_line(fm: list[str], key: str) -> "tuple[int, re.Match] | None":
+    """The one line that sets top-level `key` (ValueError when several or a value spans lines)."""
+    head = re.compile(rf"""^(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')\s*:(\s|$)""")
+    hits = [i for i, line in enumerate(fm) if head.match(line)]
+    if len(hits) > 1:
+        raise ValueError(f"duplicate frontmatter key {key!r}")
+    if hits and hits[0] + 1 < len(fm) and fm[hits[0] + 1][:1] in (" ", "\t", "-"):
+        raise ValueError(f"frontmatter key {key!r} spans several lines")
+    return (hits[0], head.match(fm[hits[0]])) if hits else None
+
+
+def _plain_scalar(raw: str, key: str) -> str:
+    """The value of one single-line scalar ('' for null, ~ or nothing); ValueError for anything else."""
+    value = raw.strip()
+    if not value or value in ("null", "~"):
+        return ""
+    if value[0] in "\"'":
+        quote, i = value[0], 1
+        while i < len(value):
+            if quote == '"' and value[i] == "\\":
+                i += 2
+                continue
+            if value[i] == quote:
+                if quote == "'" and value[i + 1 : i + 2] == "'":
+                    i += 2
+                    continue
+                break
+            i += 1
+        else:
+            raise ValueError(f"frontmatter key {key!r} has an unterminated quote")
+        rest = value[i + 1 :].strip()
+        if rest and not rest.startswith("#"):
+            raise ValueError(f"frontmatter key {key!r} is not a single scalar")
+        inner = value[1:i]
+        if quote == "'":
+            return inner.replace("''", "'")
+        try:
+            return json.loads('"' + inner + '"')
+        except ValueError as exc:
+            raise ValueError(f"frontmatter key {key!r} has an escape that is not read here") from exc
+    if value[0] in "|>[{&*!%@`":
+        raise ValueError(f"frontmatter key {key!r} is not a plain single-line scalar")
+    return value.split(" #", 1)[0].rstrip()
+
+
+def read_top_level_keys(text: str, *keys: str) -> dict[str, str]:
+    """Single-line scalar values of top-level frontmatter `keys` (absent keys are left out, '' for null).
+
+    The one reader of lifecycle keys (`uid`, `id`, `status`, `superseded_by`, ...) for the engine and the
+    plugin alike, built on the same key-line rule as set_top_level_keys. It raises ValueError for a note
+    it cannot read with certainty (no or unclosed frontmatter, a duplicated key, a block, flow or
+    multi-line value), so a caller keeps its work pending instead of guessing.
+    """
+    lines, end = _frontmatter_lines(text)
+    fm = [line.rstrip("\r") for line in lines[1:end]]
+    out: dict[str, str] = {}
+    for key in keys:
+        hit = _key_line(fm, key)
+        if hit is not None:
+            i, head = hit
+            out[key] = _plain_scalar(fm[i][head.end() :], key)
+    return out
+
+
 def set_top_level_keys(text: str, updates: Mapping[str, Any]) -> str:
     """Set single-line top-level frontmatter keys, touching no other line.
 
@@ -264,24 +339,14 @@ def set_top_level_keys(text: str, updates: Mapping[str, Any]) -> str:
     duplicated, or a key's value spans several lines (never guess at those).
     `uid` lands right after `type` so it reads first.
     """
-    lines = text.split("\n")
-    if not lines or not re.match(r"^---\s*(?:#.*)?$", lines[0].rstrip()):
-        raise ValueError("note has no frontmatter block")
-    end = next((i for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") == "---"), None)
-    if end is None:
-        raise ValueError("frontmatter is not closed")
+    lines, end = _frontmatter_lines(text)
     eol = "\r" if lines[0].endswith("\r") else ""
     fm = lines[1:end]
     for key, value in updates.items():
-        head = re.compile(rf"""^(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')\s*:(\s|$)""")
-        hits = [i for i, line in enumerate(fm) if head.match(line)]
-        if len(hits) > 1:
-            raise ValueError(f"duplicate frontmatter key {key!r}")
+        hit = _key_line(fm, key)
         new = f"{key}: {yaml_value(value)}{eol}"
-        if hits:
-            i = hits[0]
-            if i + 1 < len(fm) and fm[i + 1][:1] in (" ", "\t", "-"):
-                raise ValueError(f"frontmatter key {key!r} spans several lines")
+        if hit is not None:
+            i = hit[0]
             fm[i] = new
         elif key == "uid":
             at = next((i + 1 for i, line in enumerate(fm) if re.match(r"^type\s*:", line)), 0)

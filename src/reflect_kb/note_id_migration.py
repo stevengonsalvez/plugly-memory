@@ -128,7 +128,8 @@ def _load(path: Path, text: str) -> _Note | None:
         return None
     stamp = _epoch(fm.get("updated")) or _epoch(fm.get("created")) or _epoch(fm.get("captured_at"))
     st = path.stat()
-    uid = fm.get("uid")
+    keys = note_identity.identity(text)
+    uid = keys.get("uid")
     had = okf.is_uid(uid)
     return _Note(
         path=path, text=text, fm=fm, body=body.strip(),
@@ -136,8 +137,7 @@ def _load(path: Path, text: str) -> _Note | None:
         had_uid=had,
         title=str(fm.get("title") or fm.get("name") or path.stem),
         mtime_ns=st.st_mtime_ns,
-        live=not okf.is_tombstone(fm.get("status"), fm.get("superseded_by"))
-        and str(fm.get("status") or "").strip().lower() not in _NOT_LIVE,
+        live=not note_identity.is_tombstoned(keys) and keys.get("status", "").strip().lower() not in _NOT_LIVE,
     )
 
 

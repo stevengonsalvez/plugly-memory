@@ -121,6 +121,18 @@ def generate_document_id(title: str, body: str = "") -> str:
     return f"{slug}-{hash_suffix}"
 
 
+def _existing_keys(note: Path, how: str) -> dict[str, str]:
+    """The identity keys of the note about to be overwritten. A note whose keys cannot be read with
+    certainty is never overwritten from elsewhere (its tombstone would be a guess)."""
+    try:
+        return note_identity.identity_of(note)
+    except ValueError as exc:
+        if how == "self":
+            return {}
+        console.print(f"[red]Error: {note.name} cannot be read safely ({exc}); fix it by hand first.[/red]")
+        sys.exit(2)
+
+
 def _refuse_ambiguous(what: str, matches: list[Path]) -> None:
     console.print(
         f"[red]Error: {len(matches)} notes already carry this {what}; the add is refused, --force does not "
@@ -168,7 +180,7 @@ def _resolve_note_target(
             if same:
                 existing, how = same[0], "text"
     if existing is not None:
-        kept = note_identity.frontmatter_of(existing).get("uid")
+        kept = _existing_keys(existing, how).get("uid")
         return (kept if okf.is_uid(kept) else (src_uid or okf.new_uid())), existing, how
 
     uid = src_uid or okf.new_uid()
@@ -252,7 +264,7 @@ def _stored_text(
     `add --restore` was given.
     """
     stored = raw
-    old = note_identity.frontmatter_of(dest) if how != "new" else {}
+    old = _existing_keys(dest, how) if how != "new" else {}
     kept = {} if restore or not okf.is_tombstone(old.get("status"), old.get("superseded_by")) else {
         k: old[k] for k in ("status", "superseded_by") if old.get(k) not in (None, "")}
     try:
