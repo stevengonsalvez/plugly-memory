@@ -77,6 +77,7 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
         "REFLECT_PROVIDERS": (["discovery", "enabled_providers"], list),
         "REFLECT_STALENESS_DAYS": (["discovery", "staleness_days"], int),
         "REFLECT_LOG_LEVEL": (["telemetry", "log_level"], str),
+        "REFLECT_SYNC_EXCLUDE_PROJECTS": (["sync", "exclude_projects"], list),
         "REFLECT_RETENTION_DAYS": (["policies", "retention_days"], int),
         "REFLECT_AUTO_APPROVE": (["policies", "auto_approve_threshold"], float),
         # R2: cross-encoder rerank knobs (recall.py reads the matching
@@ -229,6 +230,10 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     "telemetry": {
         "enabled": True,
         "log_level": "info",
+    },
+    # Projects whose notes never leave this machine (outbound privacy gate).
+    "sync": {
+        "exclude_projects": [],
     },
 }
 

@@ -97,3 +97,8 @@ dedup_threshold = 0.97
 [telemetry]
 enabled = true
 log_level = "info"
+
+[sync]
+# Projects whose notes never leave this machine (outbound privacy gate,
+# `reflect sync check`). A note is also held back by `visibility: local`.
+exclude_projects = []
