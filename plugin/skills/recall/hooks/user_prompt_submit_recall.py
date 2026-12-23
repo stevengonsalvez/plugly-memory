@@ -57,6 +57,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -106,6 +107,28 @@ try:
     import okf_profile
 except ImportError:
     okf_profile = None  # type: ignore[assignment]
+
+
+def _create_whole(path: Path, text: str) -> None:
+    """Create a new note that appears whole or not at all and never replaces a file (FileExistsError):
+    write and sync a temp file beside it, then publish it with a hard link.
+    shortcut: without hard links it falls back to an exclusive create, which a kill can leave half written."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise
+        except OSError:
+            with open(path, "x", encoding="utf-8") as direct:
+                direct.write(text)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 def _new_uid() -> str:
@@ -499,8 +522,7 @@ def maybe_capture_minilearning(session_id: str, prompt: str) -> bool:
             "session_id": session_id,
             "captured_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }, body)
-        with open(path, "x", encoding="utf-8") as fh:   # exclusive: never over another note
-            fh.write(frontmatter + "\n" + body)
+        _create_whole(path, frontmatter + "\n" + body)   # whole or absent, never over another note
         forensics_log(_HOOK_NAME, f"mini-learning captured: {slug}")
     except Exception:
         return False
@@ -590,8 +612,7 @@ def maybe_capture_permission_reply(session_id: str, prompt: str) -> bool:
             "session_id": session_id,
             "captured_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         }, body)
-        with open(path, "x", encoding="utf-8") as fh:   # exclusive: never over another note
-            fh.write(frontmatter + "\n" + body)
+        _create_whole(path, frontmatter + "\n" + body)   # whole or absent, never over another note
         forensics_log(_HOOK_NAME, f"permission-pattern captured: {slug} ({decision})")
     except Exception:
         return False

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -27,9 +28,14 @@ class KbBusy(RuntimeError):
     """Another writer holds the KB write lock."""
 
 
+def lock_path(docs_dir: Path) -> Path:
+    """The lock belongs to the resolved folder, so a symlinked documents/ and its target share it."""
+    return Path(docs_dir).resolve().parent / LOCK_NAME
+
+
 def acquire_kb_write_lock(docs_dir: Path, wait_s: float):
     """The open, locked handle (release with release_kb_write_lock); KbBusy after `wait_s`."""
-    handle = open(Path(docs_dir).parent / LOCK_NAME, "a+")
+    handle = open(lock_path(docs_dir), "a+")
     deadline = time.monotonic() + wait_s
     while True:
         try:
@@ -160,23 +166,54 @@ def find_same_text(docs_dir: Path, title: str, body: str) -> list[Path]:
     return found
 
 
+def _temp_beside(path: Path):
+    """A new, randomly named, exclusively created temp file beside `path`: (open handle, name).
+    Never an existing name and never through a link."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    return os.fdopen(fd, "wb"), name
+
+
+def _unlink_quietly(name: str) -> None:
+    if os.path.lexists(name):
+        os.unlink(name)
+
+
 def create_note(path: Path, data: bytes) -> None:
-    """Create a new note; FileExistsError when the name is taken (never overwrites)."""
-    with open(path, "xb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
+    """Create a new note that appears whole or not at all; FileExistsError when the name is taken.
+
+    The text is written and synced to a temp file beside it, then published with a hard link,
+    which never replaces an existing file. A kill leaves at most a hidden temp file.
+    shortcut: a filesystem without hard links falls back to an exclusive create, which a kill
+    can leave half written; upgrade when such a KB location matters.
+    """
+    fh, tmp = _temp_beside(path)
+    try:
+        with fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise
+        except OSError:
+            with open(path, "xb") as direct:
+                direct.write(data)
+                direct.flush()
+                os.fsync(direct.fileno())
+    finally:
+        _unlink_quietly(tmp)
 
 
 def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None) -> None:
-    """Replace a note atomically (temp file beside it), keeping its mode.
+    """Replace a note atomically (new random temp file beside it), keeping its mode.
 
     `mtime_ns` is set on the temp file before the swap, so a kill never leaves the new
     text with a new mtime.
     """
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fh, tmp = _temp_beside(path)
     try:
-        with open(tmp, "wb") as fh:
+        with fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
@@ -186,5 +223,4 @@ def write_note(path: Path, data: bytes, *, mtime_ns: int | None = None) -> None:
             os.utime(tmp, ns=(mtime_ns, mtime_ns))
         os.replace(tmp, path)
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        _unlink_quietly(tmp)
