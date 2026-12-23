@@ -46,7 +46,7 @@ Overrides:
 | `REFLECT_LEARNINGS_DIR` | Directory the mini-learning and permission hooks write to (default `~/.learnings/documents`). Hooks get it from the Claude settings `env`; a CLI shell may not have it, so the hooks and `plugly-memory` can point at different directories. Set it in both places, or leave it unset. |
 
 :::note
-`plugly-memory init` creates `documents/` and `nano_graphrag_cache/`, runs `git init`, and writes `.gitignore` with `.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`, `.notes-write.lock` (the write lock beside `documents/`), and the rest of the never-shared files listed under [What leaves the machine](#what-leaves-the-machine) (an existing KB's `.gitignore` is not rewritten, add the lines by hand). Notes are meant to be committed; the index is not.
+`plugly-memory init` creates `documents/` and `nano_graphrag_cache/`, runs `git init`, and writes an allow-first `.gitignore` that keeps everything except notes and sidecars out of git (the index, the DB, the `.notes-write.lock` write lock, raw originals and the rest), described under [What leaves the machine](#what-leaves-the-machine). An existing KB's `.gitignore` is not rewritten; add the lines by hand. Notes are meant to be committed; the index is not.
 :::
 
 ## Ids and file names
@@ -313,18 +313,20 @@ Notes for each:
 
 ## What leaves the machine
 
-Nothing is synced yet. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note.
+Nothing is synced yet. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note. A sync step must commit the gate's text only, never the local file.
 
 | Class | Rule |
 |---|---|
 | Shared | Note markdown under `documents/` (top level and non-local subfolders) and the `.entities.yaml` sidecar of a shared note. Tombstoned notes (`status`, `superseded_by`) are shared like any note. |
-| Never shared | `reflect.db` and other databases, signals and history (`*.jsonl`, `*.history.yaml`), indexes and caches (`nano_graphrag_cache*`, `.venv`), locks, logs, `review-queue/`, `archived/`, `.forgotten/`, `.memory-ingest-log.yaml`, `shards/`, hidden files under `documents/`, and all of `documents/memories/` (raw originals stay on the machine). Anything else is also not shared. |
-| Held back whole | `visibility: local` in frontmatter; a `project` or `project_id` (or first subfolder of `documents/`) listed in `sync.exclude_projects`; a secret hit; frontmatter that cannot be parsed, or a note without frontmatter; an unreadable file or a symlink. A sidecar is held with its note. |
-| Changed in the shared copy | `<private>...</private>` spans removed; `source_path` made project-relative, or dropped when outside any project; `session_id` replaced by a 12-character hash (also in `provenance` and `sources`); the user's home prefix written as `~` anywhere in the text. |
+| Never shared | `reflect.db` and other databases, signals and history (`*.jsonl`, `*.history.yaml`), indexes and caches (`nano_graphrag_cache*`, `.venv`), locks, logs, `review-queue/`, `archived/`, `.forgotten/`, `.memory-ingest-log.yaml`, `shards/`, hidden files under `documents/`, and all of `documents/memories/` (raw originals stay on the machine). Anything else is also not shared. Folder names compare without regard to case. |
+| Held back whole | Any `visibility` other than absent, `shared` or `public` (`local` is `visibility_local`; `[local]`, `private`, `local-only` are `visibility_unknown`; the key matches in any case). A `project` or `project_id` (a string, a list, or a path: any entry or path folder), or any folder under `documents/` on the note's path, listed in `sync.exclude_projects`. A secret hit. No secret scanner. Frontmatter that cannot be parsed, or a note without frontmatter. A file that is unreadable, over 2 MiB (`too_large`), a symlink, or reached through a symlinked folder or a `..` path. A sidecar is held with its note, and also when its note had a private span stripped (the entities may come from that span). |
+| Changed in the shared copy | `<private>...</private>` spans removed; `source_path` made project-relative, or dropped when no folder on it is named like the note's `project`; `session_id` replaced by a 12-character hash (also in `provenance` and `sources`); the home prefix, `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` written as `~`. Paths are changed by string rules only; the disk is not probed. |
 
-A secret hit never redacts and shares. It holds the whole note, with a reason, on three checks run on the shared text: the `scrub_secrets` patterns, the issue sanitizer's secret patterns, and `gitleaks` on the single note when the binary is on `PATH` (no network; a gitleaks failure also holds the note).
+A secret hit never redacts and shares: it holds the whole note, with a reason. Both the local text and the shared text are checked: the `scrub_secrets` patterns, the issue sanitizer's secret patterns (`secret:<kind>`), any `-----BEGIN ... PRIVATE KEY` line even with no END (`secret:private_key_block`), a `scheme://user:pass@host` URL (`secret:url_credentials`), a `password`, `passwd` or `pwd` assignment with any value (`secret:password_assignment`), and `gitleaks` run on stdin when the binary is on `PATH` (`secret:gitleaks`; a failed run is `scan_error:gitleaks`). A secret inside a `<private>` span therefore also holds the note.
 
-Reasons `sync check` reports: `visibility_local`, `excluded_project`, `secret:<kind>`, `secret:gitleaks`, `scan_error:gitleaks`, `frontmatter_unparseable`, `frontmatter_broken_by_strip`, `no_frontmatter`, `unreadable`, `symlink`, `orphan_sidecar`, `note_held`.
+Without `gitleaks` only the built-in patterns run, which miss real secrets, so every note is held as `no_scanner`. Set `sync.allow_without_gitleaks = true` to accept the built-in patterns alone.
+
+Reasons `sync check` reports: `visibility_local`, `visibility_unknown`, `excluded_project`, `secret:<kind>`, `secret:gitleaks`, `scan_error:gitleaks`, `no_scanner`, `frontmatter_unparseable`, `frontmatter_broken_by_strip`, `no_frontmatter`, `unreadable`, `too_large`, `symlink`, `orphan_sidecar`, `note_held`, `private_note_sidecar`.
 
 Setting the keys:
 
@@ -334,16 +336,16 @@ visibility: local
 ```
 
 ```toml
-# ~/.reflect/reflect.toml (or ./.reflect.toml): no note of these projects is shared
+# ~/.reflect/reflect.toml and/or ./.reflect.toml: no note of these projects is shared
 [sync]
 exclude_projects = ["acme"]
 ```
 
-`REFLECT_SYNC_EXCLUDE_PROJECTS` (comma-separated) overrides the file.
+Exclusions are the union of every layer (the plugin default, `~/.reflect/reflect.toml`, `./.reflect.toml`, `REFLECT_SYNC_EXCLUDE_PROJECTS`, comma-separated): a layer can add, never remove. If any layer cannot be parsed, or `exclude_projects` is not a list of strings, `sync check` exits 2 and the gate refuses to run.
 
-:::caution
-The shared copy differs from the local note (paths, private spans). A sync step must treat the gate's text as the shared form and never write it back over the local note.
-:::
+The KB `.gitignore` that `plugly-memory init` writes for a new KB is allow-first: it ignores everything except `.gitignore`, notes and sidecars (and keeps `documents/memories/`, hidden entries, `archived/` and `review-queue/` ignored). It is a second net, not the gate.
+
+Known limits: the session hash is unsalted sha256 cut to 12 hex characters, so anyone who holds the local transcript names can link a hash to a session. Host names, account names and ids written in the body of a note pass through unchanged. The shared copy differs from the local note (paths, private spans), so it must never be written back over the local note.
 
 ## Reading the KB without plugly-memory
 

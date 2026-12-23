@@ -163,7 +163,8 @@ Calibrated per-arm out-of-domain floors (`plugly-memory calibrate-thresholds`). 
 
 | Key | Type | Default | Status | Effect |
 |---|---|---|---|---|
-| `exclude_projects` | list of string | `[]` | live | Projects whose notes the outbound gate holds back (`plugly-memory sync check`). Matches a note's `project` or `project_id`, or its first subfolder under `documents/`, case-insensitively. Env `REFLECT_SYNC_EXCLUDE_PROJECTS`. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine). |
+| `exclude_projects` | list of string | `[]` | live | Projects whose notes the outbound gate holds back (`plugly-memory sync check`). Matches, case-insensitively, a note's `project` or `project_id` (string, list or path), or any folder under `documents/` on its path. The union of every layer: a project layer cannot remove a user entry. A non-list value or an unparseable layer stops `sync check`. Env `REFLECT_SYNC_EXCLUDE_PROJECTS` adds to it. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine). |
+| `allow_without_gitleaks` | bool | `false` | live | Without `gitleaks` on `PATH` the gate holds every note (`no_scanner`). `true` accepts the built-in secret patterns alone. The last layer that sets it wins. |
 
 ### Tables read by code but not in the shipped file
 
@@ -200,7 +201,7 @@ Plugin-side only. These overwrite the matching `reflect.toml` key after all file
 | `REFLECT_PROVIDERS` | comma list | `discovery.enabled_providers` |
 | `REFLECT_STALENESS_DAYS` | int | `discovery.staleness_days` (reserved) |
 | `REFLECT_LOG_LEVEL` | string | `telemetry.log_level` (reserved) |
-| `REFLECT_SYNC_EXCLUDE_PROJECTS` | comma list | `sync.exclude_projects` |
+| `REFLECT_SYNC_EXCLUDE_PROJECTS` | comma list | adds to `sync.exclude_projects` |
 | `REFLECT_RETENTION_DAYS` | int | `policies.retention_days` (reserved) |
 | `REFLECT_AUTO_APPROVE` | float | `policies.auto_approve_threshold` (reserved) |
 | `REFLECT_RECALL_CE_ENABLED` | bool | `recall.cross_encoder.enabled` (reserved) |

@@ -342,16 +342,16 @@ plugly-memory issues run --repo myorg/myrepo --limit 10 --map 'AcmeCorp=<company
 
 ### `plugly-memory sync check`
 
-Reports what would leave this machine and what the outbound gate holds back. Nothing is synced yet. **Read-only**: it writes nothing under the KB (it does not even create `documents/`) and uses no network. It prints counts only, never titles, paths or project names. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine) for the rules.
+Reports what would leave this machine and what the outbound gate holds back. Nothing is synced yet. **Read-only**: it writes nothing under the KB (it does not even create `documents/`) and uses no network. When `gitleaks` is not on `PATH`, every note is held as `no_scanner` unless `sync.allow_without_gitleaks = true`. It prints counts only, never titles, paths or project names. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine) for the rules.
 
 | Flag | Default | Effect |
 |---|---|---|
 | `--kb DIR` | the live KB | KB home, the directory that holds `documents/`. Point it at a copy. |
 | `--json` | off | Machine output: `notes` and `sidecars` (`total`, `share`, `held`, `held_by_reason`, `private_spans_stripped`, `paths_rewritten`, the last two among notes that would be shared), `never_shared` (files by class), `gitleaks` (`used` or `absent`), `excluded_projects` (a count). |
 
-`sync.exclude_projects` comes from `reflect.toml` (`~/.reflect/reflect.toml`, `./.reflect.toml`) or `REFLECT_SYNC_EXCLUDE_PROJECTS`. With `gitleaks` on `PATH` it runs once per note (about 0.4 s each), so a KB of a thousand files takes several minutes.
+`sync.exclude_projects` is the union of every `reflect.toml` layer (`~/.reflect/reflect.toml`, `./.reflect.toml`) and `REFLECT_SYNC_EXCLUDE_PROJECTS`. With `gitleaks` on `PATH` it runs once per note on stdin (about 0.4 s each), so a KB of a thousand files takes several minutes.
 
-Exit codes: **0** done, **2** no `documents/` under the KB.
+Exit codes: **0** done, **2** no `documents/` under the KB, or a sync config layer that cannot be parsed or has a wrong type (nothing is reported as shareable).
 
 ```bash
 plugly-memory sync check --kb ./copy-of-kb --json
@@ -366,7 +366,7 @@ Read by the CLI itself. Drain and hook variables (`REFLECT_DRAIN_*`, `REFLECT_DI
 | `GLOBAL_LEARNINGS_PATH` | `~/.learnings` | KB root for every command and `serve`. |
 | `REFLECT_STATE_DIR` | `~/.reflect` | `errors`, `fleet`, `issues`, rerank model cache, `reflect.toml` lookup. |
 | `REFLECT_CONFIG` | unset | Explicit `reflect.toml` path. |
-| `REFLECT_SYNC_EXCLUDE_PROJECTS` | unset | Comma-separated projects `sync check` holds back (`sync.exclude_projects`). |
+| `REFLECT_SYNC_EXCLUDE_PROJECTS` | unset | Comma-separated projects `sync check` holds back; added to the config layers. |
 | `REFLECT_EMBED_MODEL` | `all-mpnet-base-v2` | Embedding model for indexing and `embed`. Changing it requires `plugly-memory reindex --force`. |
 | `REFLECT_CE_MODEL` | `ms-marco-MiniLM-L-6-v2` | Default cross-encoder for `rerank`. |
 | `REFLECT_NO_DAEMON` | unset | `1` skips the persistent model daemon and always loads models in-process. |
