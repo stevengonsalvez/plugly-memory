@@ -129,6 +129,11 @@ def _legacy_glued_split(text: str) -> tuple[dict, str] | None:
     return (data, parts[2]) if isinstance(data, dict) else None
 
 
+def has_closing_fence(text: str) -> bool:
+    """True only when the block is closed by a line that is exactly `---` (no legacy glued fence)."""
+    return _closing_delimiter(text.split("\n")) is not None
+
+
 def has_frontmatter(text: str) -> bool:
     """True when `text` opens with a `---` fence and its block can be located."""
     lines = text.split("\n")
