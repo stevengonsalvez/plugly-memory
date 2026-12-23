@@ -67,5 +67,6 @@ def stats_command(minutes: int, as_json: bool):
         + f", {summary['cache_entries']} entries"
     )
     click.echo(f"cpu: {summary['daemon_cpu_s']} s ({summary['daemon_cpu_pct']}% of one core)")
-    click.echo(f"peak rss: {summary['rss_kb']} kB")
+    rss = summary["rss_kb"]
+    click.echo(f"peak rss: {rss} kB" if rss is not None else "peak rss: n/a")
     click.echo(f"notices skipped: {sum(summary['notices_skipped'].values())} {summary['notices_skipped']}")

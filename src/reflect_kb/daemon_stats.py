@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -34,6 +35,8 @@ class DaemonStats:
         self._started = clock()
         self._last_cpu = cpu()
         self._last_flush = 0.0
+        self._dirty = False
+        self._mu = threading.Lock()  # the watchdog flushes while a request records
         self._minutes: dict[int, dict[str, Any]] = {}
 
     def _bucket(self, now: float) -> dict[str, Any]:
@@ -48,23 +51,27 @@ class DaemonStats:
 
     def record(self, op: str, caller: str, texts: int, chars: int, hits: int, misses: int) -> None:
         now = self._clock()
-        b = self._bucket(now)
-        key = f"{op}:{caller}"
-        b["calls"][key] = b["calls"].get(key, 0) + 1
-        b["texts"] += texts
-        b["chars"] += chars
-        b["hits"] += hits
-        b["misses"] += misses
-        cpu = self._cpu()
-        b["cpu_s"] = round(b["cpu_s"] + (cpu - self._last_cpu), 3)
-        self._last_cpu = cpu
+        with self._mu:
+            b = self._bucket(now)
+            key = f"{op}:{caller}"
+            b["calls"][key] = b["calls"].get(key, 0) + 1
+            b["texts"] += texts
+            b["chars"] += chars
+            b["hits"] += hits
+            b["misses"] += misses
+            cpu = self._cpu()
+            b["cpu_s"] += cpu - self._last_cpu  # rounded only when shown: tiny deltas must add up
+            self._last_cpu = cpu
+            self._dirty = True
 
     def snapshot(self, extra: Optional[dict] = None) -> dict[str, Any]:
+        with self._mu:
+            minutes = [dict(self._minutes[m], calls=dict(self._minutes[m]["calls"])) for m in sorted(self._minutes)]
         return {
             "pid": os.getpid(),
             "started": int(self._started),
             "updated": int(self._clock()),
-            "minutes": [self._minutes[m] for m in sorted(self._minutes)],
+            "minutes": minutes,
             **(extra or {}),
         }
 
@@ -72,9 +79,10 @@ class DaemonStats:
         self, now: Optional[float] = None, extra: Optional[dict] = None, force: bool = False
     ) -> None:
         now = self._clock() if now is None else now
-        if self.path is None or (not force and now - self._last_flush < _FLUSH_EVERY_S):
+        if self.path is None or (not force and (not self._dirty or now - self._last_flush < _FLUSH_EVERY_S)):
             return
         self._last_flush = now
+        self._dirty = False
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -109,7 +117,7 @@ def summarize(data: dict[str, Any], minutes: int, now: Optional[float] = None) -
     """Totals over the last `minutes` minutes of a stats snapshot."""
     now = time.time() if now is None else now
     window = max(1, minutes)
-    cutoff = now - window * 60
+    cutoff = int((now - window * 60) // 60) * 60  # whole buckets: the one holding the cutoff counts
     calls: dict[str, int] = {}
     tot = {"texts": 0, "chars": 0, "hits": 0, "misses": 0, "cpu_s": 0.0}
     for b in data.get("minutes", []):

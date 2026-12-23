@@ -92,7 +92,6 @@ import hashlib
 import json
 import math
 import os
-import resource
 import select
 import socket
 import stat
@@ -732,9 +731,11 @@ class _Server:
     def flush_stats(self, force: bool = False) -> None:
         """Best effort: a counter flush must never break a request or skip exit cleanup."""
         try:
-            self.stats.flush_if_due(
-                extra={"peak_rss_kb": _peak_rss_kb(), "cache_entries": len(self.cache)}, force=force
-            )
+            extra: dict = {"cache_entries": len(self.cache)}
+            rss = _peak_rss_kb()
+            if rss is not None:
+                extra["peak_rss_kb"] = rss
+            self.stats.flush_if_due(extra=extra, force=force)
         except Exception:
             pass
 
@@ -763,7 +764,11 @@ def stats_path() -> Optional[Path]:
     return _stats_path()
 
 
-def _peak_rss_kb() -> int:
+def _peak_rss_kb() -> Optional[int]:
+    try:
+        import resource  # Unix only: Windows has none, so the peak is left out there
+    except ImportError:
+        return None
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak // 1024 if sys.platform == "darwin" else peak  # bytes on macOS, kB on Linux
 
@@ -891,6 +896,7 @@ def _watchdog(state: _Server, sp: Path, own_ino: int, idle_limit: float) -> None
     clients, but a request already admitted keeps its connection: it drains
     to its reply instead of dying under os._exit."""
     while not state.stop.wait(_WATCH_INTERVAL_S):
+        state.flush_stats()  # a burst that stops must still reach `reflect daemon stats`
         verdict = state.decide_exit(idle_limit, _is_orphan(sp, own_ino))
         if verdict == "exit":
             state.flush_stats(force=True)

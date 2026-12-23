@@ -382,3 +382,71 @@ def test_skip_count_ignores_a_non_numeric_timestamp(tmp_path):
         + json.dumps({"ts": int(_t.time()), "kind": "a"}) + "\n"
     )
     assert daemon_stats.count_skips(tmp_path, 5) == {"a": 1}
+
+
+def test_cli_loads_when_the_resource_module_is_missing():
+    """Windows has no `resource`; reflect --help must still work there."""
+    import subprocess
+
+    code = (
+        "import sys; sys.modules['resource'] = None\n"
+        "from reflect_kb.cli.learnings_cli import cli\n"
+        "cli(['--help'], standalone_mode=False)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-800:]
+    assert "Usage" in proc.stdout
+
+
+def test_peak_rss_is_left_out_when_resource_is_missing(monkeypatch, server, tmp_path):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    assert model_daemon._peak_rss_kb() is None
+    server.handle({"op": "embed", "texts": ["a"], "caller": "drain"})
+    server.flush_stats(force=True)
+    assert "peak_rss_kb" not in json.loads((tmp_path / "stats.json").read_text())
+
+
+def test_watchdog_flushes_pending_counters_without_a_new_request(monkeypatch, server, tmp_path):
+    import threading
+    import time
+
+    server.handle({"op": "embed", "texts": ["a"], "caller": "drain"})  # flushed: first write
+    server.handle({"op": "embed", "texts": ["b"], "caller": "drain"})  # inside the interval: pending
+    path = tmp_path / "stats.json"
+    assert json.loads(path.read_text())["minutes"][0]["calls"] == {"embed:drain": 1}
+    real = server.stats._clock
+    monkeypatch.setattr(server.stats, "_clock", lambda: real() + 60)  # the flush interval has passed
+    monkeypatch.setattr(model_daemon, "_WATCH_INTERVAL_S", 0.01)
+    monkeypatch.setattr(model_daemon, "_is_orphan", lambda *a: False)
+    t = threading.Thread(target=model_daemon._watchdog, args=(server, tmp_path / "s.sock", 1, 0.0), daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if json.loads(path.read_text())["minutes"][0]["calls"] == {"embed:drain": 2}:
+                break
+            time.sleep(0.02)
+        assert json.loads(path.read_text())["minutes"][0]["calls"] == {"embed:drain": 2}
+    finally:
+        server.shutdown()
+        t.join(5)
+
+
+def test_one_minute_window_includes_a_call_from_just_before_the_minute_boundary():
+    now = 1_700_000_061.0  # 1 s into a minute
+    minute = int(now // 60) * 60
+    data = {"pid": 1, "minutes": [{"t": minute - 60, "calls": {"embed:drain": 1}, "cpu_s": 0.0}]}
+    # the call came at now - 2 s, so it sits in the previous minute's bucket
+    assert daemon_stats.summarize(data, 1, now=now)["calls_total"] == 1
+    assert daemon_stats.summarize(data, 1, now=now + 120)["calls_total"] == 0  # old enough to drop
+
+
+def test_many_tiny_cpu_deltas_add_up_instead_of_rounding_to_zero():
+    cpu = [0.0]
+    stats = daemon_stats.DaemonStats(None, clock=lambda: 1_700_000_000.0, cpu=lambda: cpu[0])
+    for _ in range(1000):
+        cpu[0] += 0.0004  # a cache-hit sized request
+        stats.record("embed", "prompt_hook", 1, 10, 1, 0)
+    out = daemon_stats.summarize(stats.snapshot(), 5, now=1_700_000_030.0)
+    assert out["daemon_cpu_s"] == pytest.approx(0.4, abs=0.05)
+    assert out["daemon_cpu_pct"] > 0
