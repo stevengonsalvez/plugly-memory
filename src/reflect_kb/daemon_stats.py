@@ -68,9 +68,11 @@ class DaemonStats:
             **(extra or {}),
         }
 
-    def flush_if_due(self, now: Optional[float] = None, extra: Optional[dict] = None) -> None:
+    def flush_if_due(
+        self, now: Optional[float] = None, extra: Optional[dict] = None, force: bool = False
+    ) -> None:
         now = self._clock() if now is None else now
-        if self.path is None or now - self._last_flush < _FLUSH_EVERY_S:
+        if self.path is None or (not force and now - self._last_flush < _FLUSH_EVERY_S):
             return
         self._last_flush = now
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -89,6 +91,18 @@ def load_stats(path: Path) -> Optional[dict[str, Any]]:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # EPERM: exists, not ours to signal
+        return True
+    return True
 
 
 def summarize(data: dict[str, Any], minutes: int, now: Optional[float] = None) -> dict[str, Any]:
@@ -119,6 +133,7 @@ def summarize(data: dict[str, Any], minutes: int, now: Optional[float] = None) -
         "daemon_cpu_s": round(tot["cpu_s"], 1),
         "daemon_cpu_pct": round(100 * tot["cpu_s"] / (window * 60), 1),
         "pid": data.get("pid"),
+        "stale": not pid_alive(data.get("pid")),
         "rss_kb": data.get("peak_rss_kb"),
         "cache_entries": data.get("cache_entries"),
     }
@@ -133,15 +148,18 @@ def count_skips(state_dir: Path, minutes: int, now: Optional[float] = None) -> d
     now = time.time() if now is None else now
     cutoff = now - max(1, minutes) * 60
     out: dict[str, int] = {}
-    try:
-        lines = skip_log_path(state_dir).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return out
-    for raw in lines:
+    live = skip_log_path(state_dir)
+    for path in (live.with_name(live.name + ".1"), live):  # the rotated file holds the older lines
         try:
-            rec = json.loads(raw)
-        except ValueError:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
             continue
-        if rec.get("ts", 0) >= cutoff:
-            out[rec.get("kind", "?")] = out.get(rec.get("kind", "?"), 0) + 1
+        for raw in lines:
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("ts", 0) >= cutoff:
+                kind = str(rec.get("kind", "?"))
+                out[kind] = out.get(kind, 0) + 1
     return out

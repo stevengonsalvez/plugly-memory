@@ -19,6 +19,9 @@ class _Vec(list):
     def tolist(self):
         return list(self)
 
+    def copy(self):
+        return _Vec(self)
+
 
 class _FakeEmbedder:
     """Encodes each text to a vector derived from it; remembers what it was asked."""
@@ -31,9 +34,14 @@ class _FakeEmbedder:
         return [_Vec([float(len(t)), float(sum(map(ord, t)) % 97)]) for t in texts]
 
 
+@pytest.fixture(autouse=True)
+def _private_stats_file(monkeypatch, tmp_path):
+    """Never write under the real runtime dir of the user running the tests."""
+    monkeypatch.setattr(model_daemon, "_stats_path", lambda: tmp_path / "stats.json")
+
+
 @pytest.fixture()
-def server(monkeypatch, tmp_path):
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+def server():
     srv = model_daemon._Server()
     srv._embedder = _FakeEmbedder()
     return srv
@@ -85,8 +93,7 @@ def test_duplicate_texts_in_one_request_are_encoded_once(server):
     assert out["vectors"][0] == out["vectors"][1]
 
 
-def test_cache_can_be_disabled_by_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+def test_cache_can_be_disabled_by_env(monkeypatch):
     monkeypatch.setenv("REFLECT_EMBED_CACHE_SIZE", "0")
     srv = model_daemon._Server()
     srv._embedder = _FakeEmbedder()
@@ -95,8 +102,7 @@ def test_cache_can_be_disabled_by_env(monkeypatch, tmp_path):
     assert srv._embedder.batches == [["alpha"], ["alpha"]]
 
 
-def test_cache_size_and_ttl_come_from_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+def test_cache_size_and_ttl_come_from_env(monkeypatch):
     monkeypatch.setenv("REFLECT_EMBED_CACHE_SIZE", "7")
     monkeypatch.setenv("REFLECT_EMBED_CACHE_TTL", "5")
     srv = model_daemon._Server()
@@ -113,7 +119,9 @@ def test_process_limits_set_thread_env_and_lower_priority(monkeypatch):
     model_daemon._apply_process_limits()
     assert calls == [7]  # raises niceness 3 -> 10
     for name in model_daemon._THREAD_ENV:
-        assert model_daemon.os.environ[name] == "1"
+        want = "false" if name == "TOKENIZERS_PARALLELISM" else "1"
+        assert model_daemon.os.environ[name] == want
+    assert "TOKENIZERS_PARALLELISM" in model_daemon._THREAD_ENV
 
 
 def test_priority_is_left_alone_when_already_lower_or_disabled(monkeypatch):
@@ -179,11 +187,10 @@ def test_stats_count_calls_by_op_caller_and_cache(server, tmp_path):
     assert totals["cache_hit_rate"] == round(3 / 7, 3)
 
 
-def test_stats_file_is_private_and_holds_no_text(server):
+def test_stats_file_is_private_and_holds_no_text(server, tmp_path):
     server.handle({"op": "embed", "texts": ["very secret prompt text"], "caller": "prompt_hook"})
-    server.stats._last_flush = 0.0
-    server._record("embed", "prompt_hook", [], 0)
-    path = model_daemon.stats_path()
+    server.flush_stats(force=True)
+    path = tmp_path / "stats.json"
     raw = path.read_text()
     assert "secret" not in raw
     assert oct(path.stat().st_mode & 0o777) == "0o600"
@@ -193,8 +200,7 @@ def test_stats_file_is_private_and_holds_no_text(server):
 def test_daemon_stats_command_reports_calls_and_skips(server, monkeypatch, tmp_path):
     server.handle({"op": "embed", "texts": ["a", "b"], "caller": "prompt_hook"})
     server.handle({"op": "embed", "texts": ["a"], "caller": "prompt_hook"})
-    server.stats._last_flush = 0.0
-    server._record("embed", "prompt_hook", [], 0)
+    server.flush_stats(force=True)
     state = tmp_path / "state"
     monkeypatch.setenv("REFLECT_STATE_DIR", str(state))
     skips = state / "notice-skips.jsonl"
@@ -204,14 +210,113 @@ def test_daemon_stats_command_reports_calls_and_skips(server, monkeypatch, tmp_p
     skips.write_text(json.dumps({"ts": int(_t.time()), "kind": "fallback_wake", "hash": "x", "chars": 9}) + "\n")
     out = CliRunner().invoke(daemon_group, ["stats", "--json", "--minutes", "5"])
     data = json.loads(out.output)
-    assert data["calls"]["embed:prompt_hook"] == 3
+    assert data["calls"]["embed:prompt_hook"] == 2
     assert data["cache_hits"] == 1
     assert data["notices_skipped"] == {"fallback_wake": 1}
     text = CliRunner().invoke(daemon_group, ["stats"]).output
-    assert "embed:prompt_hook: 3" in text and "notices skipped: 1" in text
+    assert "embed:prompt_hook: 2" in text and "notices skipped: 1" in text
 
 
-def test_daemon_stats_command_without_a_daemon(monkeypatch, tmp_path):
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+def test_daemon_stats_command_without_a_daemon():
     out = CliRunner().invoke(daemon_group, ["stats", "--json"])
     assert json.loads(out.output) == {"available": False}
+
+
+def test_cached_vector_does_not_pin_its_batch():
+    np = pytest.importorskip("numpy")
+
+    class _NpEmbedder:
+        def encode(self, texts, normalize_embeddings=True):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    srv = model_daemon._Server()
+    srv._embedder = _NpEmbedder()
+    srv.handle({"op": "embed", "texts": ["a", "b", "c"]})
+    assert srv.cache.get("b").base is None
+
+
+@pytest.mark.parametrize("bad", ["inf", "-inf", "nan", "1e999", "abc", ""])
+def test_bad_env_values_fall_back_to_defaults(monkeypatch, bad):
+    for name in (
+        "REFLECT_EMBED_CACHE_SIZE", "REFLECT_EMBED_CACHE_TTL", "REFLECT_DAEMON_THREADS",
+        "REFLECT_DAEMON_NICE", "REFLECT_IDLE_TIMEOUT",
+    ):
+        monkeypatch.setenv(name, bad)
+    srv = model_daemon._Server()
+    assert (srv.cache.max_entries, srv.cache.ttl_s) == (4096, 3600.0)
+    assert model_daemon._daemon_threads() == 2
+    assert model_daemon._env_int("REFLECT_DAEMON_NICE", 10) == 10
+    assert model_daemon._env_float("REFLECT_IDLE_TIMEOUT", 1800.0) == 1800.0
+
+
+def test_serve_applies_process_limits_before_the_server_loads_anything(monkeypatch):
+    order = []
+    monkeypatch.setattr(model_daemon, "_DAEMON_DISABLED", False)
+    for name in model_daemon._THREAD_ENV:
+        monkeypatch.setenv(name, "unset")
+    monkeypatch.setattr(model_daemon, "_take_daemon_lock", lambda: True)
+    monkeypatch.setattr(model_daemon, "_release_daemon_lock", lambda: None)
+    monkeypatch.setattr(model_daemon, "_apply_process_limits", lambda: order.append("limits"))
+    monkeypatch.setattr(model_daemon, "_serve_locked", lambda: order.append("serve"))
+    model_daemon.serve()
+    assert order == ["limits", "serve"]
+
+
+def test_limits_run_before_torch_is_imported_by_a_model_load(monkeypatch):
+    monkeypatch.setenv("REFLECT_DAEMON_THREADS", "2")
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setattr(model_daemon.os, "nice", lambda inc: None)
+    model_daemon._apply_process_limits()
+    assert model_daemon.os.environ["OMP_NUM_THREADS"] == "2"
+    assert model_daemon.os.environ["TOKENIZERS_PARALLELISM"] == "false"
+
+
+def test_stats_are_flushed_on_demand_even_inside_the_flush_interval(server, tmp_path):
+    server.handle({"op": "embed", "texts": ["a"], "caller": "drain"})
+    server.flush_stats(force=True)
+    server.handle({"op": "embed", "texts": ["b"], "caller": "drain"})
+    server.flush_stats()  # inside the interval: nothing written
+    seen = json.loads((tmp_path / "stats.json").read_text())["minutes"][0]["calls"]
+    assert seen == {"embed:drain": 1}
+    server.flush_stats(force=True)
+    seen = json.loads((tmp_path / "stats.json").read_text())["minutes"][0]["calls"]
+    assert seen == {"embed:drain": 2}
+
+
+def test_stats_of_a_dead_daemon_are_marked_stale(server, tmp_path):
+    server.handle({"op": "embed", "texts": ["a"], "caller": "drain"})
+    snap = server.stats.snapshot()
+    assert daemon_stats.summarize(snap, 5)["stale"] is False  # this very process
+    snap["pid"] = 2**22 + 12345  # beyond pid_max on Linux defaults
+    assert daemon_stats.summarize(snap, 5)["stale"] is True
+
+
+def test_skip_count_ignores_junk_lines_and_reads_the_rotated_file(tmp_path):
+    import time as _t
+
+    now = int(_t.time())
+    live = tmp_path / "notice-skips.jsonl"
+    live.write_text("[1,2]\n\"text\"\nnot json\n" + json.dumps({"ts": now, "kind": "fallback_wake"}) + "\n")
+    (tmp_path / "notice-skips.jsonl.1").write_text(json.dumps({"ts": now - 30, "kind": "fallback_wake"}) + "\n")
+    assert daemon_stats.count_skips(tmp_path, 5) == {"fallback_wake": 2}
+
+
+def test_daemon_stop_reports_whether_a_daemon_answered(monkeypatch):
+    sent = []
+    monkeypatch.setattr(model_daemon, "_request", lambda p, t: sent.append(p) or {"ok": True, "bye": True})
+    out = CliRunner().invoke(daemon_group, ["stop"]).output
+    assert sent == [{"op": "shutdown"}] and "daemon stopped" in out
+    monkeypatch.setattr(model_daemon, "_request", lambda p, t: None)
+    assert "no daemon answered" in CliRunner().invoke(daemon_group, ["stop"]).output
+
+
+def test_stats_flush_on_idle_exit(monkeypatch, server, tmp_path):
+    """The watchdog's idle exit writes the last counters before the process ends."""
+    server.handle({"op": "embed", "texts": ["a"], "caller": "drain"})
+    monkeypatch.setattr(model_daemon.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    monkeypatch.setattr(model_daemon, "_is_orphan", lambda *a: False)
+    monkeypatch.setattr(model_daemon, "_unlink_if_owned", lambda *a: None)
+    server.last_used = model_daemon.time.monotonic() - 100
+    with pytest.raises(SystemExit):
+        model_daemon._watchdog(server, tmp_path / "s.sock", 1, idle_limit=1.0)
+    assert (tmp_path / "stats.json").exists()

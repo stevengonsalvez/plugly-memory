@@ -20,6 +20,18 @@ def daemon_group():
     """Inspect the model daemon (embed/rerank server)."""
 
 
+@daemon_group.command("stop")
+def stop_command():
+    """Ask the running daemon to exit; the next client starts one from the installed build.
+
+    Run once after an upgrade: a daemon keeps the code it started with.
+    """
+    if model_daemon._request({"op": "shutdown"}, 5.0):
+        click.echo("daemon stopped (shutdown acknowledged)")
+    else:
+        click.echo("no daemon answered")
+
+
 @daemon_group.command("stats")
 @click.option("--minutes", default=15, show_default=True, help="Window to total over.")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
@@ -35,7 +47,8 @@ def stats_command(minutes: int, as_json: bool):
     if as_json:
         click.echo(json.dumps(summary))
         return
-    click.echo(f"window: last {summary['window_minutes']} min (daemon pid {summary['pid']})")
+    state = "not running, counters are from its last run" if summary["stale"] else "running"
+    click.echo(f"window: last {summary['window_minutes']} min (daemon pid {summary['pid']}, {state})")
     click.echo(f"calls: {summary['calls_total']} ({summary['calls_per_min']}/min)")
     for key, n in summary["calls"].items():
         click.echo(f"  {key}: {n}")

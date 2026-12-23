@@ -62,7 +62,7 @@ State is per KEY, not per host: (uid, embed model, CE model, TMPDIR). The
 models are KB-independent, so one daemon serves every KB sharing that key;
 a different user, model pair or TMPDIR gets its own daemon, socket and
 locks. Requests are handled serially: warm ops are ms-scale and torch
-prefers one thread.
+prefers few threads (REFLECT_DAEMON_THREADS, default 2).
 # ponytail: serial daemon; add a thread pool only if warm latency ever matters.
 
 This module is also the single source of truth for the model names —
@@ -82,12 +82,15 @@ Env knobs:
 - ``REFLECT_EMBED_CACHE_TTL``  — embedding cache seconds (default 3600, 0 = no expiry).
 - ``REFLECT_CALLER``          — short tag a caller sets so the daemon counts its calls
   (`prompt_hook`, `session_start`, `drain` ...); read with `reflect daemon stats`.
+  The drain exports `drain`, so sessions it starts inherit it: that is drain work.
+  A daemon started before an upgrade keeps its old code: run `reflect daemon stop` once.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import resource
 import select
@@ -135,9 +138,18 @@ _CLIENT_RETRY_AT = 0.0
 
 
 def _env_float(name: str, default: float) -> float:
+    """A finite float from the env, else the default (so inf/nan never reach the daemon)."""
     try:
-        return float(getenv(name, default))
-    except ValueError:
+        value = float(getenv(name, default))
+    except (ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(_env_float(name, default))
+    except (ValueError, OverflowError):
         return default
 
 
@@ -591,7 +603,7 @@ class _Server:
         self._embedder = None
         self._reranker = None
         self.cache = EmbeddingCache(
-            int(_env_float("REFLECT_EMBED_CACHE_SIZE", 4096)),
+            _env_int("REFLECT_EMBED_CACHE_SIZE", 4096),
             _env_float("REFLECT_EMBED_CACHE_TTL", 3600.0),
         )
         self.stats = DaemonStats(_stats_path())
@@ -709,7 +721,7 @@ class _Server:
             fresh = dict(zip(missing, encoded))
             with self.mu:
                 for t, v in fresh.items():
-                    self.cache.put(t, v)
+                    self.cache.put(t, v.copy())  # a row view would pin its whole batch
         vectors = [(v if v is not None else fresh[t]).tolist() for t, v in zip(texts, found)]
         return vectors, len(texts) - len(missing)
 
@@ -717,14 +729,18 @@ class _Server:
         self.stats.record(
             op, caller, len(texts), sum(len(t) for t in texts), hits, len(texts) - hits if op == "embed" else 0
         )
+        self.flush_stats()
+
+    def flush_stats(self, force: bool = False) -> None:
         self.stats.flush_if_due(
-            extra={"peak_rss_kb": _peak_rss_kb(), "cache_entries": len(self.cache)}
+            extra={"peak_rss_kb": _peak_rss_kb(), "cache_entries": len(self.cache)}, force=force
         )
 
 
 _DAEMON_LOCK_FD = None  # held for the daemon's lifetime; kernel frees it on death
 
 _THREAD_ENV = (
+    "TOKENIZERS_PARALLELISM",
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -751,7 +767,7 @@ def _peak_rss_kb() -> int:
 
 
 def _daemon_threads() -> int:
-    return max(0, int(_env_float("REFLECT_DAEMON_THREADS", 2)))
+    return max(0, _env_int("REFLECT_DAEMON_THREADS", 2))
 
 
 def _apply_process_limits() -> None:
@@ -760,8 +776,8 @@ def _apply_process_limits() -> None:
     threads = _daemon_threads()
     if threads:
         for name in _THREAD_ENV:
-            os.environ[name] = str(threads)
-    target = int(_env_float("REFLECT_DAEMON_NICE", 10))
+            os.environ[name] = "false" if name == "TOKENIZERS_PARALLELISM" else str(threads)
+    target = _env_int("REFLECT_DAEMON_NICE", 10)
     if target > 0 and hasattr(os, "nice"):
         try:
             os.nice(max(0, target - os.getpriority(os.PRIO_PROCESS, 0)))
@@ -875,6 +891,7 @@ def _watchdog(state: _Server, sp: Path, own_ino: int, idle_limit: float) -> None
     while not state.stop.wait(_WATCH_INTERVAL_S):
         verdict = state.decide_exit(idle_limit, _is_orphan(sp, own_ino))
         if verdict == "exit":
+            state.flush_stats(force=True)
             _unlink_if_owned(sp, own_ino)
             os._exit(0)
         if verdict == "drain":
@@ -991,6 +1008,7 @@ def _serve_locked() -> None:
         # is already mid-exit, this join just waits for the process to end.
         state.shutdown()
         watchdog.join()
+        state.flush_stats(force=True)
         _unlink_if_owned(sp, own_ino)
         server_sock.close()
 
