@@ -137,20 +137,18 @@ _DAEMON_DISABLED = False
 _CLIENT_RETRY_AT = 0.0
 
 
-def _env_float(name: str, default: float) -> float:
-    """A finite float from the env, else the default (so inf/nan never reach the daemon)."""
+def _env_float(name: str, default: float, lo: float = 0.0, hi: float = 1e7) -> float:
+    """A finite float from the env clamped to [lo, hi], else the default (inf, nan and
+    junk never reach the daemon, and 1e300 cannot overflow a timeout or a syscall)."""
     try:
         value = float(getenv(name, default))
     except (ValueError, OverflowError):
         return default
-    return value if math.isfinite(value) else default
+    return min(max(value, lo), hi) if math.isfinite(value) else default
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(_env_float(name, default))
-    except (ValueError, OverflowError):
-        return default
+def _env_int(name: str, default: int, lo: int = 0, hi: int = 1_000_000) -> int:
+    return int(_env_float(name, default, lo, hi))
 
 
 def _key() -> str:
@@ -558,7 +556,7 @@ def _ensure_daemon() -> bool:
 def _daemon_call(payload: dict) -> Optional[dict]:
     if not _client_enabled():
         return None
-    timeout = _env_float("REFLECT_DAEMON_TIMEOUT", 120.0)
+    timeout = _env_float("REFLECT_DAEMON_TIMEOUT", 120.0)  # 0 = no limit on the server side
     resp = _request(payload, timeout)
     if resp is None and _ensure_daemon():
         resp = _request(payload, timeout)
@@ -732,9 +730,13 @@ class _Server:
         self.flush_stats()
 
     def flush_stats(self, force: bool = False) -> None:
-        self.stats.flush_if_due(
-            extra={"peak_rss_kb": _peak_rss_kb(), "cache_entries": len(self.cache)}, force=force
-        )
+        """Best effort: a counter flush must never break a request or skip exit cleanup."""
+        try:
+            self.stats.flush_if_due(
+                extra={"peak_rss_kb": _peak_rss_kb(), "cache_entries": len(self.cache)}, force=force
+            )
+        except Exception:
+            pass
 
 
 _DAEMON_LOCK_FD = None  # held for the daemon's lifetime; kernel frees it on death
@@ -767,7 +769,7 @@ def _peak_rss_kb() -> int:
 
 
 def _daemon_threads() -> int:
-    return max(0, _env_int("REFLECT_DAEMON_THREADS", 2))
+    return _env_int("REFLECT_DAEMON_THREADS", 2, 0, 1024)
 
 
 def _apply_process_limits() -> None:
@@ -777,11 +779,11 @@ def _apply_process_limits() -> None:
     if threads:
         for name in _THREAD_ENV:
             os.environ[name] = "false" if name == "TOKENIZERS_PARALLELISM" else str(threads)
-    target = _env_int("REFLECT_DAEMON_NICE", 10)
+    target = _env_int("REFLECT_DAEMON_NICE", 10, 0, 19)
     if target > 0 and hasattr(os, "nice"):
         try:
             os.nice(max(0, target - os.getpriority(os.PRIO_PROCESS, 0)))
-        except OSError:
+        except (OSError, OverflowError, ValueError):
             pass
 
 
@@ -799,11 +801,11 @@ def _limit_torch_threads() -> None:
     except ImportError:
         return
     _TORCH_LIMITED = True
-    torch.set_num_threads(threads)
-    try:
-        torch.set_num_interop_threads(threads)
-    except RuntimeError:  # parallel work already started in this process
-        pass
+    for setter in (torch.set_num_threads, torch.set_num_interop_threads):
+        try:
+            setter(threads)
+        except (RuntimeError, OSError, OverflowError, ValueError):  # e.g. parallel work already started
+            pass
 
 
 def _take_daemon_lock() -> bool:

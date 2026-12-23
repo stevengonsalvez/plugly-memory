@@ -40,6 +40,13 @@ def _private_stats_file(monkeypatch, tmp_path):
     monkeypatch.setattr(model_daemon, "_stats_path", lambda: tmp_path / "stats.json")
 
 
+@pytest.fixture(autouse=True)
+def _thread_env_restored(monkeypatch):
+    """_apply_process_limits writes these into os.environ; make monkeypatch undo it."""
+    for name in model_daemon._THREAD_ENV:
+        monkeypatch.setenv(name, "orig")
+
+
 @pytest.fixture()
 def server():
     srv = model_daemon._Server()
@@ -262,7 +269,7 @@ def test_serve_applies_process_limits_before_the_server_loads_anything(monkeypat
     assert order == ["limits", "serve"]
 
 
-def test_limits_run_before_torch_is_imported_by_a_model_load(monkeypatch):
+def test_process_limits_export_thread_env_before_any_model_load(monkeypatch):
     monkeypatch.setenv("REFLECT_DAEMON_THREADS", "2")
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     monkeypatch.setattr(model_daemon.os, "nice", lambda inc: None)
@@ -307,7 +314,7 @@ def test_daemon_stop_reports_whether_a_daemon_answered(monkeypatch):
     out = CliRunner().invoke(daemon_group, ["stop"]).output
     assert sent == [{"op": "shutdown"}] and "daemon stopped" in out
     monkeypatch.setattr(model_daemon, "_request", lambda p, t: None)
-    assert "no daemon answered" in CliRunner().invoke(daemon_group, ["stop"]).output
+    assert "no reply within 5s" in CliRunner().invoke(daemon_group, ["stop"]).output
 
 
 def test_stats_flush_on_idle_exit(monkeypatch, server, tmp_path):
@@ -320,3 +327,58 @@ def test_stats_flush_on_idle_exit(monkeypatch, server, tmp_path):
     with pytest.raises(SystemExit):
         model_daemon._watchdog(server, tmp_path / "s.sock", 1, idle_limit=1.0)
     assert (tmp_path / "stats.json").exists()
+
+
+@pytest.mark.parametrize("name", ["REFLECT_DAEMON_NICE", "REFLECT_DAEMON_THREADS"])
+def test_huge_finite_env_values_do_not_kill_the_daemon(monkeypatch, name):
+    monkeypatch.setenv(name, "1e300")
+    seen = {}
+
+    def fake_nice(inc):
+        if inc > 19:
+            raise OverflowError("too large")
+        seen["nice"] = inc
+
+    monkeypatch.setattr(model_daemon.os, "getpriority", lambda *_: 0)
+    monkeypatch.setattr(model_daemon.os, "nice", fake_nice)
+    model_daemon._apply_process_limits()
+    assert seen.get("nice", 19) <= 19
+    assert model_daemon._daemon_threads() <= 1024
+    torch = types.ModuleType("torch")
+    torch.set_num_threads = lambda n: (_ for _ in ()).throw(OverflowError("n")) if n > 1024 else None
+    torch.set_num_interop_threads = lambda n: (_ for _ in ()).throw(ValueError("n")) if n > 1024 else None
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(model_daemon, "_TORCH_LIMITED", False)
+    model_daemon._limit_torch_threads()
+
+
+def test_oversized_timeout_is_clamped(monkeypatch):
+    monkeypatch.setenv("REFLECT_DAEMON_TIMEOUT", "1e300")
+    assert model_daemon._env_float("REFLECT_DAEMON_TIMEOUT", 120.0) == 1e7
+
+
+def test_a_failing_final_flush_never_raises(server, monkeypatch):
+    monkeypatch.setattr(server.stats, "flush_if_due", lambda **k: (_ for _ in ()).throw(RuntimeError("x")))
+    server.flush_stats(force=True)
+
+
+def test_reused_pid_without_a_daemon_socket_is_reported_stale(server, monkeypatch, tmp_path):
+    server.handle({"op": "embed", "texts": ["a"], "caller": "drain"})
+    server.flush_stats(force=True)  # pid is this live process
+    monkeypatch.setattr(model_daemon, "socket_path", lambda: tmp_path / "absent.sock")
+    out = json.loads(CliRunner().invoke(daemon_group, ["stats", "--json", "--minutes", "5"]).output)
+    assert out["stale"] is True
+    (tmp_path / "absent.sock").touch()
+    out = json.loads(CliRunner().invoke(daemon_group, ["stats", "--json", "--minutes", "5"]).output)
+    assert out["stale"] is False
+
+
+def test_skip_count_ignores_a_non_numeric_timestamp(tmp_path):
+    import time as _t
+
+    (tmp_path / "notice-skips.jsonl").write_text(
+        json.dumps({"ts": "soon", "kind": "a"}) + "\n"
+        + json.dumps({"ts": None, "kind": "a"}) + "\n"
+        + json.dumps({"ts": int(_t.time()), "kind": "a"}) + "\n"
+    )
+    assert daemon_stats.count_skips(tmp_path, 5) == {"a": 1}

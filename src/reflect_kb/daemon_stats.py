@@ -159,7 +159,8 @@ def count_skips(state_dir: Path, minutes: int, now: Optional[float] = None) -> d
                 rec = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(rec, dict) and rec.get("ts", 0) >= cutoff:
+            ts = rec.get("ts") if isinstance(rec, dict) else None
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts >= cutoff:
                 kind = str(rec.get("kind", "?"))
                 out[kind] = out.get(kind, 0) + 1
     return out

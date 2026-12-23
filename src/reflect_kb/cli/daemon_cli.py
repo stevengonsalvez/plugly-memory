@@ -15,6 +15,13 @@ def _state_dir() -> Path:
     return Path(getenv("REFLECT_STATE_DIR", str(Path.home() / ".reflect")))
 
 
+def _socket_present() -> bool:
+    try:
+        return model_daemon.socket_path().exists()
+    except OSError:
+        return False
+
+
 @click.group("daemon")
 def daemon_group():
     """Inspect the model daemon (embed/rerank server)."""
@@ -29,7 +36,7 @@ def stop_command():
     if model_daemon._request({"op": "shutdown"}, 5.0):
         click.echo("daemon stopped (shutdown acknowledged)")
     else:
-        click.echo("no daemon answered")
+        click.echo("no reply within 5s (daemon absent or busy)")
 
 
 @daemon_group.command("stats")
@@ -43,6 +50,7 @@ def stats_command(minutes: int, as_json: bool):
         click.echo(json.dumps({"available": False}) if as_json else "no daemon stats yet")
         return
     summary = daemon_stats.summarize(data, minutes)
+    summary["stale"] = summary["stale"] or not _socket_present()  # a reused pid is not our daemon
     summary["notices_skipped"] = daemon_stats.count_skips(_state_dir(), minutes)
     if as_json:
         click.echo(json.dumps(summary))
