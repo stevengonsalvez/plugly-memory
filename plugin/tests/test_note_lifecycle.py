@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -46,25 +48,28 @@ def _keys(path: Path, *keys: str) -> dict:
     return note_lifecycle.read_keys(path.read_text(), *keys)
 
 
+def _learn(conn, docs: Path, name: str, note_id: str, title: str | None = None, **extra):
+    """A note with a uid and the learning row that points at it (the one way a retire finds a note)."""
+    uid = okf_profile.new_uid()
+    note = _note(docs, name, note_id, uid=uid, **extra)
+    lid = reflect_db.add_learning(title or name, content_hash=note_id, artifact_path=str(note), conn=conn)
+    return note, lid, uid
+
+
 def test_retiring_a_learning_writes_a_tombstone_and_keeps_the_note(docs, conn):
-    note = _note(docs, "retire-me", "lrn-retire-aaaaaa")
-    lid = reflect_db.add_learning("retire me", content_hash="lrn-retire-aaaaaa", conn=conn)
+    note, lid, _ = _learn(conn, docs, "retire-me", "lrn-retire-aaaaaa", "retire me")
 
     reflect_db.update_learning_status(lid, "reverted", revert_reason="wrong", conn=conn)
 
     assert note.exists() and _keys(note, "status") == {"status": "retired"}
-    assert "body" in note.read_text()
+    assert "body" in note.read_text() and note_lifecycle.pending_count(conn) == 0
 
 
 def test_a_contradiction_supersedes_the_older_note_by_the_uid_of_the_newer(docs, conn):
-    old = _note(docs, "old", "lrn-old-aaaaaa")
-    new = _note(docs, "new", "lrn-new-bbbbbb")          # no uid yet
-    reflect_db.add_learning("use foo", content_hash="lrn-old-aaaaaa", conn=conn)
+    old, _, _ = _learn(conn, docs, "old", "lrn-old-aaaaaa", "use foo")
 
-    reflect_db.add_learning("never use foo", content_hash="lrn-new-bbbbbb", conn=conn)
+    new, _, new_uid = _learn(conn, docs, "new", "lrn-new-bbbbbb", "never use foo")
 
-    new_uid = _keys(new, "uid")["uid"]
-    assert okf_profile.is_uid(new_uid)
     assert _keys(old, "status", "superseded_by") == {"status": "superseded", "superseded_by": new_uid}
     assert "status" not in _keys(new, "status")
 
@@ -170,30 +175,28 @@ def test_rebuild_after_a_fold_keeps_the_live_learning_live(docs, conn):
     assert row["is_latest"] == 1 and row["status"] != "superseded" and row["superseded_by_learning_id"] is None
 
 
-def test_retiring_a_learning_tombstones_every_live_copy_and_keeps_dead_ones(docs, conn):
-    dead = _note(docs, "a-dead", "lrn-dup-654321", status="superseded", superseded_by=okf_profile.new_uid())
-    live1 = _note(docs, "b-live", "lrn-dup-654321")
-    live2 = _note(docs, "c-live", "lrn-dup-654321")
-    lid = reflect_db.add_learning("duplicated", content_hash="lrn-dup-654321", conn=conn)
+def test_retiring_a_learning_tombstones_only_the_note_of_the_known_uid_not_copies_sharing_its_id(docs, conn):
+    meant, lid, _ = _learn(conn, docs, "b-meant", "lrn-dup-654321", "duplicated")
+    copy_ = _note(docs, "c-copy", "lrn-dup-654321", uid=okf_profile.new_uid())
+    copy_before = copy_.read_bytes()
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
-    assert _keys(live1, "status") == {"status": "retired"}
-    assert _keys(live2, "status") == {"status": "retired"}
-    assert _keys(dead, "status")["status"] == "superseded"
+    assert _keys(meant, "status") == {"status": "retired"}
+    assert copy_.read_bytes() == copy_before                 # same old id is not an identity
 
 
-def test_retire_through_an_artifact_path_on_a_superseded_copy_retires_the_live_note(docs, conn):
-    u_mid, u_live = okf_profile.new_uid(), okf_profile.new_uid()
-    dead = _note(docs, "dead", "lrn-old-111111", status="superseded", superseded_by=u_mid)
-    _note(docs, "mid", "lrn-mid-222222", uid=u_mid, status="superseded", superseded_by=u_live)
+def test_retire_never_follows_superseded_by_to_another_note(docs, conn):
+    u_live = okf_profile.new_uid()
     live = _note(docs, "live", "lrn-live-333333", uid=u_live)
+    dead = _note(docs, "dead", "lrn-old-111111", uid=okf_profile.new_uid(), status="superseded", superseded_by=u_live)
     lid = reflect_db.add_learning("moved on", content_hash="lrn-old-111111", artifact_path=str(dead), conn=conn)
+    live_before = live.read_bytes()
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
-    assert _keys(live, "status") == {"status": "retired"}
-    assert _keys(dead, "status")["status"] == "superseded"
+    assert live.read_bytes() == live_before                  # the replacing note is never touched
+    assert _keys(dead, "status")["status"] == "superseded" and note_lifecycle.pending_count(conn) == 0
 
 
 # ── concertmaster round 1 ───────────────────────────────────────────────────
@@ -202,26 +205,26 @@ def test_retire_through_an_artifact_path_on_a_superseded_copy_retires_the_live_n
 def test_retire_ignores_an_artifact_path_outside_the_notes_folder(docs, conn, tmp_path):
     outside = tmp_path / "elsewhere" / "note.md"
     outside.parent.mkdir()
-    outside.write_text("---\nid: lrn-out-111111\ntitle: out\n---\nbody\n")
+    outside.write_text("---\nid: lrn-out-111111\nuid: " + okf_profile.new_uid() + "\ntitle: out\n---\nbody\n")
     lid = reflect_db.add_learning("outside", content_hash="lrn-out-111111", artifact_path=str(outside), conn=conn)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
     assert "status" not in outside.read_text()
+    assert note_lifecycle.pending_count(conn) == 1            # nothing found by a known uid: kept and listed
 
 
 def test_retire_only_touches_a_note_that_is_the_one_meant(docs, conn):
-    other = _note(docs, "other", "lrn-other-222222")
+    other = _note(docs, "other", "lrn-other-222222", uid=okf_profile.new_uid())
     lid = reflect_db.add_learning("meant another", content_hash="lrn-meant-333333", artifact_path=str(other), conn=conn)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
-    assert "status" not in other.read_text()
+    assert "status" not in other.read_text() and note_lifecycle.pending_count(conn) == 1
 
 
 def test_a_retirement_whose_note_write_failed_is_kept_and_tried_again(docs, conn, monkeypatch):
-    note = _note(docs, "retry", "lrn-retry-444444")
-    lid = reflect_db.add_learning("retry me", content_hash="lrn-retry-444444", conn=conn)
+    note, lid, _ = _learn(conn, docs, "retry", "lrn-retry-444444", "retry me")
     real = note_lifecycle._write
     monkeypatch.setattr(note_lifecycle, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
 
@@ -235,8 +238,7 @@ def test_a_retirement_whose_note_write_failed_is_kept_and_tried_again(docs, conn
 
 
 def test_rebuild_also_retries_pending_tombstones(docs, conn, monkeypatch):
-    note = _note(docs, "retry2", "lrn-retry-555555")
-    lid = reflect_db.add_learning("retry too", content_hash="lrn-retry-555555", conn=conn)
+    note, lid, _ = _learn(conn, docs, "retry2", "lrn-retry-555555", "retry too")
     real = note_lifecycle._write
     monkeypatch.setattr(note_lifecycle, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
@@ -257,21 +259,13 @@ def test_rebuild_also_matches_rows_by_uid(docs, conn):
     assert reflect_db.get_learning(lid, conn=conn)["is_latest"] == 0
 
 
-def test_the_status_readers_agree_on_every_note_shape():
-    sys_path = str(SCRIPTS)
-    assert sys_path in sys.path
-    from reflect_kb import note_identity
+def test_the_plugin_reads_notes_with_the_one_shared_reader():
+    assert note_lifecycle.read_keys is okf_profile.read_top_level_keys
+    from reflect_kb import note_identity, okf
 
-    shapes = [
-        "---\nstatus: superseded\nsuperseded_by: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n---\nb\n",
-        '---\nstatus: "retired"\n---\nb\n',
-        "---\nstatus: stable\nsuperseded_by: null\n---\nb\n",
-        "---\nstatus: Superseded  # moved\n---\nb\n",
-        "---\ntitle: x\n---\nb\n",
-        "---\nstatus: stable\nsuperseded_by: ''\n---\nb\n",
-    ]
-    for text in shapes:
-        assert note_lifecycle._is_tombstoned(text) == note_identity.is_tombstoned(note_identity.parse(text)), text
+    assert okf.read_keys.__code__.co_code == okf_profile.read_top_level_keys.__code__.co_code   # vendored twin
+    text = '---\n"status": "Retired"  # moved\nsuperseded_by: null\n---\nb\n'
+    assert note_lifecycle._is_tombstoned(text) == note_identity.is_tombstoned(note_identity.identity(text)) is True
 
 
 def test_rebuild_does_not_add_a_table_to_a_db_that_has_no_pending_retirements(docs, conn):
@@ -288,26 +282,32 @@ def _pending_row(conn):
     return conn.execute("SELECT learning_id, docs_dir FROM note_tombstone_pending").fetchall()
 
 
-def test_a_missing_notes_folder_keeps_the_retirement_and_retry_uses_the_folder_it_was_made_for(tmp_path, conn, monkeypatch):
+def test_a_missing_notes_folder_keeps_the_retirement_and_it_acts_only_on_the_folder_it_was_made_for(tmp_path, conn, monkeypatch):
     gone = tmp_path / "later" / "documents"
     monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(gone))
-    lid = reflect_db.add_learning("folder not there yet", content_hash="lrn-late-777777", conn=conn)
+    uid = okf_profile.new_uid()
+    lid = reflect_db.add_learning("folder not there yet", content_hash=uid, conn=conn)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
     assert note_lifecycle.pending_count(conn) == 1
     assert note_lifecycle.retry_pending(conn, tmp_path / "unrelated") == 0       # still missing: kept
-    assert note_lifecycle.pending_count(conn) == 1
     gone.mkdir(parents=True)
-    note = _note(gone, "late", "lrn-late-777777")
-    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(tmp_path / "somewhere-else"))   # env moved on
+    note = _note(gone, "late", "lrn-late-777777", uid=uid)
+    elsewhere = tmp_path / "somewhere-else" / "documents"
+    elsewhere.mkdir(parents=True)
+    other = _note(elsewhere, "late", "lrn-late-777777", uid=uid)
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(elsewhere))                   # env moved on
+    assert note_lifecycle.retry_pending(conn) == 0
+    assert "status" not in note.read_text() and "status" not in other.read_text()   # set aside, nothing written
+    assert note_lifecycle.pending_count(conn) == 1
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(gone))
     assert note_lifecycle.retry_pending(conn) == 1
     assert _keys(note, "status") == {"status": "retired"} and note_lifecycle.pending_count(conn) == 0
 
 
 def test_a_read_error_keeps_the_retirement(docs, conn, monkeypatch):
-    note = _note(docs, "unreadable", "lrn-read-888888")
-    lid = reflect_db.add_learning("read fails", content_hash="lrn-read-888888", conn=conn)
+    note, lid, _ = _learn(conn, docs, "unreadable", "lrn-read-888888", "read fails")
     monkeypatch.setattr(note_lifecycle, "_is_tombstoned", lambda text: (_ for _ in ()).throw(OSError("EIO")))
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
@@ -318,35 +318,35 @@ def test_a_read_error_keeps_the_retirement(docs, conn, monkeypatch):
     assert note_lifecycle.retry_pending(conn) == 1 and _keys(note, "status") == {"status": "retired"}
 
 
-def test_a_failed_uid_write_on_the_replacing_note_keeps_the_retirement(docs, conn, monkeypatch):
-    old = _note(docs, "old", "lrn-old-999999")
-    new = _note(docs, "new", "lrn-new-aaaaaa")                       # no uid yet
-    reflect_db.add_learning("use foo", content_hash="lrn-old-999999", conn=conn)
-    monkeypatch.setattr(note_lifecycle, "ensure_uid", lambda path: None)
-
-    reflect_db.add_learning("never use foo", content_hash="lrn-new-aaaaaa", conn=conn)
+def test_a_replacing_note_without_a_uid_keeps_the_retirement_pending(docs, conn, monkeypatch):
+    old, _, _ = _learn(conn, docs, "old", "lrn-old-999999", "use foo")
+    new = _note(docs, "new", "lrn-new-aaaaaa")                       # no uid yet: nothing is minted for it
+    reflect_db.add_learning("never use foo", content_hash="lrn-new-aaaaaa", artifact_path=str(new), conn=conn)
 
     assert "status" not in old.read_text()                           # not half-tombstoned without its link
+    assert "uid" not in _keys(new, "uid")                            # the replacing note is never written
     assert note_lifecycle.pending_count(conn) == 1
-    monkeypatch.undo()
+    new_uid = okf_profile.new_uid()
+    new.write_text(new.read_text().replace("type: learning", f"type: learning\nuid: {new_uid}", 1))   # migrate-ids did it
     monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(docs))
     assert note_lifecycle.retry_pending(conn) == 1
-    assert _keys(old, "status")["status"] == "superseded" and okf_profile.is_uid(_keys(new, "uid")["uid"])
+    assert _keys(old, "status", "superseded_by") == {"status": "superseded", "superseded_by": new_uid}
 
 
-def test_a_note_that_does_not_exist_is_done_not_kept(docs, conn):
+def test_a_learning_with_no_note_of_a_known_uid_stays_pending_and_is_listed(docs, conn):
     lid = reflect_db.add_learning("db only", content_hash="lrn-none-bbbbbb", conn=conn)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
-    assert note_lifecycle.pending_count(conn) == 0
+    (row,) = note_lifecycle.pending_rows(conn, docs)
+    assert row["learning_id"] == lid and row["status"] == "retired" and not row["set_aside"]
+    assert "known uid" in row["error"]
 
 
 def test_a_retire_during_a_held_kb_write_lock_is_kept_not_interleaved(docs, conn, monkeypatch):
     import fcntl
 
-    note = _note(docs, "locked", "lrn-lock-cccccc")
-    lid = reflect_db.add_learning("locked out", content_hash="lrn-lock-cccccc", conn=conn)
+    note, lid, _ = _learn(conn, docs, "locked", "lrn-lock-cccccc", "locked out")
     with open(docs.parent / note_lifecycle.LOCK_NAME, "a+") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         monkeypatch.setattr(note_lifecycle, "LOCK_WAIT_S", 0.2)
@@ -355,37 +355,11 @@ def test_a_retire_during_a_held_kb_write_lock_is_kept_not_interleaved(docs, conn
     assert "status" not in note.read_text() and note_lifecycle.pending_count(conn) == 1
 
 
-def test_resolve_live_reads_status_like_every_other_reader(docs):
-    live = _note(docs, "live", "lrn-live-dddddd", uid=(u := okf_profile.new_uid()))
-    shapes = {
-        "Superseded": ("status: Superseded", True),
-        "quoted": ('status: "retired"', True),
-        "comment": ("status: superseded  # moved", True),
-        "null link": ("superseded_by: null", False),
-        "stable": ("status: stable", False),
-    }
-    for name, (line, dead) in shapes.items():
-        path = docs / f"shape-{name.replace(' ', '-')}.md"
-        link = f"superseded_by: {u}\n" if dead else ""
-        path.write_text(f"---\nid: lrn-shape-{name[:3]}\n{line}\n{link}---\nb\n")
-        expected = live if dead else path
-        assert note_lifecycle.resolve_live(docs, path) == expected, name
-
-
-def test_resolve_live_does_not_stop_at_a_status_only_tombstone(docs):
-    u_mid = okf_profile.new_uid()
-    start = _note(docs, "start", "lrn-start-eeeeee", status="superseded", superseded_by=u_mid)
-    _note(docs, "mid", "lrn-mid-ffffff", uid=u_mid, status="Superseded")        # dead, no link onward
-
-    assert note_lifecycle.resolve_live(docs, start) == start                    # a dead end, not the dead middle note
-
-
 # ── lead review of cm round 1b ──────────────────────────────────────────────
 
 
 def test_an_unreadable_note_keeps_the_retirement_instead_of_reporting_no_note(docs, conn, monkeypatch):
-    note = _note(docs, "locked-away", "lrn-unread-111aaa")
-    lid = reflect_db.add_learning("unreadable for a moment", content_hash="lrn-unread-111aaa", conn=conn)
+    note, lid, _ = _learn(conn, docs, "locked-away", "lrn-unread-111aaa", "unreadable for a moment")
     note.chmod(0)
     try:
         reflect_db.update_learning_status(lid, "reverted", conn=conn)
@@ -398,10 +372,11 @@ def test_an_unreadable_note_keeps_the_retirement_instead_of_reporting_no_note(do
 
 
 def test_an_unreadable_other_note_also_keeps_the_retirement(docs, conn):
-    """The unreadable file could be the one meant, so no verdict of "no note" is possible."""
-    _note(docs, "target", "lrn-target-222bbb")
+    """Found by uid, the unreadable file could be the one meant, so no verdict of "no note" is possible."""
+    uid = okf_profile.new_uid()
+    _note(docs, "target", "lrn-target-222bbb", uid=uid)
     other = _note(docs, "other", "lrn-other-333ccc")
-    lid = reflect_db.add_learning("target", content_hash="lrn-target-222bbb", conn=conn)
+    lid = reflect_db.add_learning("target", content_hash=uid, conn=conn)
     other.chmod(0)
     try:
         reflect_db.update_learning_status(lid, "reverted", conn=conn)
@@ -411,8 +386,9 @@ def test_an_unreadable_other_note_also_keeps_the_retirement(docs, conn):
 
 
 def test_an_unreadable_folder_listing_keeps_the_retirement(docs, conn):
-    _note(docs, "inside", "lrn-list-444ddd")
-    lid = reflect_db.add_learning("listing fails", content_hash="lrn-list-444ddd", conn=conn)
+    uid = okf_profile.new_uid()
+    _note(docs, "inside", "lrn-list-444ddd", uid=uid)
+    lid = reflect_db.add_learning("listing fails", content_hash=uid, conn=conn)
     docs.chmod(0o300)                                    # searchable, not listable
     try:
         reflect_db.update_learning_status(lid, "reverted", conn=conn)
@@ -422,9 +398,10 @@ def test_an_unreadable_folder_listing_keeps_the_retirement(docs, conn):
 
 
 def test_a_note_that_is_not_utf8_keeps_the_retirement(docs, conn):
-    _note(docs, "fine", "lrn-utf-555eee")
+    uid = okf_profile.new_uid()
+    _note(docs, "fine", "lrn-utf-555eee", uid=uid)
     (docs / "broken.md").write_bytes(b"---\nid: x\n---\n\xff\xfe\n")
-    lid = reflect_db.add_learning("bad bytes", content_hash="lrn-utf-555eee", conn=conn)
+    lid = reflect_db.add_learning("bad bytes", content_hash=uid, conn=conn)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
@@ -442,26 +419,181 @@ def test_the_stored_folder_is_absolute_so_a_retry_from_another_cwd_hits_the_same
     assert Path(row[1]).is_absolute() and row[1] == str((tmp_path / "relative" / "documents").resolve())
 
 
-def test_the_notes_are_picked_again_under_the_lock(docs, conn, monkeypatch):
-    first = _note(docs, "first", "lrn-late-777ggg")
-    lid = reflect_db.add_learning("a copy shows up while waiting", content_hash="lrn-late-777ggg", conn=conn)
+def test_the_note_is_looked_up_again_under_the_lock(docs, conn, monkeypatch):
+    uid = okf_profile.new_uid()
+    lid = reflect_db.add_learning("the note shows up while waiting", content_hash=uid, conn=conn)
     real = note_lifecycle._kb_write_lock
     from contextlib import contextmanager
 
     @contextmanager
-    def lock_then_copy_appears(folder):
+    def lock_then_note_appears(folder):
         with real(folder):
-            _note(docs, "late-copy", "lrn-late-777ggg")        # written by someone holding the lock before us
+            _note(docs, "late", "lrn-late-777ggg", uid=uid)    # written by whoever held the lock before us
             yield
 
-    monkeypatch.setattr(note_lifecycle, "_kb_write_lock", lock_then_copy_appears)
+    monkeypatch.setattr(note_lifecycle, "_kb_write_lock", lock_then_note_appears)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
-    assert _keys(first, "status") == {"status": "retired"}
-    assert _keys(docs / "late-copy.md", "status") == {"status": "retired"}
+    assert _keys(docs / "late.md", "status") == {"status": "retired"} and note_lifecycle.pending_count(conn) == 0
 
 
 def test_the_plugin_lock_helper_is_the_engine_one():
     engine = Path(__file__).resolve().parents[2] / "src" / "reflect_kb" / "_filelock.py"
     assert (SCRIPTS / "_filelock.py").read_bytes() == engine.read_bytes(), "re-copy src/reflect_kb/_filelock.py"
+
+# ── concertmaster round 2 ───────────────────────────────────────────────────
+
+
+def test_a_note_whose_keys_cannot_be_read_keeps_the_retirement_pending(docs, conn):
+    uid = okf_profile.new_uid()
+    note = docs / "odd.md"
+    note.write_text(f"---\nid: lrn-odd-111111\nuid: {uid}\nstatus: [stable]\n---\nbody\n")   # a flow value
+    before = note.read_bytes()
+    lid = reflect_db.add_learning("odd", content_hash="lrn-odd-111111", artifact_path=str(note), conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert note.read_bytes() == before                        # nothing guessed
+    (row,) = note_lifecycle.pending_rows(conn, docs)
+    assert "cannot be read safely" in row["error"]
+
+
+def test_a_late_finish_does_not_clear_a_newer_request_for_the_same_learning(docs, conn, monkeypatch):
+    note, lid, _ = _learn(conn, docs, "same", "lrn-same-111111", "same request")
+    with conn:
+        first = note_lifecycle.stage_pending(conn, lid, "retired", None, docs)
+
+    def a_newer_request_lands_during_the_write(c, learning_id, status, superseded_by, folder):
+        with c:
+            note_lifecycle.stage_pending(c, learning_id, "superseded", None, docs)
+        return "tombstoned"
+
+    monkeypatch.setattr(note_lifecycle, "tombstone_learning", a_newer_request_lands_during_the_write)
+
+    note_lifecycle.finish_pending(conn, lid, first)
+
+    (row,) = note_lifecycle.pending_rows(conn, docs)
+    assert row["status"] == "superseded"                      # the old request did not erase the new one
+
+
+def test_a_database_that_came_with_a_foreign_folder_in_a_pending_row_never_writes_there(tmp_path, docs, conn):
+    foreign = tmp_path / "other-kb" / "documents"
+    foreign.mkdir(parents=True)
+    uid = okf_profile.new_uid()
+    theirs = _note(foreign, "theirs", "lrn-foreign-111111", uid=uid)
+    mine = _note(docs, "mine", "lrn-foreign-111111", uid=uid)
+    lid = reflect_db.add_learning("restored", content_hash=uid, conn=conn)
+    with conn:
+        note_lifecycle.stage_pending(conn, lid, "retired", None, foreign)
+
+    assert note_lifecycle.retry_pending(conn, docs) == 0 and note_lifecycle.rebuild_lifecycle(conn, docs)["pending"] == 1
+
+    assert "status" not in theirs.read_text() and "status" not in mine.read_text()
+    (row,) = note_lifecycle.pending_rows(conn, docs)
+    assert row["set_aside"] is True
+    assert note_lifecycle.rebind_pending(conn, docs) == 1      # the owner's explicit choice
+    assert note_lifecycle.retry_pending(conn, docs) == 1
+    assert _keys(mine, "status") == {"status": "retired"} and "status" not in theirs.read_text()
+
+
+def test_the_pending_command_lists_what_is_waiting(docs, tmp_path, capsys):
+    db = tmp_path / "list.db"
+    c = reflect_db.init_db(db)
+    lid = reflect_db.add_learning("no note", content_hash="lrn-list-111111", conn=c)
+    reflect_db.update_learning_status(lid, "reverted", conn=c)
+    reflect_db.close_all()
+
+    assert note_lifecycle.main(["pending", "--db", str(db), "--learnings", str(docs.parent)]) == 0
+
+    out = capsys.readouterr().out
+    assert out.startswith("pending=1") and lid in out and "known uid" in out
+
+
+_KILLED_RETIRE = textwrap.dedent('''
+    import os, signal, sys
+    sys.path.insert(0, sys.argv[1])
+    import note_lifecycle, okf_profile, reflect_db
+    from pathlib import Path
+    db, docs, where = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+    die = lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL)
+    conn = reflect_db.init_db(db)
+
+    def learn(name, title):
+        uid = okf_profile.new_uid()
+        note = docs / (name + ".md")
+        note.write_text(f"---\\ntype: learning\\nid: lrn-{name}\\nuid: {uid}\\ntitle: {title}\\n---\\n\\nbody\\n")
+        return reflect_db.add_learning(title, content_hash=f"lrn-{name}", artifact_path=str(note), conn=conn)
+
+    if where.startswith("contradiction"):
+        old = learn("old", "use foo")
+        conn.commit()
+        print(old, flush=True)
+        note_lifecycle.tombstone_learning = die
+        learn("new", "never use foo")
+    else:
+        lid = learn("kill", "kill me")
+        conn.commit()
+        print(lid, flush=True)
+        if where == "status-before-note":
+            note_lifecycle.tombstone_learning = die
+        else:
+            note_lifecycle.os.replace = die
+        reflect_db.update_learning_status(lid, "reverted", conn=conn)
+''')
+
+
+@pytest.mark.parametrize("where,note_name", [
+    ("status-before-note", "kill"),
+    ("status-mid-write", "kill"),
+    ("contradiction-before-note", "old"),
+], ids=lambda v: v)
+def test_a_process_killed_with_sigkill_between_the_database_and_the_note_loses_no_retirement(tmp_path, where, note_name):
+    docs = tmp_path / "kb" / "documents"
+    docs.mkdir(parents=True)
+    db = tmp_path / "reflect.db"
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home), "REFLECT_LEARNINGS_DIR": str(docs),
+           "REFLECT_STATE_DIR": str(tmp_path / "state")}
+
+    proc = subprocess.run([sys.executable, "-c", _KILLED_RETIRE, str(SCRIPTS), str(db), str(docs), where],
+                          capture_output=True, text=True, env=env, timeout=120)
+
+    assert proc.returncode == -9, (proc.returncode, proc.stderr[-800:])
+    lid = proc.stdout.split()[0]
+    conn = reflect_db.init_db(db)
+    try:
+        row = reflect_db.get_learning(lid, conn=conn)
+        assert row["is_latest"] == 0 or row["status"] == "reverted"        # the DB side committed
+        assert "status" not in (docs / f"{note_name}.md").read_text()       # the note side never ran
+        assert note_lifecycle.pending_count(conn) == 1                     # and the retirement was not lost
+        assert note_lifecycle.retry_pending(conn, docs) == 1
+        assert "status" in _keys(docs / f"{note_name}.md", "status") and note_lifecycle.pending_count(conn) == 0
+    finally:
+        reflect_db.close_all()
+
+
+def test_write_never_goes_through_a_link_planted_at_a_predictable_name(tmp_path):
+    note = tmp_path / "n.md"
+    note.write_text("---\nuid: x\n---\nbody\n")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    for guess in (f".{note.name}.{os.getpid()}.tmp", f".{note.name}.tmp"):
+        (tmp_path / guess).symlink_to(victim)
+
+    note_lifecycle._write(note, "---\nuid: y\n---\nnew\n")
+
+    assert victim.read_text() == "keep me" and "new" in note.read_text()
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".n.md.") and not p.is_symlink()] == []
+
+
+def test_the_lock_belongs_to_the_resolved_folder(tmp_path):
+    real = tmp_path / "real-kb" / "documents"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias-kb"
+    alias.mkdir()
+    (alias / "documents").symlink_to(real, target_is_directory=True)
+
+    assert note_lifecycle.lock_path(alias / "documents") == note_lifecycle.lock_path(real)
+    assert note_lifecycle.lock_path(real).parent == real.parent.resolve()
