@@ -793,3 +793,27 @@ def test_a_busy_migration_leaves_no_report_file_behind(copy, tmp_path):
 
     assert result.exit_code == 2 and not report.exists()
     assert _migrate(copy, "--apply", "--folded-list", str(report)).exit_code == 0 and report.exists()
+
+
+def test_fleet_dedupe_update_takes_the_kb_write_lock(kb, monkeypatch):
+    from reflect_kb import _filelock
+
+    first = importer_mod.ingest(FIXTURES, ["patterns"])
+    before = {p: p.read_bytes() for p in _files(kb)}
+    monkeypatch.setattr(learnings_cli, "WRITE_LOCK_WAIT_S", 0.2)
+    with open(kb / note_identity.LOCK_NAME, "a+") as held:
+        _filelock.lock(held)
+        again = importer_mod.ingest(FIXTURES, ["patterns"])
+
+    assert first.imported > 0 and again.errors == first.imported
+    assert {p: p.read_bytes() for p in _files(kb)} == before
+    assert importer_mod.ingest(FIXTURES, ["patterns"]).errors == 0       # lock free again
+
+
+def test_init_ignores_the_write_lock_file(kb, monkeypatch, tmp_path):
+    fresh = tmp_path / "fresh-kb"
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(fresh))
+
+    assert CliRunner().invoke(cli, ["init"]).exit_code == 0
+
+    assert note_identity.LOCK_NAME in (fresh / ".gitignore").read_text().splitlines()

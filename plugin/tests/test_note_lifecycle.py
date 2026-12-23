@@ -342,14 +342,14 @@ def test_a_note_that_does_not_exist_is_done_not_kept(docs, conn):
     assert note_lifecycle.pending_count(conn) == 0
 
 
-def test_a_retire_during_a_held_kb_write_lock_is_kept_not_interleaved(docs, conn):
+def test_a_retire_during_a_held_kb_write_lock_is_kept_not_interleaved(docs, conn, monkeypatch):
     import fcntl
 
     note = _note(docs, "locked", "lrn-lock-cccccc")
     lid = reflect_db.add_learning("locked out", content_hash="lrn-lock-cccccc", conn=conn)
     with open(docs.parent / note_lifecycle.LOCK_NAME, "a+") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        note_lifecycle.LOCK_WAIT_S = 0.2
+        monkeypatch.setattr(note_lifecycle, "LOCK_WAIT_S", 0.2)
         reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
     assert "status" not in note.read_text() and note_lifecycle.pending_count(conn) == 1
@@ -378,3 +378,90 @@ def test_resolve_live_does_not_stop_at_a_status_only_tombstone(docs):
     _note(docs, "mid", "lrn-mid-ffffff", uid=u_mid, status="Superseded")        # dead, no link onward
 
     assert note_lifecycle.resolve_live(docs, start) == start                    # a dead end, not the dead middle note
+
+
+# ── lead review of cm round 1b ──────────────────────────────────────────────
+
+
+def test_an_unreadable_note_keeps_the_retirement_instead_of_reporting_no_note(docs, conn, monkeypatch):
+    note = _note(docs, "locked-away", "lrn-unread-111aaa")
+    lid = reflect_db.add_learning("unreadable for a moment", content_hash="lrn-unread-111aaa", conn=conn)
+    note.chmod(0)
+    try:
+        reflect_db.update_learning_status(lid, "reverted", conn=conn)
+        assert note_lifecycle.pending_count(conn) == 1
+        assert note_lifecycle.retry_pending(conn) == 0 and note_lifecycle.pending_count(conn) == 1
+    finally:
+        note.chmod(0o644)
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(docs))
+    assert note_lifecycle.retry_pending(conn) == 1 and _keys(note, "status") == {"status": "retired"}
+
+
+def test_an_unreadable_other_note_also_keeps_the_retirement(docs, conn):
+    """The unreadable file could be the one meant, so no verdict of "no note" is possible."""
+    _note(docs, "target", "lrn-target-222bbb")
+    other = _note(docs, "other", "lrn-other-333ccc")
+    lid = reflect_db.add_learning("target", content_hash="lrn-target-222bbb", conn=conn)
+    other.chmod(0)
+    try:
+        reflect_db.update_learning_status(lid, "reverted", conn=conn)
+        assert note_lifecycle.pending_count(conn) == 1
+    finally:
+        other.chmod(0o644)
+
+
+def test_an_unreadable_folder_listing_keeps_the_retirement(docs, conn):
+    _note(docs, "inside", "lrn-list-444ddd")
+    lid = reflect_db.add_learning("listing fails", content_hash="lrn-list-444ddd", conn=conn)
+    docs.chmod(0o300)                                    # searchable, not listable
+    try:
+        reflect_db.update_learning_status(lid, "reverted", conn=conn)
+        assert note_lifecycle.pending_count(conn) == 1
+    finally:
+        docs.chmod(0o755)
+
+
+def test_a_note_that_is_not_utf8_keeps_the_retirement(docs, conn):
+    _note(docs, "fine", "lrn-utf-555eee")
+    (docs / "broken.md").write_bytes(b"---\nid: x\n---\n\xff\xfe\n")
+    lid = reflect_db.add_learning("bad bytes", content_hash="lrn-utf-555eee", conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert note_lifecycle.pending_count(conn) == 1
+
+
+def test_the_stored_folder_is_absolute_so_a_retry_from_another_cwd_hits_the_same_kb(tmp_path, conn, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", "relative/documents")
+    lid = reflect_db.add_learning("relative folder", content_hash="lrn-rel-666fff", conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    (row,) = _pending_row(conn)
+    assert Path(row[1]).is_absolute() and row[1] == str((tmp_path / "relative" / "documents").resolve())
+
+
+def test_the_notes_are_picked_again_under_the_lock(docs, conn, monkeypatch):
+    first = _note(docs, "first", "lrn-late-777ggg")
+    lid = reflect_db.add_learning("a copy shows up while waiting", content_hash="lrn-late-777ggg", conn=conn)
+    real = note_lifecycle._kb_write_lock
+    from contextlib import contextmanager
+
+    @contextmanager
+    def lock_then_copy_appears(folder):
+        with real(folder):
+            _note(docs, "late-copy", "lrn-late-777ggg")        # written by someone holding the lock before us
+            yield
+
+    monkeypatch.setattr(note_lifecycle, "_kb_write_lock", lock_then_copy_appears)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert _keys(first, "status") == {"status": "retired"}
+    assert _keys(docs / "late-copy.md", "status") == {"status": "retired"}
+
+
+def test_the_plugin_lock_helper_is_the_engine_one():
+    engine = Path(__file__).resolve().parents[2] / "src" / "reflect_kb" / "_filelock.py"
+    assert (SCRIPTS / "_filelock.py").read_bytes() == engine.read_bytes(), "re-copy src/reflect_kb/_filelock.py"
