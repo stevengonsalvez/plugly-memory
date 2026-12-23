@@ -387,7 +387,7 @@ def _bump_occurrences(dest: Path, occurrences: int) -> None:
         return
     frontmatter["occurrences"] = occurrences
     front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
-    dest.write_text(f"---\n{front}\n---\n\n{body.strip()}\n", encoding="utf-8")
+    note_identity.write_note(dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"))
 
 
 def _paths_by_content_hash(docs_dir: Path) -> dict[str, Path]:
@@ -459,10 +459,18 @@ def ingest(
                 _bump_occurrences(dest, occurrences)
                 result.deduped += 1
             else:
-                dest = docs_dir / f"{doc_id}.md"
+                for _attempt in range(5):
+                    dest = docs_dir / f"{doc_id}.md"
+                    content = doc.render(doc_id, occurrences, uid)
+                    try:
+                        note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
+                        break
+                    except FileExistsError:
+                        uid = okf.new_uid()
+                        doc_id = okf.note_stem(doc.title, uid)
+                else:
+                    raise OSError("no free file name for the imported note")
                 imported_by_hash[hash_] = dest
-                content = doc.render(doc_id, occurrences, uid)
-                dest.write_text(content, encoding="utf-8")
                 frontmatter, _ = parse_frontmatter(content)
                 _write_sidecar(dest, content, frontmatter or {})
                 result.imported += 1
