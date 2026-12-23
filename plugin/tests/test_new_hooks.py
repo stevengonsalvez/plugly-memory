@@ -313,3 +313,35 @@ def test_user_prompt_recall_writes_dedupe_state_only_on_real_inject(tmp_path):
     _run(USER_PROMPT_HOOK, payload, tmp_path, extra_env={"PATH": ""})
     # No uv/recall subprocess → no hits → no state file written.
     assert not (tmp_path / "session-injected" / "sess-nohits.json").exists()
+
+
+# --- a new note is complete or absent (concertmaster round 2) ----------------
+
+
+def _load_user_prompt_hook():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("user_prompt_submit_recall_under_test", USER_PROMPT_HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_hook_note_is_never_visible_half_written_and_never_replaces_another(tmp_path, monkeypatch):
+    hook = _load_user_prompt_hook()
+    path = tmp_path / "lrn-mini-1-aaaaaaaa.md"
+
+    def dies_while_writing(fd):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "fsync", dies_while_writing)
+    with pytest.raises(KeyboardInterrupt):
+        hook._create_whole(path, "x" * 100_000)
+    monkeypatch.undo()
+    assert not path.exists() and list(tmp_path.iterdir()) == []
+
+    hook._create_whole(path, "whole")
+    assert path.read_text() == "whole"
+    with pytest.raises(FileExistsError):
+        hook._create_whole(path, "other")
+    assert path.read_text() == "whole" and [p.name for p in tmp_path.iterdir()] == [path.name]

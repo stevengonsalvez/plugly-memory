@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -882,3 +883,164 @@ def test_a_note_whose_keys_cannot_be_read_is_never_overwritten_from_elsewhere(kb
     result = CliRunner().invoke(cli, ["add", str(src), "--force"])
 
     assert result.exit_code == 2 and note.read_bytes() == before     # a guessed tombstone could revive it
+
+
+# ── concertmaster round 2: fixes ────────────────────────────────────────────
+
+_HOLD_LOCK = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+which, docs = sys.argv[2], Path(sys.argv[3])
+if which == "engine":
+    from reflect_kb import note_identity
+    ctx = note_identity.kb_write_lock(docs, 0.0)
+else:
+    import note_lifecycle
+    ctx = note_lifecycle._kb_write_lock(docs)
+with ctx:
+    print("held", flush=True)
+    sys.stdin.readline()
+'''
+
+
+@pytest.mark.parametrize("holder", ["engine", "plugin"])
+@pytest.mark.parametrize("via", ["same path", "symlinked documents"])
+def test_two_processes_exclude_each_other_through_the_shared_lock(tmp_path, holder, via):
+    real = tmp_path / "real-kb" / "documents"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias-kb"
+    alias.mkdir()
+    (alias / "documents").symlink_to(real, target_is_directory=True)
+    contender = real if via == "same path" else alias / "documents"
+    proc = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(SCRIPTS), holder, str(real)],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "PYTHONPATH": str(REPO / "src")})
+    try:
+        assert proc.stdout.readline().strip() == "held"
+        sys.path.insert(0, str(SCRIPTS))
+        import note_lifecycle
+
+        if holder == "engine":                       # the plugin side must wait out the engine's lock
+            note_lifecycle.LOCK_WAIT_S = 0.3
+            with pytest.raises(note_lifecycle.TombstoneWriteError):
+                with note_lifecycle._kb_write_lock(contender):
+                    pytest.fail("the plugin took a lock the engine holds")
+        else:                                        # and the engine the plugin's
+            with pytest.raises(note_identity.KbBusy):
+                note_identity.acquire_kb_write_lock(contender, 0.3)
+    finally:
+        proc.stdin.write("\n")
+        proc.stdin.close()
+        proc.wait(timeout=20)
+    note_identity.release_kb_write_lock(note_identity.acquire_kb_write_lock(contender, 1.0))   # free again
+
+
+def test_the_engine_lock_belongs_to_the_resolved_folder(tmp_path):
+    real = tmp_path / "real-kb" / "documents"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias-kb"
+    alias.mkdir()
+    (alias / "documents").symlink_to(real, target_is_directory=True)
+
+    assert note_identity.lock_path(alias / "documents") == note_identity.lock_path(real)
+    assert note_identity.lock_path(real).parent == real.parent.resolve()
+
+
+def test_a_note_write_never_goes_through_a_link_planted_at_a_predictable_name(tmp_path):
+    note = tmp_path / "n.md"
+    note.write_text("old")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    for guess in (f".{note.name}.{os.getpid()}.tmp", f".{note.name}.tmp"):
+        (tmp_path / guess).symlink_to(victim)
+
+    note_identity.write_note(note, b"new")
+
+    assert victim.read_text() == "keep me" and note.read_bytes() == b"new"
+
+
+def test_a_new_note_is_complete_or_absent_never_half_written(tmp_path, monkeypatch):
+    path = tmp_path / "new-note.md"
+    real_fsync = os.fsync
+
+    def dies_while_writing(fd):
+        raise _Killed
+
+    monkeypatch.setattr(os, "fsync", dies_while_writing)
+    with pytest.raises(_Killed):
+        note_identity.create_note(path, b"x" * 100_000)
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
+    assert not path.exists()                                                  # never seen half written
+    assert [p.name for p in tmp_path.iterdir()] == []                         # and no litter
+
+    note_identity.create_note(path, b"whole")
+    assert path.read_bytes() == b"whole"
+
+
+def test_a_new_note_never_replaces_a_file_that_is_already_there(tmp_path):
+    path = tmp_path / "taken.md"
+    path.write_text("someone else's")
+
+    with pytest.raises(FileExistsError):
+        note_identity.create_note(path, b"mine")
+
+    assert path.read_text() == "someone else's" and [p.name for p in tmp_path.iterdir()] == ["taken.md"]
+
+
+def test_fleet_import_checks_for_the_same_text_again_under_the_lock(kb, monkeypatch):
+    first = importer_mod.ingest(FIXTURES, ["patterns"])
+    planted = {p.name: p.read_bytes() for p in _files(kb)}
+    for p in _files(kb):
+        p.unlink()
+    real_lock = note_identity.kb_write_lock
+    state = {"done": False}
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def other_writer_got_there_first(docs_dir, wait_s=0.0):
+        with real_lock(docs_dir, wait_s):
+            if not state["done"]:
+                state["done"] = True
+                for name, data in planted.items():        # another import wrote the same text while we waited
+                    (Path(docs_dir) / name).write_bytes(data)
+            yield
+
+    monkeypatch.setattr(note_identity, "kb_write_lock", other_writer_got_there_first)
+
+    again = importer_mod.ingest(FIXTURES, ["patterns"])
+
+    assert first.imported > 0 and again.errors == 0
+    assert {p.name for p in _files(kb)} == set(planted)                        # no second copy
+    assert again.deduped >= 1
+
+
+def _settings(path: Path, env: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"env": env}))
+
+
+@pytest.mark.parametrize("hidden_by", ["settings.local.json", "settings.json"])
+def test_the_live_folder_guard_reads_every_settings_file_on_its_own(copy, tmp_path, monkeypatch, hidden_by):
+    """A later file that sets the same variable must not hide an earlier file's live folder."""
+    _seed_kb(copy)
+    before = _snapshot(copy)
+    project = tmp_path / "project"
+    cfg = tmp_path / "claude-config"
+    monkeypatch.chdir(project if project.exists() else (project.mkdir() or project))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    live = {"REFLECT_LEARNINGS_DIR": str(copy / "documents")}
+    other = {"REFLECT_LEARNINGS_DIR": str(tmp_path / "somewhere-else")}
+    if hidden_by == "settings.local.json":
+        _settings(cfg / "settings.json", live)
+        _settings(project / ".claude" / "settings.local.json", other)
+    else:
+        _settings(project / ".claude" / "settings.local.json", live)
+        _settings(project / ".claude" / "settings.json", other)
+
+    for args in ((), ("--apply",)):
+        result = _migrate(copy, *args)
+        assert result.exit_code == 2 and "refusing" in result.output, (hidden_by, args, result.output)
+    assert _snapshot(copy) == before
