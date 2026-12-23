@@ -53,6 +53,42 @@ def _load_toml(path: Path) -> dict[str, Any]:
         return {}
 
 
+class ConfigError(Exception):
+    """A reflect.toml layer exists but cannot be used."""
+
+
+def _load_toml_strict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        with open(path, "rb") as fh:
+            return tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def layer_values(*keys: str) -> list[Any]:
+    """The value at a key path in each file layer (plugin default, user, project), in order.
+
+    Layers without the key are skipped. Unlike load_config, a layer that cannot
+    be parsed, or whose path runs into a non-table, raises ConfigError: callers
+    that must not guess (the outbound privacy gate) refuse instead of falling
+    back to defaults.
+    """
+    found: list[Any] = []
+    for path in (_plugin_default_path(), _user_override_path(), _project_override_path()):
+        node: Any = _load_toml_strict(path)
+        for depth, key in enumerate(keys):
+            if not isinstance(node, dict):
+                raise ConfigError(f"{path}: {'.'.join(keys[:depth])} is not a table")
+            if key not in node:
+                break
+            node = node[key]
+        else:
+            found.append(node)
+    return found
+
+
 def _plugin_default_path() -> Path:
     """Path to the plugin-bundled reflect.toml."""
     return Path(__file__).resolve().parent.parent / "reflect.toml"
@@ -234,6 +270,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     # Projects whose notes never leave this machine (outbound privacy gate).
     "sync": {
         "exclude_projects": [],
+        "allow_without_gitleaks": False,
     },
 }
 

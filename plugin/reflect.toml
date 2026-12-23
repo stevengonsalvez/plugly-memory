@@ -100,5 +100,9 @@ log_level = "info"
 
 [sync]
 # Projects whose notes never leave this machine (outbound privacy gate,
-# `reflect sync check`). A note is also held back by `visibility: local`.
+# `reflect sync check`). Every layer (this file, ~/.reflect/reflect.toml,
+# ./.reflect.toml, REFLECT_SYNC_EXCLUDE_PROJECTS) only adds to the list.
 exclude_projects = []
+# Without gitleaks on PATH the gate only has its built-in patterns, so it holds
+# every note ("no_scanner"). Set true to accept that.
+allow_without_gitleaks = false
