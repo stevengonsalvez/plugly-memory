@@ -147,6 +147,9 @@ def _resolve_note_target(
         legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
         if legacy.exists():
             existing, how = legacy, "name"
+        else:
+            existing = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
+            how = "text" if existing is not None else ""
     if existing is not None:
         kept = note_identity.frontmatter_of(existing).get("uid")
         return (kept if okf.is_uid(kept) else (src_uid or okf.new_uid())), existing, how
@@ -157,6 +160,41 @@ def _resolve_note_target(
         uid = okf.new_uid()
         dest = docs_dir / f"{okf.note_stem(frontmatter['title'], uid)}.md"
     return uid, dest, "new"
+
+
+def _stored_text(
+    raw: bytes, source: Path, dest: Path, uid: str, how: str, frontmatter: Dict[str, Any], restore: bool,
+) -> bytes:
+    """The bytes to store: OKF keys the note is missing, its uid, and any tombstone it already has.
+
+    OKF v0.2 profile: only frontmatter lines are added; body bytes never change. An
+    already-conformant note with a uid is stored byte-for-byte. An edit never revives a
+    retired or superseded note: its tombstone stays whatever the source says, unless
+    `add --restore` was given.
+    """
+    stored = raw
+    old = note_identity.frontmatter_of(dest) if how != "new" else {}
+    kept = {} if restore or not okf.is_tombstone(old.get("status"), old.get("superseded_by")) else {
+        k: old[k] for k in ("status", "superseded_by") if old.get(k) not in (None, "")}
+    try:
+        text = raw.decode("utf-8")
+        normalized = okf.normalize_note(
+            text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
+        try:
+            normalized = okf.set_uid(normalized, uid)
+        except ValueError as e:
+            console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
+        if normalized != text:
+            stored = normalized.encode("utf-8")
+    except (UnicodeDecodeError, ValueError) as e:
+        console.print(f"[yellow]Warning: stored verbatim, could not add OKF keys: {e}[/yellow]")
+    if kept:
+        try:
+            stored = okf.set_keys(stored.decode("utf-8"), kept).encode("utf-8")
+        except (UnicodeDecodeError, ValueError) as e:
+            console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
+            sys.exit(2)
+    return stored
 
 
 def iter_documents(errors: Optional[List[str]] = None):
@@ -476,7 +514,11 @@ def embed(query: str):
     "--force", "-f", is_flag=True, default=False,
     help="Overwrite an existing document with the same generated ID without prompting.",
 )
-def add(file_path: str, entities: Optional[str], force: bool):
+@click.option(
+    "--restore", is_flag=True, default=False,
+    help="Let this file's status/superseded_by replace a retired or superseded note's tombstone.",
+)
+def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
     """Add a learning document to the knowledge base.
 
     The document should have YAML frontmatter with at least:
@@ -505,8 +547,9 @@ def add(file_path: str, entities: Optional[str], force: bool):
     repo = get_repo_path()
     uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
 
-    # A note found by its uid (or being edited where it lives) is an intended edit.
-    if dest.exists() and how not in ("self", "uid"):
+    # Only a note edited where it lives is a plain edit. Anything else that lands on an
+    # existing note (a file from elsewhere, even one naming its uid) overwrites it.
+    if dest.exists() and how != "self":
         # If --force is set, overwrite silently. Else require a TTY for the
         # confirm prompt — click.confirm under a non-TTY pipe silently aborts,
         # which used to make ingest pipelines drop files invisibly. Now we
@@ -524,37 +567,25 @@ def add(file_path: str, entities: Optional[str], force: bool):
             if not click.confirm(f"Document {dest.name} exists. Overwrite?"):
                 return
 
-    # OKF v0.2 profile: store the note with the OKF keys it is missing. Only
-    # frontmatter lines are added; body bytes (and so the doc id) never change.
-    # An already-conformant note is copied byte-for-byte, mode included.
     raw = source.read_bytes()
-    stored = raw
-    # An edit must not silently revive a tombstoned note: carry its tombstone over.
-    kept = {k: v for k, v in note_identity.frontmatter_of(dest).items()
-            if k in ("status", "superseded_by") and v not in (None, "")
-            and frontmatter.get(k) in (None, "")} if how != "new" else {}
-    try:
-        text = raw.decode("utf-8")
-        normalized = okf.normalize_note(
-            text, actor=okf.writer_actor("reflect-cli"), now=okf.file_mtime(source))
+    for _attempt in range(5):
+        stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
+        if how != "new":
+            if stored is not raw or source.resolve() != dest.resolve():
+                note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
+                if source.resolve() != dest.resolve():
+                    shutil.copymode(source, dest)
+            break
         try:
-            normalized = okf.set_uid(normalized, uid)
-        except ValueError as e:
-            console.print(f"[yellow]Warning: no uid written, run 'reflect migrate-ids': {e}[/yellow]")
-        if normalized != text:
-            stored = normalized.encode("utf-8")
-    except (UnicodeDecodeError, ValueError) as e:
-        console.print(f"[yellow]Warning: stored verbatim, could not add OKF keys: {e}[/yellow]")
-    if kept:
-        try:
-            stored = okf.set_keys(stored.decode("utf-8"), kept).encode("utf-8")
-        except (UnicodeDecodeError, ValueError) as e:
-            console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
-            sys.exit(2)
-    if stored is not raw or source.resolve() != dest.resolve():
-        note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
-        if source.resolve() != dest.resolve():
-            shutil.copymode(source, dest)
+            note_identity.create_note(dest, stored)   # exclusive: a name taken meanwhile is never overwritten
+        except FileExistsError:
+            uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
+            continue
+        shutil.copymode(source, dest)
+        break
+    else:
+        console.print("[red]Error: could not find a free file name for the new note.[/red]")
+        sys.exit(2)
     if stored is not raw:
         content = stored.decode("utf-8")
 
