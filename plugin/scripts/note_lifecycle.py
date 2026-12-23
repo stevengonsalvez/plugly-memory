@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _filelock  # noqa: E402
 import okf_profile  # noqa: E402
 
 TOMBSTONE_STATUSES = ("superseded", "retired")
@@ -50,23 +51,19 @@ LOCK_NAME = ".notes-write.lock"
 LOCK_WAIT_S = 10.0
 
 
-try:
-    import fcntl
-except ImportError:  # Windows: no advisory lock available to this script
-    fcntl = None
+class TombstoneWriteError(OSError):
+    """The note could not be written; the retirement must be kept and tried again."""
 
 
 @contextmanager
 def _kb_write_lock(docs_dir: Path):
-    """The KB write lock shared with add and migrate-ids; a busy lock raises TombstoneWriteError."""
-    if fcntl is None:
-        yield
-        return
+    """The KB write lock shared with add and migrate-ids (same helper, vendored from the engine);
+    a busy lock raises TombstoneWriteError."""
     with open(docs_dir.parent / LOCK_NAME, "a+") as handle:
         deadline = time.monotonic() + LOCK_WAIT_S
         while True:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _filelock.lock(handle, blocking=False)
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
@@ -75,11 +72,7 @@ def _kb_write_lock(docs_dir: Path):
         try:
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
-class TombstoneWriteError(OSError):
-    """The note could not be written; the retirement must be kept and tried again."""
+            _filelock.unlock(handle)
 # Ledger statuses that already mean "not live"; a rebuild leaves these rows alone.
 _DB_RETIRED = ("superseded", "reverted", "archived", "rejected")
 _KEY_LINE = re.compile(r"^([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$")
@@ -89,9 +82,9 @@ def documents_dir() -> Path:
     """Where notes live: $REFLECT_LEARNINGS_DIR (the hooks' override), else $GLOBAL_LEARNINGS_PATH/documents."""
     custom = os.environ.get("REFLECT_LEARNINGS_DIR")
     if custom:
-        return Path(custom).expanduser()
+        return Path(custom).expanduser().resolve()
     home = os.environ.get("GLOBAL_LEARNINGS_PATH")
-    return (Path(home).expanduser() if home else Path.home() / ".learnings") / "documents"
+    return ((Path(home).expanduser() if home else Path.home() / ".learnings") / "documents").resolve()
 
 
 def read_keys(text: str, *keys: str) -> dict[str, str]:
@@ -115,25 +108,34 @@ def read_keys(text: str, *keys: str) -> dict[str, str]:
     return out
 
 
-def _notes(docs_dir: Path):
+def _notes(docs_dir: Path, strict: bool = False):
+    """(path, text) for every *.md. Lenient (rebuild): an unreadable note is skipped. Strict (retire):
+    an unreadable folder listing or note raises TombstoneWriteError, because the unreadable file
+    could be the one meant and "no note" would then lose the retirement."""
     try:
-        paths = sorted(p for p in Path(docs_dir).glob("*.md") if p.is_file())
-    except OSError:
+        names = sorted(n for n in os.listdir(docs_dir) if n.endswith(".md"))
+    except OSError as exc:
+        if strict:
+            raise TombstoneWriteError(f"cannot list the notes folder: {exc}") from exc
         return
-    for path in paths:
+    for name in names:
+        path = Path(docs_dir) / name
+        if not path.is_file():
+            continue
         try:
             yield path, path.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise TombstoneWriteError(f"cannot read {name}: {exc}") from exc
 
 
-def find_note_paths(docs_dir: Path, keys: set[str]) -> list[Path]:
+def find_note_paths(docs_dir: Path, keys: set[str], strict: bool = False) -> list[Path]:
     """Every note whose `uid`, `id` or `content_hash` is one of `keys` (folded copies share an id)."""
     keys = {k for k in keys if k}
     found: list[Path] = []
     if not keys:
         return found
-    for path, text in _notes(docs_dir):
+    for path, text in _notes(docs_dir, strict):
         if not any(k in text for k in keys):
             continue
         if keys & set(read_keys(text, "uid", "id", "content_hash").values()):
@@ -179,7 +181,7 @@ def tombstone(path: Path, status: str, superseded_by: Optional[str] = None) -> b
     return True
 
 
-def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8) -> Path:
+def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8, strict: bool = False) -> Path:
     """`path`, or the live note its `superseded_by` chain ends at (path itself on a dead end or cycle)."""
     current, seen = path, set()
     for _ in range(max_hops):
@@ -190,7 +192,7 @@ def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8) -> Path:
         if not okf_profile.is_uid(target) or target in seen:
             return path
         seen.add(target)
-        nxt = [p for p in find_note_paths(docs_dir, {target})
+        nxt = [p for p in find_note_paths(docs_dir, {target}, strict)
                if read_keys(p.read_bytes().decode("utf-8"), "uid").get("uid") == target]
         if not nxt:
             return path
@@ -198,16 +200,16 @@ def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8) -> Path:
     return path
 
 
-def _notes_for_row(row: sqlite3.Row, docs_dir: Path) -> list[Path]:
+def _notes_for_row(row: sqlite3.Row, docs_dir: Path, strict: bool = False) -> list[Path]:
     """Every note of the learning inside `docs_dir`: its artifact (or the live note that replaced it,
     if it is the note meant) and all copies sharing its id."""
     found: list[Path] = []
     artifact = Path(str(row["artifact_path"] or "")).expanduser()
     if (str(artifact).endswith(".md") and artifact.is_file() and _inside(docs_dir, artifact)
             and _is_the_note_meant(artifact.read_bytes().decode("utf-8", "replace"), row)):
-        found.append(resolve_live(docs_dir, artifact))
+        found.append(resolve_live(docs_dir, artifact, strict=strict))
         found.append(artifact)
-    found += find_note_paths(docs_dir, {str(row["content_hash"] or "")})
+    found += find_note_paths(docs_dir, {str(row["content_hash"] or "")}, strict)
     return list(dict.fromkeys(p for p in found if _inside(docs_dir, p)))
 
 
@@ -259,7 +261,8 @@ def record_pending(conn: sqlite3.Connection, learning_id: str, status: str,
             "ON CONFLICT(learning_id) DO UPDATE SET "
             "status = excluded.status, superseded_by_learning_id = excluded.superseded_by_learning_id, "
             "docs_dir = excluded.docs_dir, error = excluded.error, attempts = attempts + 1",
-            (learning_id, status, superseded_by_learning_id, str(docs_dir or ""), error[:200]))
+            (learning_id, status, superseded_by_learning_id,
+             str(Path(docs_dir).expanduser().resolve()) if docs_dir else "", error[:200]))
 
 
 def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> int:
@@ -302,21 +305,23 @@ def tombstone_learning(
         raise TombstoneWriteError(f"notes folder is missing: {docs_dir}")
     try:
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?", (learning_id,)
-        ).fetchone()
-        notes = _notes_for_row(row, docs_dir) if row else []
-        if not notes:
-            return "no-note"
-        live_notes: list[Path] = []
-        if superseded_by_learning_id:
-            live_row = conn.execute(
-                "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?",
-                (superseded_by_learning_id,),
-            ).fetchone()
-            live_notes = [n for n in (_notes_for_row(live_row, docs_dir) if live_row else []) if n not in notes]
-            live_notes.sort(key=lambda n: _is_tombstoned(n.read_bytes().decode("utf-8")))  # live copy first
+        # Pick the notes under the lock: a copy written by whoever held it before us is included.
         with _kb_write_lock(docs_dir):
+            row = conn.execute(
+                "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?", (learning_id,)
+            ).fetchone()
+            notes = _notes_for_row(row, docs_dir, strict=True) if row else []
+            if not notes:
+                return "no-note"
+            live_notes: list[Path] = []
+            if superseded_by_learning_id:
+                live_row = conn.execute(
+                    "SELECT id, title, content_hash, artifact_path FROM learnings WHERE id = ?",
+                    (superseded_by_learning_id,),
+                ).fetchone()
+                live_notes = [n for n in (_notes_for_row(live_row, docs_dir, strict=True) if live_row else [])
+                              if n not in notes]
+                live_notes.sort(key=lambda n: _is_tombstoned(n.read_bytes().decode("utf-8")))  # live copy first
             live_uid = None
             if live_notes:
                 live_uid = ensure_uid(live_notes[0])
