@@ -228,6 +228,8 @@ def load_policy() -> Policy:
 # Secrets
 # ---------------------------------------------------------------------------
 
+# gitleaks skips any line carrying this marker, stdin included, so a quoted marker would hide a key.
+_GITLEAKS_ALLOW = re.compile(r"(?i)gitleaks\s*:\s*allow")
 _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
 _URL_CREDENTIALS = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s/:@]+:[^\s/@]+@")
 _PASSWORD_ASSIGNMENT = re.compile(r"(?i)\b(?:password|passwd|pwd)\b\s*[:=]\s*['\"]?[^\s'\"<>(){}\[\],;]")
@@ -282,6 +284,8 @@ def secret_reasons(
             add("secret:scrub")
         for kind in sorted(_sanitize.secret_hits(text)):
             add(f"secret:{kind}")
+        if _GITLEAKS_ALLOW.search(text):
+            add("secret:gitleaks_allow_marker")
         if _PRIVATE_KEY_BEGIN.search(text):
             add("secret:private_key_block")
         if _URL_CREDENTIALS.search(text):
@@ -401,12 +405,7 @@ def _flatten(value: Any) -> list[str]:
 
 def _source_values(fm: dict[str, Any]) -> list[str]:
     """Every path-like source the note names, as written (before any rewrite)."""
-    prov = fm.get("provenance")
-    values = _flatten(fm.get("source_path")) + (_flatten(prov.get("source_path")) if isinstance(prov, dict) else [])
-    for entry in fm.get("sources") if isinstance(fm.get("sources"), list) else []:
-        if isinstance(entry, dict):
-            values += _flatten(entry.get("resource"))
-    return values
+    return _flatten(fm.get("source_path")) + _flatten(fm.get("provenance")) + _flatten(fm.get("sources"))
 
 
 def _project_labels(fm: dict[str, Any]) -> frozenset[str]:

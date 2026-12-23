@@ -250,6 +250,8 @@ def test_excluded_project_is_held(kb, fm, sub):
     {"source_path": "/home/u/src/acme/a.py"},
     {"provenance": {"source_path": "/home/u/Acme/x/a.py"}},
     {"sources": [{"id": "s", "resource": "C:\\work\\acme\\a.py"}]},
+    {"sources": ["/home/u/acme/a.py"]},
+    {"provenance": {"source_tool": "claude", "note_origin": "/home/u/acme/x"}},
 ])
 def test_exclusion_also_matches_folders_in_source_paths(kb, fm):
     note = make_note(kb, fm=fm)
@@ -368,6 +370,37 @@ def test_both_config_loaders_resolve_user_files_in_one_place(tmp_path, monkeypat
     assert engine._candidate_paths()[: len(user_paths)] == user_paths
 
 
+@pytest.mark.skipif(sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs chmod to hide a folder from a non-root user")
+def test_a_config_folder_that_cannot_be_read_is_an_error_not_empty(tmp_path, monkeypatch, kb):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["acme"]\n')
+    user.parent.chmod(0)
+    try:
+        with pytest.raises(outbound.OutboundConfigError):
+            outbound.load_policy()
+        assert CliRunner().invoke(cli, ["sync", "check", "--kb", str(kb)]).exit_code == 2
+    finally:
+        user.parent.chmod(0o700)
+
+
+def test_a_cwd_file_cannot_shadow_the_plugin_config_module(tmp_path):
+    (tmp_path / "reflect_config.py").write_text("raise SystemExit('shadowed')\n")
+    (tmp_path / "silent_fail.py").write_text("raise SystemExit('shadowed')\n")
+    code = (
+        "import sys; from reflect_kb import outbound as o\n"
+        "p = o.load_policy(); o.secret_reasons(['x'], lambda t: None)\n"
+        "print(o._plugin_module('reflect_config').__file__)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(outbound.__file__).parent.parent), "HOME": str(tmp_path)}
+    env.pop("PYTEST_CURRENT_TEST", None)
+    done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().endswith(os.path.join("scripts", "reflect_config.py"))
+    assert str(tmp_path) not in done.stdout
+
+
 def test_named_config_that_does_not_exist_is_an_error(tmp_path, monkeypatch):
     _config_env(tmp_path, monkeypatch)
     monkeypatch.setenv("REFLECT_CONFIG", str(tmp_path / "missing.toml"))
@@ -457,6 +490,12 @@ def test_secret_family_holds_the_whole_note(kb, family):
     assert not d.allowed and d.text == ""
     assert reason in d.reasons
     assert Z[:12] not in "".join(d.reasons)
+
+
+@pytest.mark.parametrize("marker", ["# gitleaks:allow", "// GITLEAKS:ALLOW", "gitleaks : allow"])
+def test_a_quoted_gitleaks_allow_marker_holds_the_note(kb, marker):
+    note = make_note(kb, body=f"key = \"{Z[:20]}\"  {marker}\n")
+    assert "secret:gitleaks_allow_marker" in run_gate(note, kb).reasons
 
 
 def test_secret_in_frontmatter_holds_too(kb):
