@@ -8,7 +8,8 @@ Layered TOML Configuration for Reflect.
 
 Load order (later wins):
   1. Plugin default  — reflect.toml next to this package
-  2. User override   — ~/.reflect/reflect.toml
+  2. User override   — ~/.reflect/reflect.toml, then $REFLECT_STATE_DIR/reflect.toml,
+                       then $REFLECT_CONFIG
   3. Project override — ./.reflect.toml
   4. Environment variables (REFLECT_DB_PATH, REFLECT_PROVIDERS, etc.)
 
@@ -57,27 +58,48 @@ class ConfigError(Exception):
     """A reflect.toml layer exists but cannot be used."""
 
 
-def _load_toml_strict(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+def _load_toml_strict(path: Path, *, required: bool = False) -> dict[str, Any]:
+    """Parse a layer; a file that exists but cannot be read, decoded or parsed is an error."""
+    if not os.path.lexists(path):
+        if required:
+            raise ConfigError(f"{path}: not found")
         return {}
+    if not path.is_file():  # a directory, or a dangling or looping link
+        raise ConfigError(f"{path}: not a regular file")
     try:
         with open(path, "rb") as fh:
             return tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError: bad UTF-8 and TOML syntax
         raise ConfigError(f"{path}: {exc}") from exc
 
 
-def layer_values(*keys: str) -> list[Any]:
-    """The value at a key path in each file layer (plugin default, user, project), in order.
+def layer_files() -> list[tuple[str, Path, bool]]:
+    """(level, path, required) for every file layer, lowest priority first.
+
+    Levels: "default" (the plugin file), "user" (the files named by
+    $REFLECT_CONFIG, $REFLECT_STATE_DIR and ~/.reflect), "project" (./.reflect.toml,
+    which is whatever folder the process happens to run in). $REFLECT_CONFIG is
+    required to exist: it was named on purpose.
+    """
+    explicit = getenv("REFLECT_CONFIG")
+    explicit_path = Path(explicit).expanduser() if explicit else None
+    layers: list[tuple[str, Path, bool]] = [("default", _plugin_default_path(), False)]
+    layers += [("user", p, p == explicit_path) for p in reversed(user_layer_paths())]
+    layers.append(("project", _project_override_path(), False))
+    return layers
+
+
+def layer_values(*keys: str) -> list[tuple[str, Any]]:
+    """(level, value) of a key path in each file layer, lowest priority first.
 
     Layers without the key are skipped. Unlike load_config, a layer that cannot
     be parsed, or whose path runs into a non-table, raises ConfigError: callers
     that must not guess (the outbound privacy gate) refuse instead of falling
     back to defaults.
     """
-    found: list[Any] = []
-    for path in (_plugin_default_path(), _user_override_path(), _project_override_path()):
-        node: Any = _load_toml_strict(path)
+    found: list[tuple[str, Any]] = []
+    for level, path, required in layer_files():
+        node: Any = _load_toml_strict(path, required=required)
         for depth, key in enumerate(keys):
             if not isinstance(node, dict):
                 raise ConfigError(f"{path}: {'.'.join(keys[:depth])} is not a table")
@@ -85,7 +107,7 @@ def layer_values(*keys: str) -> list[Any]:
                 break
             node = node[key]
         else:
-            found.append(node)
+            found.append((level, node))
     return found
 
 
@@ -96,6 +118,24 @@ def _plugin_default_path() -> Path:
 
 def _user_override_path() -> Path:
     return Path.home() / ".reflect" / "reflect.toml"
+
+
+def user_layer_paths() -> list[Path]:
+    """User-level reflect.toml paths, highest priority first.
+
+    $REFLECT_CONFIG, then $REFLECT_STATE_DIR/reflect.toml, then
+    ~/.reflect/reflect.toml. The one place these are resolved: the plugin
+    cascade (load_config) and the engine loader (reflect_kb.reflect_config) both read it.
+    """
+    paths: list[Path] = []
+    explicit = getenv("REFLECT_CONFIG")
+    if explicit:
+        paths.append(Path(explicit).expanduser())
+    state = getenv("REFLECT_STATE_DIR")
+    if state:
+        paths.append(Path(state).expanduser() / "reflect.toml")
+    paths.append(_user_override_path())
+    return list(dict.fromkeys(paths))
 
 
 def _project_override_path() -> Path:
@@ -292,7 +332,8 @@ def load_config(*, force_reload: bool = False) -> dict[str, Any]:
 
     cfg = _BUILTIN_DEFAULTS.copy()
     cfg = _deep_merge(cfg, _load_toml(_plugin_default_path()))
-    cfg = _deep_merge(cfg, _load_toml(_user_override_path()))
+    for user_path in reversed(user_layer_paths()):
+        cfg = _deep_merge(cfg, _load_toml(user_path))
     cfg = _deep_merge(cfg, _load_toml(_project_override_path()))
     cfg = _apply_env_overrides(cfg)
 
