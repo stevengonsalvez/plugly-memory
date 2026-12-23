@@ -4,6 +4,15 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
+## [Unreleased]
+
+### Changed
+
+- `reflect_config.load_config` (the hooks' loader) now also reads
+  `$REFLECT_STATE_DIR/reflect.toml` and `$REFLECT_CONFIG` as user-level layers,
+  between `~/.reflect/reflect.toml` and `./.reflect.toml`. The engine loader
+  already did; both now take the paths from `user_layer_paths()`.
+
 ## [6.0.1] - 2026-12-13
 
 ### Learning notes are Open Knowledge Format (OKF) v0.2 concepts

@@ -60,10 +60,14 @@ class ConfigError(Exception):
 
 def _load_toml_strict(path: Path, *, required: bool = False) -> dict[str, Any]:
     """Parse a layer; a file that exists but cannot be read, decoded or parsed is an error."""
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
         if required:
-            raise ConfigError(f"{path}: not found")
+            raise ConfigError(f"{path}: not found") from None
         return {}
+    except OSError as exc:  # e.g. an unreadable parent folder: the layer exists but cannot be seen
+        raise ConfigError(f"{path}: {exc}") from exc
     if not path.is_file():  # a directory, or a dangling or looping link
         raise ConfigError(f"{path}: not a regular file")
     try:
