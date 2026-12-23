@@ -138,11 +138,34 @@ def tombstone(path: Path, status: str, superseded_by: Optional[str] = None) -> b
     return True
 
 
+def resolve_live(docs_dir: Path, path: Path, max_hops: int = 8) -> Path:
+    """`path`, or the live note its `superseded_by` chain ends at (path itself on a dead end or cycle)."""
+    current, seen = path, set()
+    for _ in range(max_hops):
+        meta = read_keys(current.read_bytes().decode("utf-8"), "status", "superseded_by")
+        if meta.get("status") not in TOMBSTONE_STATUSES and not meta.get("superseded_by"):
+            return current
+        target = meta.get("superseded_by", "")
+        if not okf_profile.is_uid(target) or target in seen:
+            return path
+        seen.add(target)
+        nxt = [p for p in find_note_paths(docs_dir, {target})
+               if read_keys(p.read_bytes().decode("utf-8"), "uid").get("uid") == target]
+        if not nxt:
+            return path
+        current = nxt[0]
+    return path
+
+
 def _notes_for_row(row: sqlite3.Row, docs_dir: Path) -> list[Path]:
-    artifact = str(row["artifact_path"] or "")
-    if artifact.endswith(".md") and Path(artifact).expanduser().is_file():
-        return [Path(artifact).expanduser()]
-    return find_note_paths(docs_dir, {str(row["content_hash"] or "")})
+    """Every note of the learning: its artifact (or the live note that replaced it) and all id copies."""
+    found: list[Path] = []
+    artifact = Path(str(row["artifact_path"] or "")).expanduser()
+    if str(artifact).endswith(".md") and artifact.is_file():
+        found.append(resolve_live(docs_dir, artifact))
+        found.append(artifact)
+    found += find_note_paths(docs_dir, {str(row["content_hash"] or "")})
+    return list(dict.fromkeys(found))
 
 
 def _is_tombstoned(text: str) -> bool:

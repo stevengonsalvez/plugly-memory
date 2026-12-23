@@ -171,9 +171,24 @@ def test_rebuild_after_a_fold_keeps_the_live_learning_live(docs, conn):
 
 
 def test_retiring_a_learning_tombstones_every_live_copy_and_keeps_dead_ones(docs, conn):
-    live = _note(docs, "a-live", "lrn-dup-654321")
-    dead = _note(docs, "b-dead", "lrn-dup-654321", status="superseded", superseded_by=okf_profile.new_uid())
+    dead = _note(docs, "a-dead", "lrn-dup-654321", status="superseded", superseded_by=okf_profile.new_uid())
+    live1 = _note(docs, "b-live", "lrn-dup-654321")
+    live2 = _note(docs, "c-live", "lrn-dup-654321")
     lid = reflect_db.add_learning("duplicated", content_hash="lrn-dup-654321", conn=conn)
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert _keys(live1, "status") == {"status": "retired"}
+    assert _keys(live2, "status") == {"status": "retired"}
+    assert _keys(dead, "status")["status"] == "superseded"
+
+
+def test_retire_through_an_artifact_path_on_a_superseded_copy_retires_the_live_note(docs, conn):
+    u_mid, u_live = okf_profile.new_uid(), okf_profile.new_uid()
+    dead = _note(docs, "dead", "lrn-old-111111", status="superseded", superseded_by=u_mid)
+    _note(docs, "mid", "lrn-mid-222222", uid=u_mid, status="superseded", superseded_by=u_live)
+    live = _note(docs, "live", "lrn-live-333333", uid=u_live)
+    lid = reflect_db.add_learning("moved on", content_hash="lrn-old-111111", artifact_path=str(dead), conn=conn)
 
     reflect_db.update_learning_status(lid, "reverted", conn=conn)
 
