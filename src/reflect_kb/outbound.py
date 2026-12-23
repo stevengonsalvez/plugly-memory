@@ -4,28 +4,36 @@ gate(path, kb) answers for ONE file in a KB and returns a Decision whose
 .text is the exact content that would be shared. It reads the KB and never
 writes it, never touches the network, and never changes the local note: the
 shared copy differs from the local note (paths, private spans), so a caller
-must treat Decision.text as the shared form and never write it back.
+must treat Decision.text as the shared form and never write it back. Slice 3
+commits Decision.text only, never the local file; the KB .gitignore is a
+second net, not the gate.
 
 Default deny. Only note markdown under documents/ (top level and its non-local
 subfolders) and their .entities.yaml sidecars are candidates; everything else
 is a never-shared class (see classify). A candidate is held back whole for
-visibility: local, an excluded project, a secret hit, unparseable frontmatter
-or an unreadable file. A hit never redacts and shares; it holds the note.
-Only these edits reach the shared copy: <private> spans removed, source_path
-made project-relative (or dropped), session_id hashed, the home prefix
-written as "~".
+visibility other than shared, an excluded project, a secret hit, no secret
+scanner, unparseable frontmatter, an unreadable, oversized or symlinked file,
+or a path that runs through a symlink. A hit never redacts and shares; it
+holds the note. Only these edits reach the shared copy: <private> spans
+removed, source_path made project-relative (or dropped), session_id hashed
+(unsalted sha256, first 12 hex chars: linkable by anyone who holds the local
+transcript names), the home prefix written as "~".
+
+Known limits: host names, account names inside text, and ids in a note body
+pass through unchanged.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -41,49 +49,50 @@ DOCUMENTS_DIR = "documents"
 SIDECAR_SUFFIX = ".entities.yaml"
 PRIVATE_FIELDS = ("source_path", "session_id")
 GITLEAKS_TIMEOUT_S = 30
+MAX_NOTE_BYTES = 2 * 1024 * 1024
+SHARED_VISIBILITY = frozenset({"shared", "public"})
 
 # Frontmatter keys that name the project a note belongs to.
 _PROJECT_KEYS = ("project", "project_id")
 
-# Secret kinds the issue sanitizer reports; email, ipv4, paths, uuid, hash are not secrets.
-_SECRET_KINDS = frozenset({k for *_rest, k in _sanitize._SECRET_PATTERNS} | {"generic_secret"})
-
 GitleaksScan = Callable[[str], "str | None"]
+
+
+class OutboundConfigError(ValueError):
+    """The sync config cannot be read or is malformed; the gate refuses to run."""
 
 
 # ---------------------------------------------------------------------------
 # What is never shared
 # ---------------------------------------------------------------------------
 
-# class name -> .gitignore patterns that keep it out of a KB repo.
-NEVER_SHARED_IGNORE: dict[str, tuple[str, ...]] = {
-    "cache": (".venv/", "__pycache__/", "*.pyc", ".cache/"),
-    "index": (
-        "nano_graphrag_cache/", "nano_graphrag_cache.build/", "nano_graphrag_cache.prev/",
-        "nano_graphrag_cache.reindex.lock", "qmd/", ".qmd/",
-    ),
-    "locks": (LOCK_NAME, "*.lock"),
-    "database": ("reflect.db", "*.db", "*.db-wal", "*.db-shm", "*.db-journal", "*.sqlite", "*.sqlite3"),
-    "signals_history": ("*.jsonl", "*.jsonl.*", "*.history.yaml"),
-    "logs": ("*.log", "*.log.*"),
-    "ingest_log": (".memory-ingest-log.yaml",),
-    "review_queue": ("review-queue/",),
-    "archived": ("archived/",),
-    "forgotten": (".forgotten/",),
-    "raw_originals": ("documents/memories/",),
-    "hidden": ("documents/**/.*",),
-    "shards": ("shards/",),
-}
-# Kept first so a new KB's .gitignore still starts with what init always wrote.
-_LEGACY_IGNORE = (".venv/", "__pycache__/", "*.pyc", "nano_graphrag_cache/")
+def _any_case(word: str) -> str:
+    """A gitignore glob that matches word in any letter case (the gate folds case)."""
+    return "".join(f"[{c.upper()}{c.lower()}]" if c.isalpha() else c for c in word)
+
+
+# Allow-first: git sees only notes and sidecars. A later pattern wins, and git
+# cannot re-include a file whose parent directory is excluded, so each
+# re-ignored directory stays closed.
+_GITIGNORE = (
+    "/*",
+    "!/.gitignore",
+    "!/documents/",
+    "/documents/**",
+    "!/documents/**/",
+    "!/documents/**/*.md",
+    "!/documents/**/*.entities.yaml",
+    f"/documents/{_any_case('memories')}/",
+    "/documents/**/.*",
+    f"/documents/**/{_any_case('archived')}/",
+    f"/documents/**/{_any_case('review-queue')}/",
+    "/documents/**/__pycache__/",
+)
 
 
 def kb_gitignore_lines() -> list[str]:
-    """Every pattern a KB repo must ignore so that no never-shared file is committed."""
-    lines = list(_LEGACY_IGNORE)
-    for patterns in NEVER_SHARED_IGNORE.values():
-        lines.extend(p for p in patterns if p not in lines)
-    return lines
+    """The KB repo ignore list: everything except notes and their sidecars."""
+    return list(_GITIGNORE)
 
 
 def kb_gitignore_text() -> str:
@@ -91,7 +100,7 @@ def kb_gitignore_text() -> str:
 
 
 def _name_class(name: str) -> str | None:
-    n = name.lower()
+    n = name.casefold()
     if n == ".memory-ingest-log.yaml":
         return "ingest_log"
     if n == LOCK_NAME or n.endswith(".lock"):
@@ -107,43 +116,51 @@ def _name_class(name: str) -> str | None:
     return None
 
 
-_TOP_CLASS = {
+_DIR_CLASS = {
+    ".git": "git_metadata",
+    ".forgotten": "forgotten",
     "archived": "archived",
     "review-queue": "review_queue",
-    ".forgotten": "forgotten",
+    "__pycache__": "cache",
+}
+_TOP_CLASS = {
     "shards": "shards",
     ".venv": "cache",
-    "__pycache__": "cache",
     ".cache": "cache",
     "qmd": "index",
     ".qmd": "index",
-    ".git": "git_metadata",
 }
 
 
 def classify(rel: str) -> str:
-    """'note', 'sidecar', or the never-shared class of a KB-relative path."""
+    """'note', 'sidecar', or the never-shared class of a KB-relative path.
+
+    Folder and file names compare case-insensitively (a case-insensitive file
+    system reads Memories/ as memories/). Only the exact folder documents/
+    holds candidates.
+    """
     parts = PurePosixPath(rel.replace(os.sep, "/")).parts
-    if not parts:
+    if not parts or ".." in parts or parts[0].startswith("/"):
         return "other"
-    name = parts[-1]
-    for comp in parts[:-1]:
-        if comp in (".git", ".forgotten", "archived", "review-queue", "__pycache__"):
-            return _TOP_CLASS[comp]
-    top = parts[0]
+    low = tuple(p.casefold() for p in parts)
+    name = low[-1]
+    for comp in low[:-1]:
+        if comp in _DIR_CLASS:
+            return _DIR_CLASS[comp]
+    top = low[0]
     if top == DOCUMENTS_DIR and len(parts) > 1:
-        inner = parts[1:]
+        if parts[0] != DOCUMENTS_DIR:
+            return "other"
+        inner = low[1:]
         if inner[0] == "memories" and len(inner) > 1:
             return "raw_originals"
         if any(c.startswith(".") for c in inner):
             return "hidden"
-        if (cls := _name_class(name)) is not None:
-            return cls
         if name.endswith(".md"):
             return "note"
         if name.endswith(SIDECAR_SUFFIX):
             return "sidecar"
-        return "other"
+        return _name_class(name) or "other"
     if top.startswith("nano_graphrag_cache"):
         return "index"
     if top in _TOP_CLASS:
@@ -152,7 +169,7 @@ def classify(rel: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Plugin modules (stdlib-only scripts shipped beside the hooks)
+# Plugin modules (stdlib-only scripts shipped beside the hooks) and config
 # ---------------------------------------------------------------------------
 
 
@@ -169,19 +186,49 @@ def _plugin_module(name: str) -> Any:
     return importlib.import_module(name)
 
 
-def exclude_projects_from_config() -> list[str]:
-    """sync.exclude_projects through the layered reflect.toml cascade."""
-    cfg = _plugin_module("reflect_config").load_config()
-    table = cfg.get("sync")
-    value = table.get("exclude_projects") if isinstance(table, dict) else None
-    if not isinstance(value, list):
-        return []
-    return [str(v).strip() for v in value if str(v).strip()]
+@dataclass(frozen=True)
+class Policy:
+    """What the owner configured: projects that stay local, and the scanner opt-out."""
+
+    exclude_projects: frozenset[str] = frozenset()
+    allow_without_gitleaks: bool = False
+
+
+def load_policy() -> Policy:
+    """Read the sync policy from every reflect.toml layer plus the environment.
+
+    Exclusions are the union of all layers (a layer can only add). A layer that
+    cannot be parsed, or a value of the wrong type, raises OutboundConfigError.
+    """
+    cfg = _plugin_module("reflect_config")
+    try:
+        lists = cfg.layer_values("sync", "exclude_projects")
+        flags = cfg.layer_values("sync", "allow_without_gitleaks")
+    except cfg.ConfigError as exc:
+        raise OutboundConfigError(str(exc)) from exc
+    env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+    if env:
+        lists.append(env.split(","))
+    names: set[str] = set()
+    for value in lists:
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise OutboundConfigError("sync.exclude_projects must be a list of strings")
+        names |= {v.strip().casefold() for v in value if v.strip()}
+    allow = False
+    for flag in flags:
+        if not isinstance(flag, bool):
+            raise OutboundConfigError("sync.allow_without_gitleaks must be true or false")
+        allow = flag
+    return Policy(frozenset(names), allow)
 
 
 # ---------------------------------------------------------------------------
 # Secrets
 # ---------------------------------------------------------------------------
+
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
+_URL_CREDENTIALS = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s/:@]+:[^\s/@]+@")
+_PASSWORD_ASSIGNMENT = re.compile(r"(?i)\b(?:password|passwd|pwd)\b\s*[:=]\s*['\"]?[^\s'\"<>(){}\[\],;]")
 
 
 def gitleaks_available() -> bool:
@@ -189,44 +236,64 @@ def gitleaks_available() -> bool:
 
 
 def gitleaks_scan(text: str) -> str | None:
-    """A hold reason from gitleaks on text, or None when clean or gitleaks is absent.
+    """A hold reason from gitleaks on text (fed on stdin), or None when clean.
 
     A scanner failure holds the note: a scan that did not run cannot clear it.
     """
     binary = shutil.which("gitleaks")
     if binary is None:
         return None
-    with tempfile.TemporaryDirectory(prefix="reflect-outbound-") as tmp:
-        target = Path(tmp) / "note.md"
-        target.write_text(text, encoding="utf-8")
-        try:
-            done = subprocess.run(
-                [binary, "dir", "--no-banner", "--redact", "--exit-code", "1",
-                 "--log-level", "error", str(target)],
-                capture_output=True, timeout=GITLEAKS_TIMEOUT_S, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return "scan_error:gitleaks"
+    try:
+        done = subprocess.run(
+            [binary, "stdin", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error"],
+            input=text.encode("utf-8"), capture_output=True, timeout=GITLEAKS_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "scan_error:gitleaks"
     if done.returncode == 0:
         return None
     return "secret:gitleaks" if done.returncode == 1 else "scan_error:gitleaks"
 
 
-def secret_reasons(text: str, scan: GitleaksScan | None = None) -> list[str]:
-    """Why text must be held back for secrets; [] when nothing matched."""
+def secret_reasons(
+    texts: Iterable[str], scan: GitleaksScan | None = None, *, allow_without_scanner: bool = False,
+) -> list[str]:
+    """Why these texts must be held back for secrets; [] when nothing matched.
+
+    Without gitleaks only the built-in patterns run, so the gate holds with
+    no_scanner unless the owner opted out (sync.allow_without_gitleaks).
+    """
+    runner = scan if scan is not None else (gitleaks_scan if gitleaks_available() else None)
+    scrub = _plugin_module("silent_fail").scrub_secrets
     reasons: list[str] = []
-    if _plugin_module("silent_fail").scrub_secrets(text) != text:
-        reasons.append("secret:scrub")
-    found = _sanitize.sanitize(text).redactions
-    reasons += [f"secret:{kind}" for kind in sorted(found) if kind in _SECRET_KINDS]
-    hit = (scan or gitleaks_scan)(text)
-    if hit:
-        reasons.append(hit)
+
+    def add(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    for text in texts:
+        if scrub(text) != text:
+            add("secret:scrub")
+        for kind in sorted(_sanitize.secret_hits(text)):
+            add(f"secret:{kind}")
+        if _PRIVATE_KEY_BEGIN.search(text):
+            add("secret:private_key_block")
+        if _URL_CREDENTIALS.search(text):
+            add("secret:url_credentials")
+        if _PASSWORD_ASSIGNMENT.search(text):
+            add("secret:password_assignment")
+        if runner is not None and (hit := runner(text)):
+            add(hit)
+    if runner is None and not allow_without_scanner:
+        add("no_scanner")
     return reasons
 
 
 # ---------------------------------------------------------------------------
 # The shared form of a note
 # ---------------------------------------------------------------------------
+
+_WINDOWS_HOME = r"[A-Za-z]:[\\/]Users[\\/][^\\/\s]+"
+_GENERIC_HOME = re.compile(r"(?<![\w.-])(?:" + _sanitize.HOME_PATH_RE.pattern + "|" + _WINDOWS_HOME + ")")
 
 
 def _home_pattern(home: Path | None) -> re.Pattern[str] | None:
@@ -240,40 +307,40 @@ def _is_absolute(value: str) -> bool:
     return value.startswith(("/", "~")) or PureWindowsPath(value).is_absolute()
 
 
-def _project_root(path: Path, home: Path | None) -> Path | None:
-    """Nearest ancestor holding a .git entry; never home itself or a home dot-dir."""
-    for parent in path.parents:
-        if parent == parent.parent or (home is not None and parent == home):
-            return None
-        if (parent / ".git").exists():
-            if home is not None and home in parent.parents and parent.relative_to(home).parts[0].startswith("."):
-                return None
-            return parent
-    return None
+def _segments(value: str) -> list[str]:
+    return [s for s in re.split(r"[\\/]+", value) if s]
 
 
-def shared_path(value: str, home: Path | None) -> str | None:
-    """Project-relative form of an absolute path; None when it is outside any project."""
+def shared_path(value: str, home: Path | None, labels: frozenset[str] = frozenset()) -> str | None:
+    """Project-relative form of an absolute path, by string ops only (nothing is probed).
+
+    The project root is the first folder named like the note's project (after
+    the home prefix); a path with no such folder is dropped (None).
+    """
+    segs = _segments(value)
+    if ".." in segs:
+        return None
     if not _is_absolute(value):
         return value
-    path = Path(os.path.expanduser(value))
-    root = _project_root(path, home)
-    if root is None:
-        return None
-    try:
-        return path.relative_to(root).as_posix()
-    except ValueError:
-        return None
+    start = 0
+    if home is not None and value.startswith((str(home), home.as_posix())):
+        start = len(home.parts) - (1 if home.anchor else 0)
+    elif _sanitize.HOME_PATH_RE.match(value):
+        start = 2
+    for i in range(start, len(segs) - 1):
+        if segs[i].casefold() in labels:
+            return "/".join(segs[i + 1:])
+    return None
 
 
 def short_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
-def _fix_provenance(container: dict[str, Any], home: Path | None) -> dict[str, Any]:
+def _fix_provenance(container: dict[str, Any], home: Path | None, labels: frozenset[str]) -> dict[str, Any]:
     out = dict(container)
     if isinstance(out.get("source_path"), str):
-        new = shared_path(out["source_path"], home)
+        new = shared_path(out["source_path"], home, labels)
         if new is None:
             out.pop("source_path")
         else:
@@ -283,14 +350,14 @@ def _fix_provenance(container: dict[str, Any], home: Path | None) -> dict[str, A
     return out
 
 
-def _fix_sources(sources: list[Any], home: Path | None) -> list[Any]:
+def _fix_sources(sources: list[Any], home: Path | None, labels: frozenset[str]) -> list[Any]:
     kept: list[Any] = []
     for entry in sources:
         res = entry.get("resource") if isinstance(entry, dict) else None
         if isinstance(res, str) and res.startswith("session:"):
             entry = {**entry, "resource": "session:" + short_hash(res[len("session:"):])}
         elif isinstance(res, str) and _is_absolute(res):
-            new = shared_path(res, home)
+            new = shared_path(res, home, labels)
             if new is None:
                 continue
             entry = {**entry, "resource": new}
@@ -298,34 +365,70 @@ def _fix_sources(sources: list[Any], home: Path | None) -> list[Any]:
     return kept
 
 
-def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None) -> str:
+def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> str:
     """Rewrite source_path / session_id (top level, provenance, sources[]) in the frontmatter."""
     updates: dict[str, Any] = {}
     present = {k: fm[k] for k in PRIVATE_FIELDS if k in fm}
-    fixed = _fix_provenance(present, home)
+    fixed = _fix_provenance(present, home, labels)
     for key, old in present.items():
         if fixed.get(key) != old:
             updates[key] = fixed.get(key, okf._DELETE)
     prov = fm.get("provenance")
-    if isinstance(prov, dict) and _fix_provenance(prov, home) != prov:
-        updates["provenance"] = _fix_provenance(prov, home)
+    if isinstance(prov, dict) and _fix_provenance(prov, home, labels) != prov:
+        updates["provenance"] = _fix_provenance(prov, home, labels)
     sources = fm.get("sources")
-    if isinstance(sources, list) and _fix_sources(sources, home) != sources:
-        updates["sources"] = _fix_sources(sources, home) or okf._DELETE
+    if isinstance(sources, list) and _fix_sources(sources, home, labels) != sources:
+        updates["sources"] = _fix_sources(sources, home, labels) or okf._DELETE
     return okf._with_frontmatter(text, updates) if updates else text
 
 
-def _normalize(name: Any) -> str:
-    return str(name or "").strip().lower()
+def _flatten(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, (list, tuple, set)):
+        return [s for v in value for s in _flatten(v)]
+    return [str(value).strip()]
 
 
-def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], excluded: set[str]) -> bool:
+def _project_labels(fm: dict[str, Any]) -> frozenset[str]:
+    """Names the note gives its project: each value, and the last folder of a path value."""
+    labels: set[str] = set()
+    for key in _PROJECT_KEYS:
+        for value in _flatten(fm.get(key)):
+            if value:
+                labels.add(value.casefold())
+                if segs := _segments(value):
+                    labels.add(segs[-1].casefold())
+    return frozenset(labels)
+
+
+def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], excluded: frozenset[str]) -> bool:
     if not excluded:
         return False
-    names = {_normalize(fm.get(k)) for k in _PROJECT_KEYS}
-    if len(rel_parts) > 2:  # documents/<subfolder>/.../<file>
-        names.add(_normalize(rel_parts[1]))
+    names: set[str] = set()
+    for key in _PROJECT_KEYS:
+        for value in _flatten(fm.get(key)):
+            names.add(value.casefold())
+            names |= {s.casefold() for s in _segments(value)}
+    names |= {p.casefold() for p in rel_parts[1:-1]}
     return bool(names & excluded)
+
+
+def _visibility_reasons(fm: dict[str, Any]) -> list[str]:
+    """Share only when visibility is absent or a known shared value; the key matches in any case."""
+    reasons: list[str] = []
+    for key, value in fm.items():
+        if str(key).strip().casefold() != "visibility":
+            continue
+        v = value.strip().casefold() if isinstance(value, str) else None
+        if v in SHARED_VISIBILITY:
+            continue
+        reason = "visibility_local" if v == "local" else "visibility_unknown"
+        if reason not in reasons:
+            reasons.append(reason)
+    return reasons
 
 
 # ---------------------------------------------------------------------------
@@ -348,16 +451,39 @@ def _held(kind: str, *reasons: str, **flags: bool) -> Decision:
     return Decision(False, list(reasons), "", kind, **flags)
 
 
-def _read(path: Path) -> str | None:
+def _read(path: Path) -> tuple[str | None, str | None]:
+    """(text, None) or (None, hold reason): a regular file, never through a symlink, capped."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        return path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, "symlink" if exc.errno == errno.ELOOP else "unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "unreadable"
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(MAX_NOTE_BYTES + 1)
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+    if len(data) > MAX_NOTE_BYTES:
+        return None, "too_large"
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "unreadable"
+
+
+def _is_plain_path(path: Path, kb: Path, rel: str) -> bool:
+    """True when no folder on the way from the KB root to the file is a symlink."""
+    return Path(os.path.realpath(path)) == Path(os.path.realpath(kb)) / rel
 
 
 def _shared_text(text: str, home_re: re.Pattern[str] | None) -> tuple[str, bool, bool]:
     stripped = _plugin_module("privacy_filter").strip_private(text)
     out = home_re.sub("~", stripped) if home_re else stripped
+    out = _GENERIC_HOME.sub("~", out)
     return out, stripped != text, out != stripped
 
 
@@ -365,13 +491,19 @@ def gate(
     path: Path,
     kb: Path,
     *,
-    exclude_projects: Iterable[str] = (),
+    policy: Policy | None = None,
     home: Path | None = None,
     scan: GitleaksScan | None = None,
     _notes: dict[Path, Decision] | None = None,
 ) -> Decision:
-    """May path (a file in KB kb) be shared, and as what text. Never writes."""
+    """May path (a file in KB kb) be shared, and as what text. Never writes.
+
+    policy defaults to the configured one; an unreadable config raises
+    OutboundConfigError, so nothing is allowed on a guess. scan stands in for
+    gitleaks (tests); without it gitleaks is used when on PATH.
+    """
     path, kb = Path(path), Path(kb)
+    policy = load_policy() if policy is None else policy
     home = Path.home() if home is None else home
     try:
         rel = path.relative_to(kb).as_posix()
@@ -380,14 +512,15 @@ def gate(
     kind = classify(rel)
     if kind not in ("note", "sidecar"):
         return _held(kind, f"never_shared:{kind}")
-    if path.is_symlink():
+    if not _is_plain_path(path, kb, rel):
         return _held(kind, "symlink")
-    raw = _read(path)
+    raw, why = _read(path)
     if raw is None:
-        return _held(kind, "unreadable")
+        return _held(kind, why or "unreadable")
     home_re = _home_pattern(home)
+    allow = policy.allow_without_gitleaks
     if kind == "sidecar":
-        return _gate_sidecar(path, kb, raw, home_re, exclude_projects, home, scan, _notes)
+        return _gate_sidecar(path, kb, raw, home_re, policy, home, scan, _notes)
 
     if not okf.has_frontmatter(raw):
         return _held(kind, "no_frontmatter")
@@ -395,17 +528,14 @@ def gate(
         fm, _body = okf.parse_note(raw)
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
-    reasons: list[str] = []
-    if _normalize(fm.get("visibility")) == "local":
-        reasons.append("visibility_local")
-    excluded = {_normalize(p) for p in exclude_projects if _normalize(p)}
-    if _in_excluded_project(fm, PurePosixPath(rel).parts, excluded):
+    reasons = _visibility_reasons(fm)
+    if _in_excluded_project(fm, PurePosixPath(rel).parts, policy.exclude_projects):
         reasons.append("excluded_project")
     if reasons:
         return _held(kind, *reasons)
 
     try:
-        rewritten = _rewrite_provenance(raw, fm, home)
+        rewritten = _rewrite_provenance(raw, fm, home, _project_labels(fm))
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
     text, stripped, home_changed = _shared_text(rewritten, home_re)
@@ -416,22 +546,26 @@ def gate(
     except ValueError:
         return _held(kind, "frontmatter_broken_by_strip", private_stripped=stripped)
     paths = rewritten != raw or home_changed
-    if secrets := secret_reasons(text, scan):
+    scanned = [raw] if text == raw else [raw, text]
+    if secrets := secret_reasons(scanned, scan, allow_without_scanner=allow):
         return _held(kind, *secrets, private_stripped=stripped, paths_rewritten=paths)
     return Decision(True, [], text, kind, private_stripped=stripped, paths_rewritten=paths)
 
 
-def _gate_sidecar(path, kb, raw, home_re, exclude_projects, home, scan, notes) -> Decision:
+def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision:
     note = path.with_name(path.name[: -len(SIDECAR_SUFFIX)] + ".md")
     if not note.is_file():
         return _held("sidecar", "orphan_sidecar")
     owner = notes.get(note) if notes is not None else None
     if owner is None:
-        owner = gate(note, kb, exclude_projects=exclude_projects, home=home, scan=scan)
+        owner = gate(note, kb, policy=policy, home=home, scan=scan)
     if not owner.allowed:
         return _held("sidecar", "note_held")
+    if owner.private_stripped:
+        return _held("sidecar", "private_note_sidecar")  # entities may come from the stripped span
     text, stripped, home_changed = _shared_text(raw, home_re)
-    if secrets := secret_reasons(text, scan):
+    scanned = [raw] if text == raw else [raw, text]
+    if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):
         return _held("sidecar", *secrets)
     return Decision(True, [], text, "sidecar", private_stripped=stripped, paths_rewritten=home_changed)
 
@@ -461,17 +595,20 @@ def _tally(decisions: list[Decision]) -> dict[str, Any]:
 def scan_kb(
     kb: Path,
     *,
-    exclude_projects: Iterable[str] = (),
+    policy: Policy | None = None,
     home: Path | None = None,
     scan: GitleaksScan | None = None,
 ) -> dict[str, Any]:
     """Read-only report over every file in kb: counts only, no names."""
     kb = Path(kb)
-    excluded = list(exclude_projects)
+    policy = load_policy() if policy is None else policy
     candidates: dict[str, list[Path]] = {"note": [], "sidecar": []}
     never: dict[str, int] = {}
     for root, dirs, files in os.walk(kb, followlinks=False):
         dirs.sort()
+        for d in dirs:
+            if (Path(root) / d).is_symlink():
+                never["symlink"] = never.get("symlink", 0) + 1
         for name in sorted(files):
             file = Path(root) / name
             kind = classify(file.relative_to(kb).as_posix())
@@ -479,15 +616,12 @@ def scan_kb(
                 candidates[kind].append(file)
             else:
                 never[kind] = never.get(kind, 0) + 1
-    notes = {p: gate(p, kb, exclude_projects=excluded, home=home, scan=scan) for p in candidates["note"]}
-    sidecars = [
-        gate(p, kb, exclude_projects=excluded, home=home, scan=scan, _notes=notes)
-        for p in candidates["sidecar"]
-    ]
+    notes = {p: gate(p, kb, policy=policy, home=home, scan=scan) for p in candidates["note"]}
+    sidecars = [gate(p, kb, policy=policy, home=home, scan=scan, _notes=notes) for p in candidates["sidecar"]]
     return {
         "notes": _tally(list(notes.values())),
         "sidecars": _tally(sidecars),
         "never_shared": dict(sorted(never.items())),
-        "gitleaks": "used" if gitleaks_available() else "absent",
-        "excluded_projects": len({_normalize(p) for p in excluded if _normalize(p)}),
+        "gitleaks": "used" if (scan is not None or gitleaks_available()) else "absent",
+        "excluded_projects": len(policy.exclude_projects),
     }

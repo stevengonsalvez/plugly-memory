@@ -37,7 +37,11 @@ def sync_check(kb: Path | None, as_json: bool):
     if not (root / DOCUMENTS_DIR).is_dir():
         click.echo(f"no {DOCUMENTS_DIR}/ under {root}", err=True)
         raise click.exceptions.Exit(2)
-    report = outbound.scan_kb(root, exclude_projects=outbound.exclude_projects_from_config())
+    try:
+        report = outbound.scan_kb(root, policy=outbound.load_policy())
+    except outbound.OutboundConfigError as exc:
+        click.echo(f"sync config error, nothing would be shared: {exc}", err=True)
+        raise click.exceptions.Exit(2) from exc
     if as_json:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
         return

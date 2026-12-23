@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -816,4 +817,5 @@ def test_init_ignores_the_write_lock_file(kb, monkeypatch, tmp_path):
 
     assert CliRunner().invoke(cli, ["init"]).exit_code == 0
 
-    assert note_identity.LOCK_NAME in (fresh / ".gitignore").read_text().splitlines()
+    ignored = subprocess.run(["git", "check-ignore", "-q", note_identity.LOCK_NAME], cwd=fresh, check=False)
+    assert ignored.returncode == 0
