@@ -4,7 +4,7 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
-## [Unreleased]
+## [6.1.0] - 2026-12-23
 
 ### Model daemon CPU
 
