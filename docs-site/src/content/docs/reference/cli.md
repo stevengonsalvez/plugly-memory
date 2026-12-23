@@ -351,7 +351,7 @@ Reports what would leave this machine and what the outbound gate holds back. Not
 
 `sync.exclude_projects` is the union of every `reflect.toml` layer (`~/.reflect/reflect.toml`, `./.reflect.toml`) and `REFLECT_SYNC_EXCLUDE_PROJECTS`. With `gitleaks` on `PATH` it runs once per note on stdin (about 0.4 s each), so a KB of a thousand files takes several minutes.
 
-Exit codes: **0** done, **2** no `documents/` under the KB, or a sync config layer that cannot be parsed or has a wrong type (nothing is reported as shareable).
+Exit codes: **0** done, **2** no `documents/` under the KB, or a sync config layer that cannot be read, parsed or has a wrong type (nothing is reported as shareable). A `sync.allow_without_gitleaks` set in `./.reflect.toml` is ignored with a warning on stderr.
 
 ```bash
 plugly-memory sync check --kb ./copy-of-kb --json
