@@ -1193,20 +1193,20 @@ def _create_report(target: Path) -> int:
               help="Write the changes (default: dry run, writes nothing)")
 @click.option("--i-have-a-backup", "backed_up", is_flag=True,
               help="Required to run on the live KB (~/.learnings, $GLOBAL_LEARNINGS_PATH, or the hooks' folder)")
-@click.option("--folded-list", "folded_list", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Also write the folded and review lists WITH titles and file names to this NEW file (mode 600)")
-def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[Path]):
-    """One-time migration to stable note ids (uid) and folded exact duplicates.
+@click.option("--review-list", "review_list", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Also write the review list WITH titles and file names to this NEW file (mode 600)")
+def migrate_ids(kb: Path, apply_: bool, backed_up: bool, review_list: Optional[Path]):
+    """One-time migration to stable note ids (uid).
 
-    Adds a uid to every note. Folds only notes with the same frontmatter id and the
-    same body after trimming: the newest stays, the rest get `status: superseded` and
-    `superseded_by`. Notes that share an id with another body, or share a title, are
-    only listed for you to decide; nothing about them changes. Never deletes or renames
-    a file. Dry run unless --apply. Reindex after applying: note text changed.
+    Adds a uid line to every note that has none and changes nothing else: no note is
+    folded, retired, renamed or deleted. Exact duplicates (same frontmatter id and same
+    body after trimming), notes sharing an id with another body, and notes sharing a
+    title are only listed for you to decide. Dry run unless --apply. Reindex after
+    applying: note text changed.
 
     Examples:
         reflect migrate-ids --kb ./copy-of-kb
-        reflect migrate-ids --kb ./copy-of-kb --apply --folded-list ./report.txt
+        reflect migrate-ids --kb ./copy-of-kb --apply --review-list ./report.txt
     """
     from reflect_kb import note_id_migration
 
@@ -1219,7 +1219,7 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     if not docs.is_dir():
         click.echo(f"no {DOCUMENTS_DIR}/ under {kb}", err=True)
         raise click.exceptions.Exit(2)
-    report_path = _check_report_path(folded_list, kb) if folded_list is not None else None
+    report_path = _check_report_path(review_list, kb) if review_list is not None else None
 
     try:
         report = note_id_migration.migrate(docs, apply=apply_)
@@ -1230,23 +1230,17 @@ def migrate_ids(kb: Path, apply_: bool, backed_up: bool, folded_list: Optional[P
     click.echo(f"files before: {report.files_before}")
     click.echo(f"files after: {report.files_after}")
     click.echo(f"notes given a uid: {report.uids_assigned}")
-    click.echo(f"groups folded: {report.groups_folded}")
-    click.echo(f"notes superseded: {report.notes_superseded}")
     click.echo(f"groups for the owner to review: {len(report.review)}")
     click.echo(f"notes without frontmatter (left as is): {report.notes_without_frontmatter}")
     click.echo(f"skipped (frontmatter not safe to edit, or changed during the run): {len(report.skipped)}")
-    click.echo("fold rule: same id and same trimmed body; same title or same id with another body only listed")
-    click.echo("group sizes: " + (", ".join(f"{s}x{c}" for s, c in sorted(report.group_sizes.items())) or "none"))
-    click.echo("folded list (live <- superseded, each as uid8/title-hash8):")
-    for line in report.anonymous_lines():
-        click.echo(f"  {line}")
+    click.echo("nothing is folded or retired: duplicates are only listed")
     click.echo("review list (nothing changed, each as uid8/title-hash8):")
     for line in report.anonymous_review_lines():
         click.echo(f"  {line}")
     if report_path is not None:
         with os.fdopen(_create_report(report_path), "w", encoding="utf-8") as fh:
             fh.write("\n".join(report.detailed_lines()) + "\n")
-    if apply_ and (report.uids_assigned or report.notes_superseded):
+    if apply_ and report.uids_assigned:
         click.echo("note text changed: run 'reflect reindex --force' to refresh the index")
 
 

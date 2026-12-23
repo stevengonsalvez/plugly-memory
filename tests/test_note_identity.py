@@ -278,39 +278,58 @@ def test_dry_run_reports_and_writes_nothing(copy):
     counts = _counts(result.output)
     assert counts["files before"] == counts["files after"] == 15
     assert counts["notes given a uid"] == 13     # every note with frontmatter but the one that has a uid
-    assert counts["groups folded"] == 1          # only dupe-old/mid/new: same id AND same trimmed body
-    assert counts["notes superseded"] == 2
-    assert counts["groups for the owner to review"] == 2   # same id other body; same title
+    assert "groups folded" not in counts and "notes superseded" not in counts   # nothing is ever folded
+    assert counts["groups for the owner to review"] == 3   # same id+body; same id other body; same title
     assert "mode: dry-run" in result.output
     assert _snapshot(copy) == before
 
 
-def test_apply_folds_only_same_id_and_same_body_and_is_idempotent(copy):
+def test_apply_only_adds_a_uid_line_folds_nothing_and_is_idempotent(copy):
     paths = _seed_kb(copy)
+    before = {name: p.read_text() for name, p in paths.items()}
 
     result = _migrate(copy, "--apply")
 
     assert result.exit_code == 0, result.output
     counts = _counts(result.output)
     assert counts["files before"] == counts["files after"] == len(_files(copy)) == 15
+    assert "groups folded" not in counts and "notes superseded" not in counts
 
-    fm = {name: _fm(p) for name, p in paths.items()}
-    assert all(okf.is_uid(f["uid"]) for f in fm.values())
-    assert fm["has-uid"]["uid"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    live = fm["dupe-new"]
-    assert "status" not in live
-    for old in ("dupe-old", "dupe-mid"):
-        assert fm[old]["status"] == "superseded" and fm[old]["superseded_by"] == live["uid"]
-    for untouched in ("split-a", "split-b", "t-old", "t-new", "hook-1", "hook-2", "hook-3", "hook-4", "solo"):
-        assert "status" not in fm[untouched], untouched
-    assert fm["gone"]["status"] == "superseded"
+    for name, p in paths.items():
+        fm = _fm(p)
+        assert okf.is_uid(fm["uid"]), name
+        old = before[name].splitlines()
+        new = p.read_text().splitlines()
+        added = [l for l in new if l not in old]
+        removed = [l for l in old if l not in new]
+        # a note that had no uid gains exactly one line, a note with a uid is byte-identical
+        assert removed == [] and len(added) == (0 if name == "has-uid" else 1), (name, added, removed)
+        if added:
+            assert added[0].startswith("uid: ")
+    for name in ("dupe-old", "dupe-mid", "dupe-new", "split-a", "t-old", "hook-1", "solo"):
+        fm = _fm(paths[name])
+        assert "status" not in fm and "superseded_by" not in fm, name   # no tombstone is ever written
+    assert _fm(paths["has-uid"])["uid"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
     after = _snapshot(copy)
     second = _migrate(copy)
-    assert {k: v for k, v in _counts(second.output).items() if k.startswith(("notes", "groups"))} == {
-        "notes given a uid": 0, "groups folded": 0, "notes superseded": 0, "groups for the owner to review": 2}
+    assert _counts(second.output)["notes given a uid"] == 0
+    assert _counts(second.output)["groups for the owner to review"] == 3
     assert _migrate(copy, "--apply").exit_code == 0
     assert _snapshot(copy) == after
+
+
+def test_exact_duplicates_are_only_listed_for_the_owner(copy, tmp_path):
+    _seed_kb(copy)
+    listing = tmp_path / "list.txt"
+
+    result = _migrate(copy, "--apply", "--review-list", str(listing))
+
+    assert result.exit_code == 0, result.output
+    text = listing.read_text()
+    assert "same id, same body" in text and "Cache invalidation final" in text
+    assert "same id, other body" in text and "same title" in text
+    assert "Cache invalidation" not in result.output          # titles never reach the output
 
 
 def test_different_unicode_forms_of_a_body_are_not_the_same_body(copy):
@@ -320,17 +339,17 @@ def test_different_unicode_forms_of_a_body_are_not_the_same_body(copy):
 
     counts = _counts(_migrate(copy, "--apply").output)
 
-    assert counts["groups folded"] == 0 and counts["groups for the owner to review"] == 1
+    assert counts["groups for the owner to review"] == 1
 
 
 def test_report_file_has_titles_review_list_and_the_output_has_none(copy, tmp_path):
     _seed_kb(copy)
     listing = tmp_path / "report.txt"
 
-    result = _migrate(copy, "--apply", "--folded-list", str(listing))
+    result = _migrate(copy, "--apply", "--review-list", str(listing))
 
     assert "Cache invalidation" not in result.output and "retries" not in result.output.lower()
-    assert re.search(r"^  [0-9a-z]{8}/[0-9a-f]{8} <- [0-9a-z]{8}/[0-9a-f]{8}, ", result.output, re.MULTILINE)
+    assert re.search(r"^  same id, same body: [0-9a-z]{8}/[0-9a-f]{8}, ", result.output, re.MULTILINE)
     text = listing.read_text()
     assert "Cache invalidation final" in text and "REVIEW" in text and "Split one" in text
     assert listing.stat().st_mode & 0o777 == 0o600
@@ -347,7 +366,7 @@ def test_report_is_created_exclusively_and_never_inside_a_notes_folder(copy, tmp
     link.symlink_to(target)
 
     for path in (inside, existing, link):
-        result = _migrate(copy, "--apply", "--folded-list", str(path))
+        result = _migrate(copy, "--apply", "--review-list", str(path))
         assert result.exit_code == 2, (path, result.output)
     assert _snapshot(copy) == before                 # refused before any write
     assert existing.read_text() == "keep me" and not target.exists() and not inside.exists()
@@ -406,20 +425,6 @@ def test_symlinked_documents_dir_of_the_live_kb_is_refused(kb, tmp_path):
         result = _migrate(sneaky, *args)
         assert result.exit_code == 2 and "refusing" in result.output
     assert _snapshot(kb) == before
-
-
-def test_add_after_a_fold_updates_the_live_note_not_a_superseded_copy(kb, tmp_path, copy, monkeypatch):
-    paths = _seed_kb(copy)
-    assert _migrate(copy, "--apply").exit_code == 0
-    dead_before = paths["dupe-mid"].read_text()
-    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(copy))   # `dupe-mid` sorts first and is a tombstone
-
-    _add(tmp_path, _note("Cache invalidation final", "fresh text", id="lrn-cache-aaaaaa"))
-
-    assert len(_files(copy)) == 15
-    assert "fresh text" in paths["dupe-new"].read_text()
-    assert "status" not in _fm(paths["dupe-new"])
-    assert paths["dupe-mid"].read_text() == dead_before and _fm(paths["dupe-mid"])["status"] == "superseded"
 
 
 def test_find_note_follows_superseded_by_when_every_copy_is_a_tombstone(kb):
@@ -496,16 +501,16 @@ def _tree(root: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted((root / "documents").iterdir())}
 
 
-def _assert_ends_right(root: Path, paths: dict[str, Path]) -> None:
+def _assert_ends_right(root: Path, paths: dict[str, Path], seed: dict[str, bytes]) -> None:
     fm = {name: _fm(p) for name, p in paths.items()}
     assert all(okf.is_uid(f["uid"]) for f in fm.values())
-    live = fm["dupe-new"]
-    assert "status" not in live
-    for old in ("dupe-old", "dupe-mid"):
-        assert fm[old]["status"] == "superseded" and fm[old]["superseded_by"] == live["uid"]
+    assert all("superseded_by" not in f for name, f in fm.items() if name != "gone")
     assert len(_files(root)) == 15
+    for name, p in paths.items():       # each note differs from its seed by at most the one uid line
+        old = seed[p.name].decode().splitlines()
+        assert [l for l in old if l not in p.read_text().splitlines()] == [], name
     again = _counts(_migrate(root).output)
-    assert again["notes given a uid"] == again["groups folded"] == again["notes superseded"] == 0
+    assert again["notes given a uid"] == 0
 
 
 def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monkeypatch):
@@ -521,10 +526,7 @@ def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monk
     monkeypatch.setattr(note_identity, "write_note", spy)
     assert _migrate(copy, "--apply").exit_code == 0
     total = len(writes)
-    assert total >= 13
-    # winners are written before the losers they are referenced by
-    first_loser = min(i for i, p in enumerate(writes) if p.name in ("dupe-old.md", "dupe-mid.md"))
-    assert writes.index(paths["dupe-new"]) < first_loser
+    assert total == 13          # one write per note that has no uid, nothing else
 
     for kill_at in range(1, total + 1):
         for p in _files(copy):
@@ -545,14 +547,14 @@ def test_a_run_killed_after_any_write_can_be_run_again_and_ends_right(copy, monk
         monkeypatch.setattr(note_identity, "write_note", real)
 
         assert _migrate(copy, "--apply").exit_code == 0, kill_at
-        _assert_ends_right(copy, paths)
+        _assert_ends_right(copy, paths, seed)
 
 
-def test_a_member_changed_between_scan_and_write_keeps_the_whole_group_untouched(copy, monkeypatch):
+def test_a_note_changed_between_scan_and_write_is_left_alone(copy, monkeypatch):
     from reflect_kb import note_id_migration
 
     paths = _seed_kb(copy)
-    target = paths["dupe-old"]                      # a loser, not the winner
+    target = paths["dupe-old"]
     reads: dict[Path, int] = {}
     real = note_identity.read_text
 
@@ -565,10 +567,9 @@ def test_a_member_changed_between_scan_and_write_keeps_the_whole_group_untouched
 
     report = note_id_migration.migrate(copy / "documents", apply=True)
 
-    assert report.groups_folded == 0 and report.skipped
-    for name in ("dupe-old", "dupe-mid", "dupe-new"):
-        assert _fm(paths[name]).get("status") != "superseded"
-    assert okf.is_uid(_fm(paths["solo"])["uid"])        # unrelated notes still migrate
+    assert report.skipped
+    assert "uid" not in _fm(target)                       # the changed note is not written over
+    assert okf.is_uid(_fm(paths["solo"])["uid"])          # the others still migrate
 
 
 def test_a_second_migration_cannot_run_while_one_holds_the_lock(copy):
@@ -789,10 +790,10 @@ def test_a_busy_migration_leaves_no_report_file_behind(copy, tmp_path):
     report = tmp_path / "report.txt"
     with open(copy / note_identity.LOCK_NAME, "a+") as held:
         _filelock.lock(held)
-        result = _migrate(copy, "--apply", "--folded-list", str(report))
+        result = _migrate(copy, "--apply", "--review-list", str(report))
 
     assert result.exit_code == 2 and not report.exists()
-    assert _migrate(copy, "--apply", "--folded-list", str(report)).exit_code == 0 and report.exists()
+    assert _migrate(copy, "--apply", "--review-list", str(report)).exit_code == 0 and report.exists()
 
 
 def test_fleet_dedupe_update_takes_the_kb_write_lock(kb, monkeypatch):
