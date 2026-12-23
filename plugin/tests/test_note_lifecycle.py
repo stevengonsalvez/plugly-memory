@@ -272,3 +272,10 @@ def test_the_status_readers_agree_on_every_note_shape():
     ]
     for text in shapes:
         assert note_lifecycle._is_tombstoned(text) == note_identity.is_tombstoned(note_identity.parse(text)), text
+
+
+def test_rebuild_does_not_add_a_table_to_a_db_that_has_no_pending_retirements(docs, conn):
+    note_lifecycle.rebuild_lifecycle(conn, docs)
+
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "note_tombstone_pending" not in tables

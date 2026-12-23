@@ -202,8 +202,14 @@ def _ensure_pending(conn: sqlite3.Connection) -> None:
     conn.execute(_PENDING_DDL)
 
 
+def _has_pending_table(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_tombstone_pending'").fetchone() is not None
+
+
 def pending_count(conn: sqlite3.Connection) -> int:
-    _ensure_pending(conn)
+    if not _has_pending_table(conn):
+        return 0
     return int(conn.execute("SELECT COUNT(*) FROM note_tombstone_pending").fetchone()[0])
 
 
@@ -222,7 +228,8 @@ def record_pending(conn: sqlite3.Connection, learning_id: str, status: str,
 
 def retry_pending(conn: sqlite3.Connection, docs_dir: Optional[Path] = None) -> int:
     """Try every kept retirement again; returns how many are now written (or have no note left)."""
-    _ensure_pending(conn)
+    if not _has_pending_table(conn):     # never create the table just to look: exports must round-trip
+        return 0
     rows = conn.execute(
         "SELECT learning_id, status, superseded_by_learning_id FROM note_tombstone_pending").fetchall()
     done = 0
