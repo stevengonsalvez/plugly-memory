@@ -46,7 +46,7 @@ Overrides:
 | `REFLECT_LEARNINGS_DIR` | Directory the mini-learning and permission hooks write to (default `~/.learnings/documents`). Hooks get it from the Claude settings `env`; a CLI shell may not have it, so the hooks and `plugly-memory` can point at different directories. Set it in both places, or leave it unset. |
 
 :::note
-`plugly-memory init` creates `documents/` and `nano_graphrag_cache/`, runs `git init`, and writes `.gitignore` with `.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`, `.notes-write.lock` (the write lock beside `documents/`; an existing KB's `.gitignore` is not rewritten, add it by hand). Notes are meant to be committed; the index is not.
+`plugly-memory init` creates `documents/` and `nano_graphrag_cache/`, runs `git init`, and writes `.gitignore` with `.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`, `.notes-write.lock` (the write lock beside `documents/`), and the rest of the never-shared files listed under [What leaves the machine](#what-leaves-the-machine) (an existing KB's `.gitignore` is not rewritten, add the lines by hand). Notes are meant to be committed; the index is not.
 :::
 
 ## Ids and file names
@@ -310,6 +310,40 @@ Notes for each:
 - Supersession is recorded in the database (`is_latest`, `superseded_by_learning_id`, `supersedes_learning_id`). When the DB supersedes (contradiction) or retires (belief-revision DELETE) a learning, it also writes the tombstone into the note (`status`, `superseded_by: <uid>`; `note_lifecycle.tombstone_learning`), so the note carries its own lifecycle. `recall.py` drops a candidate that has `superseded_by` set, a `status` of `superseded`, `retired` or `archived`, an id found in `archived/` or `.forgotten/`, or a matching ledger row with `is_latest = 0` (or status `superseded` or `archived`). The ledger match goes through the note at the row's `artifact_path` or a shared `content_hash`; a row with neither cannot be linked to a note file. `REFLECT_RECALL_INCLUDE_SUPERSEDED=1` disables the filter. See [Index and storage](/plugly-memory/concepts/index-and-storage/).
 - Ledger statuses (`learnings.status`): `detected`, `pending`, `proposed`, `approved`, `materialized`, `indexed`, `recalled`, `superseded`, `reverted`, `rejected`, `archived`.
 - Updates to `/plugly-memory` project notes keep the previous form in an append-only `<slug>.history.yaml` (`snapshot_at`, `reason`, `content_hash`, `previous` as a literal block), so a git diff shows one added entry per update. Database-side history goes to `learning_history`.
+
+## What leaves the machine
+
+Nothing is synced yet. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note.
+
+| Class | Rule |
+|---|---|
+| Shared | Note markdown under `documents/` (top level and non-local subfolders) and the `.entities.yaml` sidecar of a shared note. Tombstoned notes (`status`, `superseded_by`) are shared like any note. |
+| Never shared | `reflect.db` and other databases, signals and history (`*.jsonl`, `*.history.yaml`), indexes and caches (`nano_graphrag_cache*`, `.venv`), locks, logs, `review-queue/`, `archived/`, `.forgotten/`, `.memory-ingest-log.yaml`, `shards/`, hidden files under `documents/`, and all of `documents/memories/` (raw originals stay on the machine). Anything else is also not shared. |
+| Held back whole | `visibility: local` in frontmatter; a `project` or `project_id` (or first subfolder of `documents/`) listed in `sync.exclude_projects`; a secret hit; frontmatter that cannot be parsed, or a note without frontmatter; an unreadable file or a symlink. A sidecar is held with its note. |
+| Changed in the shared copy | `<private>...</private>` spans removed; `source_path` made project-relative, or dropped when outside any project; `session_id` replaced by a 12-character hash (also in `provenance` and `sources`); the user's home prefix written as `~` anywhere in the text. |
+
+A secret hit never redacts and shares. It holds the whole note, with a reason, on three checks run on the shared text: the `scrub_secrets` patterns, the issue sanitizer's secret patterns, and `gitleaks` on the single note when the binary is on `PATH` (no network; a gitleaks failure also holds the note).
+
+Reasons `sync check` reports: `visibility_local`, `excluded_project`, `secret:<kind>`, `secret:gitleaks`, `scan_error:gitleaks`, `frontmatter_unparseable`, `frontmatter_broken_by_strip`, `no_frontmatter`, `unreadable`, `symlink`, `orphan_sidecar`, `note_held`.
+
+Setting the keys:
+
+```yaml
+# one note stays on this machine
+visibility: local
+```
+
+```toml
+# ~/.reflect/reflect.toml (or ./.reflect.toml): no note of these projects is shared
+[sync]
+exclude_projects = ["acme"]
+```
+
+`REFLECT_SYNC_EXCLUDE_PROJECTS` (comma-separated) overrides the file.
+
+:::caution
+The shared copy differs from the local note (paths, private spans). A sync step must treat the gate's text as the shared form and never write it back over the local note.
+:::
 
 ## Reading the KB without plugly-memory
 

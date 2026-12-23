@@ -159,6 +159,12 @@ Calibrated per-arm out-of-domain floors (`plugly-memory calibrate-thresholds`). 
 | `enabled` | bool | `true` | reserved | Nothing reads it. |
 | `log_level` | string | `"info"` | reserved | Nothing reads it. Env `REFLECT_LOG_LEVEL`. |
 
+### `[sync]`
+
+| Key | Type | Default | Status | Effect |
+|---|---|---|---|---|
+| `exclude_projects` | list of string | `[]` | live | Projects whose notes the outbound gate holds back (`plugly-memory sync check`). Matches a note's `project` or `project_id`, or its first subfolder under `documents/`, case-insensitively. Env `REFLECT_SYNC_EXCLUDE_PROJECTS`. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine). |
+
 ### Tables read by code but not in the shipped file
 
 | Table | Loader | Keys | Effect |
@@ -194,6 +200,7 @@ Plugin-side only. These overwrite the matching `reflect.toml` key after all file
 | `REFLECT_PROVIDERS` | comma list | `discovery.enabled_providers` |
 | `REFLECT_STALENESS_DAYS` | int | `discovery.staleness_days` (reserved) |
 | `REFLECT_LOG_LEVEL` | string | `telemetry.log_level` (reserved) |
+| `REFLECT_SYNC_EXCLUDE_PROJECTS` | comma list | `sync.exclude_projects` |
 | `REFLECT_RETENTION_DAYS` | int | `policies.retention_days` (reserved) |
 | `REFLECT_AUTO_APPROVE` | float | `policies.auto_approve_threshold` (reserved) |
 | `REFLECT_RECALL_CE_ENABLED` | bool | `recall.cross_encoder.enabled` (reserved) |
