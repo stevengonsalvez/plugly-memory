@@ -349,7 +349,7 @@ Reports what would leave this machine and what the outbound gate holds back. Not
 | `--kb DIR` | the live KB | KB home, the directory that holds `documents/`. Point it at a copy. |
 | `--json` | off | Machine output: `notes` and `sidecars` (`total`, `share`, `held`, `held_by_reason`, `private_spans_stripped`, `paths_rewritten`, the last two among notes that would be shared), `never_shared` (files by class), `gitleaks` (`used` or `absent`), `excluded_projects` (a count). |
 
-`sync.exclude_projects` is the union of every `reflect.toml` layer (`~/.reflect/reflect.toml`, `./.reflect.toml`) and `REFLECT_SYNC_EXCLUDE_PROJECTS`. With `gitleaks` on `PATH` it runs once per note on stdin (about 0.4 s each), so a KB of a thousand files takes several minutes.
+`sync.exclude_projects` is the union of every `reflect.toml` layer (the plugin default, `~/.reflect/reflect.toml`, `$REFLECT_STATE_DIR/reflect.toml`, `$REFLECT_CONFIG`, `./.reflect.toml`) and `REFLECT_SYNC_EXCLUDE_PROJECTS`. With `gitleaks` on `PATH` it runs once per note on stdin (about 0.4 s each), so a KB of a thousand files takes several minutes.
 
 Exit codes: **0** done, **2** no `documents/` under the KB, or a sync config layer that cannot be read, parsed or has a wrong type (nothing is reported as shareable). A `sync.allow_without_gitleaks` set in `./.reflect.toml` is ignored with a warning on stderr.
 
