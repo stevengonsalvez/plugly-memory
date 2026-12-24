@@ -304,6 +304,28 @@ def render_sidecar(learning: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+_UID_LINE = re.compile(r"^uid: ([0-7][0-9A-HJKMNP-TV-Z]{25})\s*$", re.MULTILINE)
+
+
+def _printed_uid(output: str) -> str:
+    """The note uid `reflect add` printed ('' when the CLI did not print one)."""
+    found = _UID_LINE.findall(output or "")
+    return found[-1] if found else ""
+
+
+def _note_path_for_uid(uid: str) -> str:
+    """The note carrying exactly this uid in the notes folder ('' when it cannot be told)."""
+    if not uid:
+        return ""
+    try:
+        import note_lifecycle
+
+        path = note_lifecycle._find_uid(note_lifecycle.documents_dir(), uid)
+        return str(path) if path else ""
+    except Exception:
+        return ""
+
+
 def execute_create(learning: dict, *, source_path: str, session_id: str,
                    reflect_bin: str) -> tuple[bool, str]:
     """Write .md + .entities.yaml, index via `reflect add --force`."""
@@ -329,9 +351,12 @@ def execute_create(learning: dict, *, source_path: str, session_id: str,
         # by recording a learnings row keyed on the transcript. The note already
         # landed, so a provenance-row failure is surfaced as a NON-fatal warning
         # (it does not reduce the capture count or force a retry). content_hash =
-        # the note id so a re-drain of the same learning updates instead of
-        # inserting a duplicate row.
+        # the uid `reflect add` printed (a re-drain adopts the existing note's uid), and
+        # artifact_path = that note, so a later retirement finds exactly this note.
+        # Without a printed uid (an older CLI) the legacy note id is kept.
         warn = ""
+        note_uid = _printed_uid(f"{proc.stdout}\n{proc.stderr}")    # the CLI prints its report on stderr
+        note_path = _note_path_for_uid(note_uid)
         try:
             import reflect_db
             cn = learning.get("confidence_num")
@@ -343,7 +368,8 @@ def execute_create(learning: dict, *, source_path: str, session_id: str,
                 title=str(learning.get("title", "") or "")[:200],
                 category=str(learning.get("category", "") or "Unknown"),
                 confidence_num=cn,
-                content_hash=_learning_id(learning),
+                content_hash=note_uid or _learning_id(learning),
+                artifact_path=note_path,
                 source_path=source_path,
                 source_memory_ids=[source_path] if source_path else None,
                 scope="global",
