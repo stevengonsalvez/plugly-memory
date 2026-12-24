@@ -826,3 +826,66 @@ def test_a_note_edited_during_the_write_is_not_overwritten_and_the_retirement_st
 
     assert "an editor's line" in note.read_text() and "status" not in _keys(note, "status")
     assert note_lifecycle.pending_count(conn) == 1
+
+
+# ── codex round 1 ───────────────────────────────────────────────────────────
+
+
+def test_codex1_a_drained_learning_is_recorded_with_the_uid_so_its_retirement_finds_the_note(docs, conn, tmp_path, monkeypatch):
+    import stat as stat_mod
+    import drain_extract
+
+    kb_home = docs.parent
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(kb_home))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("REFLECT_DB_PATH", str(tmp_path / "reflect.db"))
+    wrapper = tmp_path / "reflect-wrapper"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'from reflect_kb.cli.learnings_cli import cli; cli()' \"$@\"\n")
+    wrapper.chmod(wrapper.stat().st_mode | stat_mod.S_IXUSR)
+    learning = {"title": "Pin the engine version", "category": "ops", "key_insight": "k", "rule": "Always pin",
+                "problem": "p", "fix": "f", "body": "## Problem\nfirst"}
+
+    ok, warn = drain_extract.execute_create(learning, source_path="s", session_id="s1", reflect_bin=str(wrapper))
+    assert ok, warn
+    ok, warn = drain_extract.execute_create({**learning, "body": "## Problem\nsecond"}, source_path="s",
+                                            session_id="s2", reflect_bin=str(wrapper))   # a re-drain adopts the uid
+    assert ok, warn
+
+    (note,) = list(docs.glob("*.md"))
+    uid = _keys(note, "uid")["uid"]
+    c = reflect_db.init_db(tmp_path / "reflect.db")
+    rows = c.execute("SELECT id, content_hash, artifact_path FROM learnings").fetchall()
+    assert rows and all(r[1] == uid and Path(r[2]).resolve() == note.resolve() for r in rows)
+    reflect_db.update_learning_status(rows[0][0], "reverted", conn=c)
+    assert _keys(note, "status") == {"status": "retired"} and note_lifecycle.pending_count(c) == 0
+
+
+def test_codex2_a_uid_carried_by_two_notes_keeps_the_retirement_pending(docs, conn):
+    uid = okf_profile.new_uid()
+    a = _note(docs, "a-copy", "lrn-twin-111111", uid=uid)
+    b = _note(docs, "b-copy", "lrn-twin-111111", uid=uid)
+    lid = reflect_db.add_learning("twin", content_hash=uid, conn=conn)
+    before = (a.read_bytes(), b.read_bytes())
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert (a.read_bytes(), b.read_bytes()) == before
+    (row,) = note_lifecycle.pending_rows(conn, docs)
+    assert "several notes" in row["error"]
+
+
+def test_codex7_reindex_gets_an_absolute_path_for_a_relative_import_target(tmp_path, monkeypatch):
+    import identity_env
+
+    calls = []
+    monkeypatch.setattr(identity_env, "find_cli", lambda: "fake-cli")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "restored").mkdir()
+
+    assert kb_import._reindex(Path("restored")) is True
+
+    (cmd, kw), = calls
+    assert kw["env"]["GLOBAL_LEARNINGS_PATH"] == str((tmp_path / "restored").resolve())
+    assert Path(kw["cwd"]).is_absolute()
