@@ -168,6 +168,10 @@ def _resolve_note_target_unchecked(
     try:
         if source.resolve().parent == docs_dir.resolve():
             existing, how = source, "self"
+            if src_uid:      # an in-place add of a copy would leave two notes with one uid for good
+                carriers = note_identity.find_by_uid(docs_dir, src_uid)
+                if any(not os.path.samefile(p, source) for p in carriers):
+                    _refuse_ambiguous("uid", carriers)
     except OSError:
         pass
     if existing is None and src_uid:
@@ -220,10 +224,12 @@ def _write_note_under_lock(
                       f"nothing was written. Run the add again.[/red]")
         sys.exit(2)
     _confirm_overwrite(dest, how, force)
-    # What the replacement is made from: the file itself for an in-place edit, else the target's bytes.
-    expect = raw if how == "self" else (note_identity.read_bytes(dest) if how != "new" else None)
 
     for _attempt in range(5):
+        # What the replacement is made from, taken for the target found NOW (a retry may find another):
+        # the file itself for an in-place edit, else the target's bytes. A target that cannot be read
+        # is never overwritten.
+        expect = _expected_bytes(dest, how, raw)
         stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
         if how != "new":
             if stored is not raw or source.resolve() != dest.resolve():
@@ -251,6 +257,18 @@ def _write_note_under_lock(
         content = stored.decode("utf-8")
 
     return content, dest, uid, how
+
+
+def _expected_bytes(dest: Path, how: str, raw: bytes) -> Optional[bytes]:
+    if how == "new":
+        return None
+    if how == "self":
+        return raw
+    current = note_identity.read_bytes(dest)
+    if current is None:
+        console.print(f"[red]Error: {dest.name} cannot be read, so it is not overwritten.[/red]")
+        sys.exit(2)
+    return current
 
 
 def _confirm_overwrite(dest: Path, how: str, force: bool) -> None:
@@ -310,8 +328,8 @@ def _stored_text(
         except (UnicodeDecodeError, ValueError) as e:
             console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
             sys.exit(2)
-    if how != "new" and not (how == "self" and stored is raw):
-        # A note's uid is permanent: never replace the destination with bytes that do not carry it.
+    if how != "new":
+        # A note's uid is permanent: never store bytes that do not carry the selected uid.
         try:
             final = okf.read_keys(stored.decode("utf-8"), "uid").get("uid")
         except (UnicodeDecodeError, ValueError):
@@ -644,7 +662,11 @@ def embed(query: str):
     "--restore", is_flag=True, default=False,
     help="Let this file's status/superseded_by replace a retired or superseded note's tombstone.",
 )
-def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
+@click.option(
+    "--porcelain", is_flag=True, default=False,
+    help="Also print one JSON line {\"uid\", \"path\"} on stdout for the stored note (for scripts).",
+)
+def add(file_path: str, entities: Optional[str], force: bool, restore: bool, porcelain: bool = False):
     """Add a learning document to the knowledge base.
 
     The document should have YAML frontmatter with at least:
@@ -682,6 +704,8 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         content, dest, uid, how = _write_note_under_lock(repo, source, raw, frontmatter, body, force, restore)
     finally:
         note_identity.release_kb_write_lock(lock)
+    if porcelain:     # machine-readable, on stdout: the human report (stderr) wraps and colours
+        click.echo(json.dumps({"uid": uid, "path": str(dest)}), nl=True)
 
     # Load or auto-generate entity sidecar
     entities_formatted = None
