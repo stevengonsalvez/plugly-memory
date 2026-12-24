@@ -222,7 +222,7 @@ def test_absent_visibility_is_shared(kb):
 
 def test_a_second_visibility_key_in_other_case_still_holds(kb):
     d = run_gate(make_note(kb, fm={"visibility": "shared", "Visibility": "local"}), kb)
-    assert d.reasons == ["visibility_local"]
+    assert not d.allowed and d.reasons == ["duplicate_key"]
 
 
 # ---------------------------------------------------------------- projects
@@ -256,7 +256,8 @@ def test_excluded_project_is_held(kb, fm, sub):
 def test_exclusion_also_matches_folders_in_source_paths(kb, fm):
     note = make_note(kb, fm=fm)
     assert run_gate(note, kb, policy=Policy(frozenset({"acme"}))).reasons == ["excluded_project"]
-    assert run_gate(note, kb).allowed
+    plain_string_source = isinstance(fm.get("sources", [{}])[0], str)
+    assert run_gate(note, kb).allowed is not plain_string_source
 
 
 # ---------------------------------------------------------------- config
@@ -737,9 +738,9 @@ def test_other_users_home_paths_become_tilde_too(kb, home):
 def test_home_prefix_in_a_sidecar_becomes_tilde(kb, home):
     make_note(kb, "n.md")
     side = kb / "documents" / "n.entities.yaml"
-    side.write_text(f"document_id: n\nnote: {home}/x\n")
+    side.write_text(f"document_id: n\nentities:\n  - name: a\n    description: {home}/x\n")
     d = run_gate(side, kb, home=home)
-    assert d.allowed and d.text == "document_id: n\nnote: ~/x\n"
+    assert d.allowed and d.text == "document_id: n\nentities:\n  - name: a\n    description: ~/x\n"
 
 
 def test_sidecar_follows_its_note(kb, home):
@@ -991,19 +992,192 @@ def test_a_relative_source_resource_with_dotdot_is_dropped(kb, res):
 
     assert d.allowed and ".." not in d.text and "src/ok.py" in d.text and d.paths_rewritten
 
+def test_scan_kb_does_not_keep_every_shared_body_in_memory(kb, monkeypatch):
+    import gc
+    import weakref
 
-def test_scan_kb_does_not_keep_every_shared_body_in_memory(kb):
-    import tracemalloc
+    seen: list[weakref.ref] = []
+    real = outbound.gate
 
-    blob = "word " * (200 * 1024)  # about 1 MiB per note
-    for i in range(30):
-        make_note(kb, name=f"n{i}.md", body=blob)
-    tracemalloc.start()
-    try:
-        report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
+    def spy(*a, **kw):
+        d = real(*a, **kw)
+        seen.append(weakref.ref(d))
+        return d
 
-    assert report["notes"]["share"] == 30
-    assert peak < 12 * 1024 * 1024
+    for i in range(3):
+        make_note(kb, name=f"n{i}.md")
+    monkeypatch.setattr(outbound, "gate", spy)
+    report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
+    gc.collect()
+
+    assert report["notes"]["share"] == 3 and len(seen) == 3
+    assert [r() for r in seen if r() is not None and r().text] == []
+
+
+# ------------------------------------------------------------ codex round 2
+
+
+@pytest.fixture
+def deadline():
+    import signal
+
+    def boom(*_):
+        raise TimeoutError("gate did not finish")
+
+    old = signal.signal(signal.SIGALRM, boom)
+    signal.alarm(10)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, old)
+
+
+@pytest.mark.parametrize("lines", [
+    "<<: {visibility: local}\n<<: {visibility: shared}\n",
+    "<<: {visibility: local}\n",
+    "p: &p {a: 1}\n",
+    "p: &p [1]\nq: *p\n",
+    "p: &p {session_id: RAWSESS}\nprovenance: *p\n",
+    "a: &x [*x]\n",
+    "a: &x {b: *x}\n",
+    "!!merge '<<': {visibility: local}\n",
+])
+def test_yaml_anchors_aliases_and_merge_keys_hold_the_note(kb, deadline, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert not d.allowed and d.reasons == ["yaml_alias"]
+
+
+def test_a_quoted_merge_looking_key_is_an_ordinary_key(kb):
+    assert run_gate(make_note(kb, raw=_raw('"<<": x\n')), kb).allowed
+
+
+def test_a_recursive_alias_cannot_stall_scan_kb(kb, deadline):
+    make_note(kb, name="loop.md", raw=_raw("a: &x [*x]\n"))
+    make_note(kb, name="ok.md")
+    report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
+
+    assert report["notes"]["held_by_reason"] == {"yaml_alias": 1} and report["notes"]["share"] == 1
+
+
+@pytest.mark.parametrize("lines", [
+    "sources:\n  resource: /opt/secretproj/a.py\n",
+    "sources: /opt/secretproj/a.py\n",
+    "sources:\n  - /opt/secretproj/a.py\n",
+    "sources:\n  - resource: [a]\n",
+    "sources:\n  - resource: 5\n",
+    "provenance:\n  - session_id: RAWSESS\n",
+    "provenance: RAWSESS\n",
+])
+def test_a_container_of_the_wrong_type_holds_the_note(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert not d.allowed and d.reasons == ["provenance_unsupported"]
+
+
+def test_a_session_id_inside_sources_is_hashed(kb):
+    d = run_gate(make_note(kb, raw=_raw("sources:\n  - resource: src/a.py\n    session_id: RAWSESS\n")), kb)
+
+    assert d.allowed and "RAWSESS" not in d.text
+    assert okf.parse_note(d.text)[0]["sources"][0]["session_id"] == outbound.short_hash("RAWSESS")
+
+
+@pytest.mark.parametrize("lines", [
+    "Session_ID: RAWSESS\n",
+    "SESSION_ID: RAWSESS\n",
+    "Provenance:\n  Session_ID: RAWSESS\n",
+    "Sources:\n  - Resource: src/a.py\n    Session_ID: RAWSESS\n",
+])
+def test_private_field_names_match_in_any_letter_case(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert d.allowed and "RAWSESS" not in d.text
+
+
+@pytest.mark.parametrize("lines", [
+    "Source_Path: ../a/b.py\n",
+    "Provenance:\n  SOURCE_PATH: ../a/b.py\n",
+    "Sources:\n  - RESOURCE: ../a/b.py\n",
+])
+def test_private_paths_are_dropped_in_any_letter_case(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert d.allowed and ".." not in d.text
+
+
+@pytest.mark.parametrize("key", ["Project", "PROJECT_ID", "project_ID"])
+def test_an_excluded_project_matches_in_any_key_case(kb, key):
+    d = run_gate(make_note(kb, raw=_raw(f"{key}: secret-proj\n")), kb,
+                 policy=Policy(exclude_projects=frozenset({"secret-proj"})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("lines", [
+    "Session_ID: a\nsession_id: b\n",
+    "project: a\nProject: b\n",
+    "provenance:\n  Session_ID: a\n  session_id: b\n",
+    "sources:\n  - resource: a\n    resource: b\n",
+])
+def test_a_key_repeated_in_two_letter_cases_or_in_a_list_item_is_a_duplicate(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert not d.allowed and d.reasons == ["duplicate_key"]
+
+
+@pytest.mark.parametrize("res", [
+    "C:..\\secret\\a.py", "C:secret\\a.py", "c:a.py",
+    "file:///opt/secretproj/a.py", "FILE:///opt/secretproj/a.py", "file:/opt/secretproj/a.py",
+])
+def test_drive_relative_paths_and_file_uris_are_dropped(kb, res):
+    for lines in (f"source_path: {_yaml(res)}\n", f"sources:\n  - resource: {_yaml(res)}\n"):
+        d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+        assert d.allowed and "secretproj" not in d.text and "secret" not in d.text and d.paths_rewritten
+
+
+def test_a_malformed_block_is_held_not_assumed_clean():
+    assert outbound._yaml_shape_reason("a: [\n") == "frontmatter_unparseable"
+    assert outbound._yaml_shape_reason("a: 1\n---\nb: 2\n") == "frontmatter_unparseable"
+
+
+# sidecars: the writer emits document_id, extracted_at, entities, relationships and nothing else.
+
+
+def _sidecar(kb: Path, text: str) -> Path:
+    make_note(kb)
+    side = kb / "documents" / "n.entities.yaml"
+    side.write_text(text)
+    return side
+
+
+GOOD_SIDECAR = "document_id: x\nextracted_at: t\nentities:\n  - name: A\n    type: t\nrelationships: []\n"
+
+
+def test_a_plain_sidecar_is_still_shared(kb):
+    assert run_gate(_sidecar(kb, GOOD_SIDECAR), kb).allowed
+
+
+@pytest.mark.parametrize("extra, reason", [
+    ("source_path: /opt/secretproj/a.py\n", "sidecar_unexpected_key"),
+    ("Session_ID: RAWSESS\n", "sidecar_unexpected_key"),
+    ("project: other\n", "sidecar_unexpected_key"),
+    ("p: &p [1]\n", "yaml_alias"),
+    ("<<: {a: 1}\n", "yaml_alias"),
+    ("document_id: y\n", "duplicate_key"),
+    ("a: [\n", "frontmatter_unparseable"),
+])
+def test_a_sidecar_with_unexpected_content_is_held(kb, extra, reason):
+    d = run_gate(_sidecar(kb, GOOD_SIDECAR + extra), kb)
+
+    assert not d.allowed and d.reasons == [reason]
+
+
+def test_a_private_field_nested_in_a_sidecar_entity_is_held(kb):
+    d = run_gate(_sidecar(kb, GOOD_SIDECAR.replace("    type: t\n", "    type: t\n    source_path: /x/y\n")), kb)
+
+    assert d.reasons == ["sidecar_unexpected_key"]
+
+
+@pytest.mark.parametrize("text", ["", "- a\n- b\n", "just text\n"])
+def test_a_sidecar_that_is_not_a_mapping_is_held(kb, text):
+    assert run_gate(_sidecar(kb, text), kb).reasons == ["frontmatter_unparseable"]

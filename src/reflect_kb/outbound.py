@@ -316,6 +316,9 @@ def _home_pattern(home: Path | None) -> re.Pattern[str] | None:
     return re.compile(r"(?<![\w.-])(?:" + "|".join(map(re.escape, forms)) + r")(?![\w-])")
 
 
+_DRIVE_RELATIVE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+
 def _is_absolute(value: str) -> bool:
     return value.startswith(("/", "~")) or PureWindowsPath(value).is_absolute()
 
@@ -331,7 +334,7 @@ def shared_path(value: str, home: Path | None, labels: frozenset[str] = frozense
     the home prefix); a path with no such folder is dropped (None).
     """
     segs = _segments(value)
-    if ".." in segs:
+    if ".." in segs or _DRIVE_RELATIVE.match(value) or value[:5].casefold() == "file:":
         return None
     if not _is_absolute(value):
         return value
@@ -351,59 +354,91 @@ def short_hash(value: str) -> str:
 
 
 class _UnsupportedIdentifier(ValueError):
-    """A source_path or session_id of a type the gate cannot rewrite."""
+    """A provenance value of a type or shape the gate cannot rewrite."""
+
+
+def _ci_keys(mapping: dict[Any, Any], name: str) -> list[Any]:
+    """Actual keys of mapping that equal name in any letter case."""
+    return [k for k in mapping if str(k).strip().casefold() == name]
+
+
+def _ci_values(mapping: dict[Any, Any], *names: str) -> list[Any]:
+    return [mapping[k] for name in names for k in _ci_keys(mapping, name)]
 
 
 def _fix_provenance(container: dict[str, Any], home: Path | None, labels: frozenset[str]) -> dict[str, Any]:
     out = dict(container)
-    path = out.get("source_path")
-    if path is not None and not isinstance(path, str):
-        raise _UnsupportedIdentifier("source_path")
-    if isinstance(path, str):
+    for key in _ci_keys(out, "source_path"):
+        path = out[key]
+        if path is None:
+            continue
+        if not isinstance(path, str):
+            raise _UnsupportedIdentifier("source_path")
         new = shared_path(path, home, labels)
         if new is None:
-            out.pop("source_path")
+            out.pop(key)
         else:
-            out["source_path"] = new
-    sid = out.get("session_id")
-    if isinstance(sid, (int, float)) and not isinstance(sid, bool):
-        sid = str(sid)
-    if sid is not None and not isinstance(sid, str):
-        raise _UnsupportedIdentifier("session_id")
-    if sid is not None:
-        out["session_id"] = short_hash(sid)
+            out[key] = new
+    for key in _ci_keys(out, "session_id"):
+        sid = out[key]
+        if isinstance(sid, (int, float)) and not isinstance(sid, bool):
+            sid = str(sid)
+        if sid is None:
+            continue
+        if not isinstance(sid, str):
+            raise _UnsupportedIdentifier("session_id")
+        out[key] = short_hash(sid)
     return out
 
 
-def _fix_sources(sources: list[Any], home: Path | None, labels: frozenset[str]) -> list[Any]:
+def _fix_sources(sources: Any, home: Path | None, labels: frozenset[str]) -> list[Any]:
+    if sources is None:
+        return []
+    if not isinstance(sources, list):
+        raise _UnsupportedIdentifier("sources")
     kept: list[Any] = []
     for entry in sources:
-        res = entry.get("resource") if isinstance(entry, dict) else None
-        if isinstance(res, str) and res.startswith("session:"):
-            entry = {**entry, "resource": "session:" + short_hash(res[len("session:"):])}
-        elif isinstance(res, str):
-            new = shared_path(res, home, labels)
-            if new is None:
+        if not isinstance(entry, dict):
+            raise _UnsupportedIdentifier("sources entry")
+        entry = _fix_provenance(entry, home, labels)
+        drop = False
+        for key in _ci_keys(entry, "resource"):
+            res = entry[key]
+            if res is None:
                 continue
-            entry = {**entry, "resource": new}
-        kept.append(entry)
+            if not isinstance(res, str):
+                raise _UnsupportedIdentifier("resource")
+            if res.startswith("session:"):
+                entry[key] = "session:" + short_hash(res[len("session:"):])
+            elif (new := shared_path(res, home, labels)) is None:
+                drop = True
+            else:
+                entry[key] = new
+        if not drop:
+            kept.append(entry)
     return kept
 
 
 def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> str:
     """Rewrite source_path / session_id (top level, provenance, sources[]) in the frontmatter."""
     updates: dict[str, Any] = {}
-    present = {k: fm[k] for k in PRIVATE_FIELDS if k in fm}
+    present = {k: fm[k] for name in PRIVATE_FIELDS for k in _ci_keys(fm, name)}
     fixed = _fix_provenance(present, home, labels)
     for key, old in present.items():
         if fixed.get(key) != old:
             updates[key] = fixed.get(key, okf._DELETE)
-    prov = fm.get("provenance")
-    if isinstance(prov, dict) and _fix_provenance(prov, home, labels) != prov:
-        updates["provenance"] = _fix_provenance(prov, home, labels)
-    sources = fm.get("sources")
-    if isinstance(sources, list) and _fix_sources(sources, home, labels) != sources:
-        updates["sources"] = _fix_sources(sources, home, labels) or okf._DELETE
+    for key in _ci_keys(fm, "provenance"):
+        prov = fm[key]
+        if prov is None:
+            continue
+        if not isinstance(prov, dict):
+            raise _UnsupportedIdentifier("provenance")
+        if (new := _fix_provenance(prov, home, labels)) != prov:
+            updates[key] = new
+    for key in _ci_keys(fm, "sources"):
+        sources = fm[key]
+        if (new := _fix_sources(sources, home, labels)) != (sources or []):
+            updates[key] = new or okf._DELETE
     return okf._with_frontmatter(text, updates) if updates else text
 
 
@@ -419,18 +454,17 @@ def _flatten(value: Any) -> list[str]:
 
 def _source_values(fm: dict[str, Any]) -> list[str]:
     """Every path-like source the note names, as written (before any rewrite)."""
-    return _flatten(fm.get("source_path")) + _flatten(fm.get("provenance")) + _flatten(fm.get("sources"))
+    return _flatten(_ci_values(fm, "source_path", "provenance", "sources"))
 
 
 def _project_labels(fm: dict[str, Any]) -> frozenset[str]:
     """Names the note gives its project: each value, and the last folder of a path value."""
     labels: set[str] = set()
-    for key in _PROJECT_KEYS:
-        for value in _flatten(fm.get(key)):
-            if value:
-                labels.add(value.casefold())
-                if segs := _segments(value):
-                    labels.add(segs[-1].casefold())
+    for value in _flatten(_ci_values(fm, *_PROJECT_KEYS)):
+        if value:
+            labels.add(value.casefold())
+            if segs := _segments(value):
+                labels.add(segs[-1].casefold())
     return frozenset(labels)
 
 
@@ -438,37 +472,52 @@ def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], exclude
     if not excluded:
         return False
     names: set[str] = set()
-    for key in _PROJECT_KEYS:
-        for value in _flatten(fm.get(key)):
-            names.add(value.casefold())
-            names |= {s.casefold() for s in _segments(value)}
+    for value in _flatten(_ci_values(fm, *_PROJECT_KEYS)):
+        names.add(value.casefold())
+        names |= {s.casefold() for s in _segments(value)}
     names |= {p.casefold() for p in rel_parts[1:-1]}
     for value in _source_values(fm):
         names |= {s.casefold() for s in _segments(value)}
     return bool(names & excluded)
 
 
-def _has_duplicate_key(raw: str) -> bool:
-    """True when any mapping in the frontmatter block repeats a key."""
-    lines = raw.split("\n")
-    end = okf._closing_delimiter(lines)
-    if end is None:
-        return False
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
+def _yaml_shape_reason(block: str) -> str | None:
+    """Why a YAML block cannot be judged safely, or None.
+
+    Anchors, aliases and merge keys can hide or copy a value, and a repeated key
+    (in any letter case) is resolved by the loader to the last copy: all are held.
+    Events are read first so a recursive alias is never walked.
+    """
     try:
-        root = yaml.compose("\n".join(lines[1:end]), Loader=yaml.SafeLoader)
+        for ev in yaml.parse(block, Loader=yaml.SafeLoader):
+            if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) is not None:
+                return "yaml_alias"
+            if isinstance(ev, yaml.ScalarEvent) and (
+                ev.tag == _MERGE_TAG or (ev.value == "<<" and ev.tag is None and ev.style is None)
+            ):
+                return "yaml_alias"
+        root = yaml.compose(block, Loader=yaml.SafeLoader)
     except yaml.YAMLError:
-        return False
+        return "frontmatter_unparseable"
+    seen: set[int] = set()
     stack = [root]
     while stack:
         node = stack.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
         if isinstance(node, yaml.MappingNode):
-            keys = [k.value for k, _ in node.value if isinstance(k, yaml.ScalarNode) and k.tag != "tag:yaml.org,2002:merge"]
+            keys = [str(k.value).strip().casefold() if isinstance(k, yaml.ScalarNode) else repr(id(k))
+                    for k, _ in node.value]
             if len(keys) != len(set(keys)):
-                return True
+                return "duplicate_key"
             stack.extend(x for pair in node.value for x in pair)
         elif isinstance(node, yaml.SequenceNode):
             stack.extend(node.value)
-    return False
+    return None
 
 
 def _visibility_reasons(fm: dict[str, Any]) -> list[str]:
@@ -584,12 +633,13 @@ def gate(
         return _held(kind, "no_frontmatter")
     if not okf.has_closing_fence(raw):  # a legacy glued fence can hide keys in the body
         return _held(kind, "frontmatter_unclosed")
+    lines = raw.split("\n")
+    if shape := _yaml_shape_reason("\n".join(lines[1:okf._closing_delimiter(lines)])):
+        return _held(kind, shape)
     try:
         fm, _body = okf.parse_note(raw)
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
-    if _has_duplicate_key(raw):  # safe_load keeps the last copy, so a held value could be hidden
-        return _held(kind, "duplicate_key")
     reasons = _visibility_reasons(fm)
     if _in_excluded_project(fm, PurePosixPath(rel).parts, policy.exclude_projects):
         reasons.append("excluded_project")
@@ -616,6 +666,34 @@ def gate(
     return Decision(True, [], text, kind, private_stripped=stripped, paths_rewritten=paths)
 
 
+# The writer (entity_store) emits exactly these keys; anything else could carry a path or an id.
+_SIDECAR_KEYS = {"document_id", "extracted_at", "entities", "relationships"}
+_SIDECAR_ITEM_KEYS = {
+    "entities": {"name", "type", "description"},
+    "relationships": {"source", "target", "type", "description", "strength"},
+}
+
+
+def _sidecar_reason(raw: str) -> str | None:
+    if shape := _yaml_shape_reason(raw):
+        return shape
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        return "frontmatter_unparseable"
+    if not isinstance(data, dict):
+        return "frontmatter_unparseable"
+    if set(data) - _SIDECAR_KEYS:
+        return "sidecar_unexpected_key"
+    for name, allowed in _SIDECAR_ITEM_KEYS.items():
+        items = data.get(name)
+        if items is None:
+            continue
+        if not isinstance(items, list) or any(not isinstance(i, dict) or set(i) - allowed for i in items):
+            return "sidecar_unexpected_key"
+    return None
+
+
 def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision:
     note = path.with_name(path.name[: -len(SIDECAR_SUFFIX)] + ".md")
     if not note.is_file():
@@ -627,6 +705,8 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
         return _held("sidecar", "note_held")
     if owner.private_stripped:
         return _held("sidecar", "private_note_sidecar")  # entities may come from the stripped span
+    if bad := _sidecar_reason(raw):
+        return _held("sidecar", bad)
     text, stripped, home_changed = _shared_text(raw, home_re)
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):
