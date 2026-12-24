@@ -211,11 +211,13 @@ def _inside(docs_dir: Path, path: Path) -> bool:
 
 
 def _find_uid(docs_dir: Path, uid: str) -> Optional[Path]:
-    """The note carrying exactly this uid. A note that cannot be read could be it: TombstoneWriteError."""
-    for path, text in _notes(docs_dir, strict=True):
-        if uid in text and _keys_of(path, text).get("uid") == uid:
-            return path
-    return None
+    """The one note carrying exactly this uid (None when none; several is UnresolvedNote). A note that
+    cannot be read could be it: TombstoneWriteError."""
+    found = [path for path, text in _notes(docs_dir, strict=True)
+             if uid in text and _keys_of(path, text).get("uid") == uid]
+    if len(found) > 1:
+        raise UnresolvedNote("several notes carry this uid, so none is the one meant")
+    return found[0] if found else None
 
 
 def _carrying(docs_dir: Path, key: str) -> int:

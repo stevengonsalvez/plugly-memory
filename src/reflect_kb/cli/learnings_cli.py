@@ -171,8 +171,11 @@ def _resolve_note_target_unchecked(
     except OSError:
         pass
     if existing is None and src_uid:
-        existing = note_identity.find_by_uid(docs_dir, src_uid)
-        how = "uid" if existing is not None else ""
+        by_uid = note_identity.find_by_uid(docs_dir, src_uid)
+        if len(by_uid) > 1:
+            _refuse_ambiguous("uid", by_uid)
+        if by_uid:
+            existing, how = by_uid[0], "uid"
     if existing is None and note_id:
         by_id = note_identity.find_by_id(docs_dir, note_id)
         if len(by_id) > 1:
@@ -181,7 +184,7 @@ def _resolve_note_target_unchecked(
             existing, how = by_id[0], "id"
     if existing is None:
         legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
-        if legacy.exists():
+        if note_identity.is_plain_note(legacy):     # a symlink is never a target
             existing, how = legacy, "name"
         else:
             same = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
@@ -210,13 +213,26 @@ def _write_note_under_lock(
     """
     uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
     content = raw.decode("utf-8")
+    if how == "self" and note_identity.read_bytes(source) != raw:
+        # The source was read before the lock; an edit got in while this add waited. Storing the old
+        # snapshot would overwrite it.
+        console.print(f"[red]Error: {source.name} changed while this add waited for the notes lock; "
+                      f"nothing was written. Run the add again.[/red]")
+        sys.exit(2)
     _confirm_overwrite(dest, how, force)
+    # What the replacement is made from: the file itself for an in-place edit, else the target's bytes.
+    expect = raw if how == "self" else (note_identity.read_bytes(dest) if how != "new" else None)
 
     for _attempt in range(5):
         stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
         if how != "new":
             if stored is not raw or source.resolve() != dest.resolve():
-                note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
+                try:
+                    # bytes: no newline translation, CRLF survives
+                    note_identity.write_note(dest, stored, expect=expect)
+                except note_identity.NoteChanged as exc:
+                    console.print(f"[red]Error: {exc}; nothing was written. Run the add again.[/red]")
+                    sys.exit(2)
                 if source.resolve() != dest.resolve():
                     shutil.copymode(source, dest)
             break
@@ -293,6 +309,16 @@ def _stored_text(
             stored = okf.set_keys(stored.decode("utf-8"), kept).encode("utf-8")
         except (UnicodeDecodeError, ValueError) as e:
             console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
+            sys.exit(2)
+    if how != "new" and not (how == "self" and stored is raw):
+        # A note's uid is permanent: never replace the destination with bytes that do not carry it.
+        try:
+            final = okf.read_keys(stored.decode("utf-8"), "uid").get("uid")
+        except (UnicodeDecodeError, ValueError):
+            final = None
+        if final != uid:
+            console.print(f"[red]Error: this edit cannot keep the uid of {dest.name} ({uid}); "
+                          f"nothing was written. Fix the file's uid line by hand.[/red]")
             sys.exit(2)
     return stored
 
