@@ -76,6 +76,7 @@ Add one note. The file needs YAML frontmatter with at least `title`, `category`,
 | `-e, --entities PATH` | none | Use this `.entities.yaml` sidecar instead of auto-extracting. Copied next to the note. |
 | `-f, --force` | off | Overwrite an existing note without prompting. |
 | `--restore` | off | Let this file's `status` / `superseded_by` replace a retired or superseded note's tombstone. Without it an edit never revives a note. |
+| `--porcelain` | off | Also print one JSON line `{"uid", "path"}` for the stored note on stdout. The human report goes to stderr and wraps and colours with the terminal, so scripts (the drain) read this line instead. |
 
 ```bash
 plugly-memory add ./my-solution.md
