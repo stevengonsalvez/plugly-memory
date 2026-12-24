@@ -374,87 +374,116 @@ def _iter_docs(root: Path, kinds: list[str], result: ImportResult) -> Iterable[_
 # ── write path ───────────────────────────────────────────────────────────────
 
 
-def _bump_occurrences(dest: Path, occurrences: int) -> None:
-    """Rewrite the ``occurrences`` frontmatter field on an existing doc.
+def _bump_occurrences(dest: Path, occurrences: int) -> bool:
+    """Rewrite the ``occurrences`` frontmatter field on an existing doc; False when it could not be.
 
-    The dedupe key (``content_hash``) is over title+body only, so touching a
-    frontmatter field never changes the hash or the filename.
+    The dedupe key (``content_hash``) is over title+body only, so touching a frontmatter field never
+    changes the hash. The rewrite compares the bytes it started from right before the replace and starts
+    over if an editor or another writer changed the note meanwhile; a note that is gone or unreadable is
+    reported to the caller (which then creates it again), never silently counted as imported.
     """
-    with note_identity.kb_write_lock(dest.parent, learnings_cli.WRITE_LOCK_WAIT_S):  # read and write under one lock
-        try:
-            content = dest.read_text(encoding="utf-8")
-            frontmatter, body = parse_frontmatter(content)
-        except OSError:
-            return
-        if not frontmatter:
-            return
-        frontmatter["occurrences"] = occurrences
-        front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
-        note_identity.write_note(dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"))
+    for _attempt in range(3):
+        with note_identity.kb_write_lock(dest.parent, learnings_cli.WRITE_LOCK_WAIT_S):
+            raw = note_identity.read_bytes(dest)
+            if raw is None:
+                return False
+            try:
+                frontmatter, body = parse_frontmatter(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return False
+            if not frontmatter:
+                return False
+            frontmatter["occurrences"] = occurrences
+            front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+            try:
+                note_identity.write_note(
+                    dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"), expect=raw)
+                return True
+            except note_identity.NoteChanged:
+                continue
+            except OSError:
+                return False
+    return False
 
 
 class _HashIndex:
     """content_hash -> note, for notes this importer wrote, kept across the whole batch.
 
-    A refresh reads only the files that were added or changed since the last one, and is skipped
-    outright while the folder is unchanged (we know our own creates), so importing N notes costs
-    about N reads, not N*N/2.
+    Every refresh lists the folder once (`os.scandir`, one stat per note) and reads only the notes
+    whose fingerprint (inode, mtime_ns, ctime_ns, size) is new or changed, so importing N notes costs
+    about N reads and N*N/2 stats, never N*N/2 reads. A note's `content_hash` never changes after it is
+    created, so only a new or replaced file can change an answer, and a replace (rename) gives the file a
+    new inode and ctime even on a coarse clock. There is no folder-level shortcut that could miss a
+    write. `_by_hash` is the reverse map, so a lookup is not a scan.
     """
 
     def __init__(self, docs_dir: Path) -> None:
         self.docs_dir = docs_dir
-        self._seen: dict[str, tuple[int, int]] = {}      # file name -> (mtime_ns, size)
-        self._hash_of: dict[str, str] = {}               # file name -> content_hash it carries
-        self._state: tuple[int, int] | None = None
+        self._seen: dict[str, tuple[int, int, int, int]] = {}   # name -> fingerprint
+        self._hash_of: dict[str, str] = {}                      # name -> content_hash it carries
+        self._by_hash: dict[str, set[str]] = {}                 # content_hash -> names
         self.refresh()
 
-    def _folder_state(self) -> tuple[int, int] | None:
-        try:
-            names = sum(1 for n in os.listdir(self.docs_dir) if n.endswith(".md"))
-            return (os.stat(self.docs_dir).st_mtime_ns, names)
-        except OSError:
-            return None
+    @staticmethod
+    def _fingerprint(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    def _forget(self, name: str) -> None:
+        old = self._hash_of.pop(name, None)
+        if old is not None:
+            names = self._by_hash.get(old)
+            if names is not None:
+                names.discard(name)
+                if not names:
+                    self._by_hash.pop(old, None)
+
+    def _remember(self, name: str, content_hash: str | None) -> None:
+        self._forget(name)
+        if content_hash:
+            self._hash_of[name] = content_hash
+            self._by_hash.setdefault(content_hash, set()).add(name)
 
     def refresh(self) -> None:
-        state = self._folder_state()
-        if state is not None and state == self._state:
-            return
         present: set[str] = set()
-        for path in note_identity.note_files(self.docs_dir):
-            present.add(path.name)
+        try:
+            entries = list(os.scandir(self.docs_dir))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.endswith(".md") or entry.name.startswith("."):
+                continue
             try:
-                st = path.stat()
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
+                stamp = self._fingerprint(entry.stat(follow_symlinks=False))
             except OSError:
                 continue
-            stamp = (st.st_mtime_ns, st.st_size)
-            if self._seen.get(path.name) == stamp:
+            present.add(entry.name)
+            if self._seen.get(entry.name) == stamp:
                 continue
-            self._seen[path.name] = stamp
-            text = note_identity.read_text(path)
+            self._seen[entry.name] = stamp
+            text = note_identity.read_text(Path(entry.path))
             value = note_identity.identity(text).get("content_hash") if text and "content_hash" in text else None
-            if value:
-                self._hash_of[path.name] = value
-            else:
-                self._hash_of.pop(path.name, None)
+            self._remember(entry.name, value)
         for gone in set(self._seen) - present:
             self._seen.pop(gone, None)
-            self._hash_of.pop(gone, None)
-        self._state = self._folder_state()
+            self._forget(gone)
 
     def get(self, content_hash: str) -> Path | None:
-        for name in sorted(n for n, h in self._hash_of.items() if h == content_hash):
-            return self.docs_dir / name
-        return None
+        names = self._by_hash.get(content_hash)
+        return self.docs_dir / min(names) if names else None
 
     def add(self, content_hash: str, path: Path) -> None:
-        """Our own create: indexed without a re-read, and the folder state taken as known."""
+        """Our own create (call it inside the lock that made it): indexed without a re-read."""
         try:
-            st = path.stat()
-            self._seen[path.name] = (st.st_mtime_ns, st.st_size)
+            self._seen[path.name] = self._fingerprint(path.stat())
         except OSError:
             self._seen.pop(path.name, None)
-        self._hash_of[path.name] = content_hash
-        self._state = self._folder_state()
+        self._remember(path.name, content_hash)
+
+    def drop(self, name: str) -> None:
+        self._seen.pop(name, None)
+        self._forget(name)
 
 
 def _write_sidecar(dest: Path, content: str, frontmatter: dict) -> None:
@@ -505,45 +534,49 @@ def ingest(
                     result.new_doc_ids.append(okf.note_stem(doc.title, uid))
                 continue
 
+            prior = ledger_mod.load_ledger(ledger_file).get("entries", {}).get(hash_, {})
+            occurrences = int(prior.get("count", 0)) + 1
             if dest is not None:
-                entry = ledger_mod.record_occurrence(hash_, dest.stem, path=ledger_file)
-                _bump_occurrences(dest, int(entry.get("count", 1)))
-                result.deduped += 1
-            else:
-                uid = okf.new_uid()
-                doc_id = okf.note_stem(doc.title, uid)
-                # The ledger names the file that was finally written, so it is recorded after the create.
-                prior = ledger_mod.load_ledger(ledger_file).get("entries", {}).get(hash_, {})
-                occurrences = int(prior.get("count", 0)) + 1
-                taken_meanwhile = None
-                for _attempt in range(5):
-                    dest = docs_dir / f"{doc_id}.md"
-                    content = doc.render(doc_id, occurrences, uid)
-                    try:
-                        with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
-                            # Whoever held the lock before us may have imported this very text.
-                            index.refresh()      # reads only what another writer added or changed
-                            taken_meanwhile = index.get(hash_) or (
-                                legacy if note_identity.is_plain_note(legacy) else None)
-                            if taken_meanwhile is None:
-                                note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
-                        break
-                    except FileExistsError:
-                        uid = okf.new_uid()
-                        doc_id = okf.note_stem(doc.title, uid)
-                else:
-                    raise OSError("no free file name for the imported note")
-                if taken_meanwhile is not None:
-                    entry = ledger_mod.record_occurrence(hash_, taken_meanwhile.stem, path=ledger_file)
-                    _bump_occurrences(taken_meanwhile, int(entry.get("count", 1)))
+                if _bump_occurrences(dest, occurrences):
+                    ledger_mod.record_occurrence(hash_, dest.stem, path=ledger_file)
                     result.deduped += 1
                     continue
-                ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
-                index.add(hash_, dest)
-                frontmatter, _ = parse_frontmatter(content)
-                _write_sidecar(dest, content, frontmatter or {})
-                result.imported += 1
-                result.new_doc_ids.append(doc_id)
+                index.drop(dest.name)       # gone or unreadable meanwhile: import it again, do not lose it
+                dest = None
+            uid = okf.new_uid()
+            doc_id = okf.note_stem(doc.title, uid)
+            taken_meanwhile = None
+            for _attempt in range(5):
+                dest = docs_dir / f"{doc_id}.md"
+                content = doc.render(doc_id, occurrences, uid)
+                try:
+                    with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
+                        # Whoever held the lock before us may have imported this very text.
+                        index.refresh()      # reads only what another writer added or replaced
+                        taken_meanwhile = index.get(hash_) or (
+                            legacy if note_identity.is_plain_note(legacy) else None)
+                        if taken_meanwhile is None:
+                            note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
+                            index.add(hash_, dest)       # recorded inside the lock that made it
+                    break
+                except FileExistsError:
+                    uid = okf.new_uid()
+                    doc_id = okf.note_stem(doc.title, uid)
+            else:
+                raise OSError("no free file name for the imported note")
+            if taken_meanwhile is not None:
+                if _bump_occurrences(taken_meanwhile, occurrences):
+                    ledger_mod.record_occurrence(hash_, taken_meanwhile.stem, path=ledger_file)
+                    result.deduped += 1
+                else:
+                    index.drop(taken_meanwhile.name)
+                    raise OSError(f"{taken_meanwhile.name} vanished while it was being updated; run the import again")
+                continue
+            ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
+            frontmatter, _ = parse_frontmatter(content)
+            _write_sidecar(dest, content, frontmatter or {})
+            result.imported += 1
+            result.new_doc_ids.append(doc_id)
         except Exception as exc:  # noqa: BLE001 — never let one doc abort the batch
             result.errors += 1
             result.error_details.append(f"{doc.source_path}: {exc}")
