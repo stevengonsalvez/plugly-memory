@@ -839,7 +839,7 @@ def test_codex1_a_drained_learning_is_recorded_with_the_uid_so_its_retirement_fi
     monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(kb_home))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
-    monkeypatch.setenv("REFLECT_DB_PATH", str(tmp_path / "reflect.db"))
+    monkeypatch.setattr(reflect_db, "get_conn", lambda *a, **k: conn)   # the drain writes to this DB, whatever ran before
     wrapper = tmp_path / "reflect-wrapper"
     wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'from reflect_kb.cli.learnings_cli import cli; cli()' \"$@\"\n")
     wrapper.chmod(wrapper.stat().st_mode | stat_mod.S_IXUSR)
@@ -854,7 +854,7 @@ def test_codex1_a_drained_learning_is_recorded_with_the_uid_so_its_retirement_fi
 
     (note,) = list(docs.glob("*.md"))
     uid = _keys(note, "uid")["uid"]
-    c = reflect_db.init_db(tmp_path / "reflect.db")
+    c = conn
     rows = c.execute("SELECT id, content_hash, artifact_path FROM learnings").fetchall()
     assert rows and all(r[1] == uid and Path(r[2]).resolve() == note.resolve() for r in rows)
     reflect_db.update_learning_status(rows[0][0], "reverted", conn=c)
