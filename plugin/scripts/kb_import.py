@@ -169,12 +169,13 @@ def _reindex(learnings_home: Path) -> bool:
     if not cli:
         print("reindex skipped: 'reflect' CLI not on PATH", file=sys.stderr)
         return False
+    home = Path(learnings_home).expanduser().resolve()   # the child runs in it: a relative path would nest
     try:
         subprocess.run(
             [cli, "reindex"],
             check=True,
-            cwd=str(learnings_home),
-            env={**os.environ, "GLOBAL_LEARNINGS_PATH": str(learnings_home)},
+            cwd=str(home),
+            env={**os.environ, "GLOBAL_LEARNINGS_PATH": str(home)},
             timeout=600,
         )
         return True
