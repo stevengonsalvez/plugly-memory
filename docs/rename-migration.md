@@ -80,8 +80,8 @@ the row for your machine first and run the matching command in step 4.
    command when both distributions claim `reflect_kb` or the package is missing while
    `plugly-memory` is installed.
 
-   `packaging/reflect-kb-bridge` builds `reflect-kb` 0.4.1, which depends on
-   `plugly-memory==0.4.1` and ships no files. It exists only so a tool that still
+   `packaging/reflect-kb-bridge` builds `reflect-kb` 0.5.0, which depends on
+   `plugly-memory==0.5.0` and ships no files. It exists only so a tool that still
    *requires* `reflect-kb` resolves to the engine; it does not make an in-place upgrade
    safe. Keep its version and pin equal to the engine version (a test enforces it).
 4. Install the canonical distribution from the renamed repository:
