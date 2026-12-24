@@ -304,26 +304,28 @@ def render_sidecar(learning: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-_UID_LINE = re.compile(r"^uid: ([0-7][0-9A-HJKMNP-TV-Z]{25})\s*$", re.MULTILINE)
+def _reported_note(stdout: str) -> tuple[str, str]:
+    """(uid, path) of the stored note, from the one machine-readable line `reflect add --porcelain`
+    prints on stdout, checked against the stored note itself. ('', '') when it cannot be established:
+    the human report on stderr (wrapped, coloured) is never parsed."""
+    for line in reversed((stdout or "").splitlines()):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        uid, path = data.get("uid"), data.get("path")
+        if not (isinstance(uid, str) and okf_profile.is_uid(uid) and isinstance(path, str)):
+            continue
+        try:
+            import note_lifecycle
 
-
-def _printed_uid(output: str) -> str:
-    """The note uid `reflect add` printed ('' when the CLI did not print one)."""
-    found = _UID_LINE.findall(output or "")
-    return found[-1] if found else ""
-
-
-def _note_path_for_uid(uid: str) -> str:
-    """The note carrying exactly this uid in the notes folder ('' when it cannot be told)."""
-    if not uid:
-        return ""
-    try:
-        import note_lifecycle
-
-        path = note_lifecycle._find_uid(note_lifecycle.documents_dir(), uid)
-        return str(path) if path else ""
-    except Exception:
-        return ""
+            stored = note_lifecycle.read_keys(Path(path).read_text(encoding="utf-8"), "uid").get("uid")
+        except Exception:
+            return "", ""
+        return (uid, path) if stored == uid else ("", "")
+    return "", ""
 
 
 def execute_create(learning: dict, *, source_path: str, session_id: str,
@@ -340,7 +342,7 @@ def execute_create(learning: dict, *, source_path: str, session_id: str,
         # ~90s the hook reserves below the outer entry timeout, so a slow write
         # does not get the whole python call SIGTERMed mid-index.
         proc = subprocess.run(
-            [reflect_bin, "add", "--force", str(md), "--entities", str(yaml)],
+            [reflect_bin, "add", "--force", "--porcelain", str(md), "--entities", str(yaml)],
             capture_output=True, text=True, timeout=60, check=False,
         )
         if proc.returncode != 0:
@@ -355,8 +357,11 @@ def execute_create(learning: dict, *, source_path: str, session_id: str,
         # artifact_path = that note, so a later retirement finds exactly this note.
         # Without a printed uid (an older CLI) the legacy note id is kept.
         warn = ""
-        note_uid = _printed_uid(f"{proc.stdout}\n{proc.stderr}")    # the CLI prints its report on stderr
-        note_path = _note_path_for_uid(note_uid)
+        note_uid, note_path = _reported_note(proc.stdout)
+        if not note_uid:
+            # No guess and no fallback to the legacy id: a row that cannot be bound to its note could
+            # never be retired. The note itself landed; the drain retries and reports this.
+            return False, "reflect add did not report the stored note (uid and path); no learnings row written"
         try:
             import reflect_db
             cn = learning.get("confidence_num")
@@ -368,7 +373,7 @@ def execute_create(learning: dict, *, source_path: str, session_id: str,
                 title=str(learning.get("title", "") or "")[:200],
                 category=str(learning.get("category", "") or "Unknown"),
                 confidence_num=cn,
-                content_hash=note_uid or _learning_id(learning),
+                content_hash=note_uid,
                 artifact_path=note_path,
                 source_path=source_path,
                 source_memory_ids=[source_path] if source_path else None,
