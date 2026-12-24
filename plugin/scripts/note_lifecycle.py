@@ -254,6 +254,8 @@ def _note_for_row(row: sqlite3.Row, docs_dir: Path, bound_uid: str = "") -> Opti
                 raise UnresolvedNote("several notes carry this id, so none is the one meant")
             if bound_uid and uid != bound_uid:
                 raise UnresolvedNote(f"{artifact.name} is not the note this retirement was made for")
+            if _find_uid(docs_dir, uid) is None:      # exactly one note may carry it (several raises)
+                raise UnresolvedNote(f"{artifact.name} is not found by its uid")
             return artifact.resolve()
     if okf_profile.is_uid(wanted):
         return _find_uid(docs_dir, wanted)
