@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -392,16 +393,68 @@ def _bump_occurrences(dest: Path, occurrences: int) -> None:
         note_identity.write_note(dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"))
 
 
-def _paths_by_content_hash(docs_dir: Path) -> dict[str, Path]:
-    """content_hash -> note, for notes this importer wrote (reads only files that mention one)."""
-    found: dict[str, Path] = {}
-    for path, text in note_identity.iter_notes(docs_dir):
-        if "content_hash" not in text:
-            continue
-        value = note_identity.identity(text).get("content_hash")
-        if isinstance(value, str) and value:
-            found.setdefault(value, path)
-    return found
+class _HashIndex:
+    """content_hash -> note, for notes this importer wrote, kept across the whole batch.
+
+    A refresh reads only the files that were added or changed since the last one, and is skipped
+    outright while the folder is unchanged (we know our own creates), so importing N notes costs
+    about N reads, not N*N/2.
+    """
+
+    def __init__(self, docs_dir: Path) -> None:
+        self.docs_dir = docs_dir
+        self._seen: dict[str, tuple[int, int]] = {}      # file name -> (mtime_ns, size)
+        self._hash_of: dict[str, str] = {}               # file name -> content_hash it carries
+        self._state: tuple[int, int] | None = None
+        self.refresh()
+
+    def _folder_state(self) -> tuple[int, int] | None:
+        try:
+            names = sum(1 for n in os.listdir(self.docs_dir) if n.endswith(".md"))
+            return (os.stat(self.docs_dir).st_mtime_ns, names)
+        except OSError:
+            return None
+
+    def refresh(self) -> None:
+        state = self._folder_state()
+        if state is not None and state == self._state:
+            return
+        present: set[str] = set()
+        for path in note_identity.note_files(self.docs_dir):
+            present.add(path.name)
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            stamp = (st.st_mtime_ns, st.st_size)
+            if self._seen.get(path.name) == stamp:
+                continue
+            self._seen[path.name] = stamp
+            text = note_identity.read_text(path)
+            value = note_identity.identity(text).get("content_hash") if text and "content_hash" in text else None
+            if value:
+                self._hash_of[path.name] = value
+            else:
+                self._hash_of.pop(path.name, None)
+        for gone in set(self._seen) - present:
+            self._seen.pop(gone, None)
+            self._hash_of.pop(gone, None)
+        self._state = self._folder_state()
+
+    def get(self, content_hash: str) -> Path | None:
+        for name in sorted(n for n, h in self._hash_of.items() if h == content_hash):
+            return self.docs_dir / name
+        return None
+
+    def add(self, content_hash: str, path: Path) -> None:
+        """Our own create: indexed without a re-read, and the folder state taken as known."""
+        try:
+            st = path.stat()
+            self._seen[path.name] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._seen.pop(path.name, None)
+        self._hash_of[path.name] = content_hash
+        self._state = self._folder_state()
 
 
 def _write_sidecar(dest: Path, content: str, frontmatter: dict) -> None:
@@ -434,14 +487,14 @@ def ingest(
     if not dry_run:
         docs_dir.mkdir(parents=True, exist_ok=True)
 
-    imported_by_hash = _paths_by_content_hash(docs_dir)
+    index = _HashIndex(docs_dir)
     for doc in _iter_docs(root, kinds, result):
         try:
             hash_ = doc.content_hash()
             # Same content is already imported when a note carries its content_hash
             # (new names are uid-based) or the pre-uid content-addressed name exists.
             legacy = docs_dir / f"{generate_document_id(doc.title, doc.body)}.md"
-            dest = imported_by_hash.get(hash_) or (legacy if legacy.exists() else None)
+            dest = index.get(hash_) or (legacy if note_identity.is_plain_note(legacy) else None)
 
             if dry_run:
                 if dest is not None:
@@ -469,8 +522,9 @@ def ingest(
                     try:
                         with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
                             # Whoever held the lock before us may have imported this very text.
-                            taken_meanwhile = _paths_by_content_hash(docs_dir).get(hash_) or (
-                                legacy if legacy.exists() else None)
+                            index.refresh()      # reads only what another writer added or changed
+                            taken_meanwhile = index.get(hash_) or (
+                                legacy if note_identity.is_plain_note(legacy) else None)
                             if taken_meanwhile is None:
                                 note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
                         break
@@ -482,11 +536,10 @@ def ingest(
                 if taken_meanwhile is not None:
                     entry = ledger_mod.record_occurrence(hash_, taken_meanwhile.stem, path=ledger_file)
                     _bump_occurrences(taken_meanwhile, int(entry.get("count", 1)))
-                    imported_by_hash[hash_] = taken_meanwhile
                     result.deduped += 1
                     continue
                 ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
-                imported_by_hash[hash_] = dest
+                index.add(hash_, dest)
                 frontmatter, _ = parse_frontmatter(content)
                 _write_sidecar(dest, content, frontmatter or {})
                 result.imported += 1
