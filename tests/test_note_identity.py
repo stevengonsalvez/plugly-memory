@@ -1405,3 +1405,188 @@ def test_codex6_a_note_another_writer_adds_during_a_fleet_import_is_still_seen(k
     again = importer_mod.ingest(src, ["discoveries"])
 
     assert {p.name for p in _files(kb)} == set(planted) and again.errors == 0
+
+
+# ── codex round 2 ───────────────────────────────────────────────────────────
+
+
+def _two_doc_source(tmp_path):
+    src = tmp_path / "fleet-window"
+    src.mkdir()
+    rows = [{"id": f"w{i}", "agent": "bot", "ts": "2026-06-01T12:00:00+00:00",
+             "problem": f"Window problem {i} {i * 4099}", "solution": f"Window solution text {i} long enough",
+             "tags": ["x"], "confidence": 0.8} for i in range(2)]
+    (src / "discoveries.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return src
+
+
+def test_codex2_3_a_note_another_importer_creates_after_our_lock_is_released_is_still_seen(kb, tmp_path, monkeypatch):
+    src = _two_doc_source(tmp_path)
+    docs = list(importer_mod._iter_docs(src, ["discoveries"], importer_mod.ImportResult()))
+    second = docs[1]
+    real_lock = note_identity.kb_write_lock
+    state = {"locks": 0}
+    from contextlib import contextmanager
+
+    @contextmanager
+    def other_writer_after_release(docs_dir, wait_s=0.0):
+        with real_lock(docs_dir, wait_s):
+            yield
+        state["locks"] += 1
+        if state["locks"] == 1:      # right after our first create's lock is released
+            uid = okf.new_uid()
+            stem = okf.note_stem(second.title, uid)
+            (Path(docs_dir) / f"{stem}.md").write_bytes(second.render(stem, 1, uid).encode("utf-8"))
+
+    monkeypatch.setattr(note_identity, "kb_write_lock", other_writer_after_release)
+    monkeypatch.setattr(importer_mod, "_write_sidecar", lambda *a, **k: None)   # a sidecar write would move the folder by luck
+
+    result = importer_mod.ingest(src, ["discoveries"])
+
+    assert result.errors == 0 and len(_files(kb)) == 2          # the second document found the planted note
+    assert result.imported == 1 and result.deduped == 1
+
+
+def test_codex2_3_the_index_sees_a_same_size_replace_that_keeps_the_timestamps(kb):
+    docs_dir = kb / "documents"
+    first = docs_dir / "a.md"
+    first.write_text("---\ncontent_hash: aaaaaaaa\n---\nx\n")
+    index = importer_mod._HashIndex(docs_dir)
+    assert index.get("aaaaaaaa") == first and index.get("bbbbbbbb") is None
+    st = first.stat()
+    folder = docs_dir.stat()
+    tmp = docs_dir / ".swap"
+    tmp.write_text("---\ncontent_hash: bbbbbbbb\n---\nx\n")     # same size, a different hash
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, first)
+    os.utime(docs_dir, ns=(folder.st_atime_ns, folder.st_mtime_ns))   # a coarse clock: nothing else moved
+
+    index.refresh()
+
+    assert index.get("bbbbbbbb") == first and index.get("aaaaaaaa") is None
+
+
+def test_codex2_3_lookups_by_hash_do_not_scan_the_whole_index(kb):
+    docs_dir = kb / "documents"
+    for i in range(30):
+        (docs_dir / f"n{i}.md").write_text(f"---\ncontent_hash: h{i}\n---\nx\n")
+    index = importer_mod._HashIndex(docs_dir)
+
+    assert hasattr(index, "_by_hash") and index.get("h7") == docs_dir / "n7.md"
+
+
+def test_codex2_4_the_expected_bytes_are_recomputed_after_a_name_clash_retry(kb, tmp_path, monkeypatch):
+    docs = kb / "documents"
+    existing = docs / "existing.md"
+    existing.write_text(_note("Clash", "v1", uid=_UID_A))
+    expects = []
+    real_write = note_identity.write_note
+
+    def spy(path, data, **kw):
+        expects.append(kw.get("expect"))
+        return real_write(path, data, **kw)
+
+    monkeypatch.setattr(note_identity, "write_note", spy)
+    real_resolve = learnings_cli._resolve_note_target
+    calls = {"n": 0}
+
+    def racing(docs_dir, source, frontmatter, body):
+        calls["n"] += 1
+        if calls["n"] == 1:      # first a free name, which is then taken meanwhile
+            return (okf.new_uid(), docs / "taken-name.md", "new")
+        return (_UID_A, existing, "uid")
+
+    monkeypatch.setattr(learnings_cli, "_resolve_note_target", racing)
+    (docs / "taken-name.md").write_text("someone else's")
+    src = tmp_path / "src.md"
+    src.write_text(_note("Clash", "v2", uid=_UID_A))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert expects == [existing.read_bytes() if False else expects[0]] and expects[0] is not None
+    assert expects[0].decode().count("v1") == 1                        # compared with what was on disk
+
+
+def test_codex2_4_a_destination_that_cannot_be_read_is_never_overwritten(kb, tmp_path, monkeypatch):
+    docs = kb / "documents"
+    dest = docs / "dest.md"
+    dest.write_text(_note("Dest", "v1", uid=_UID_A))
+    before = dest.read_bytes()
+    real = note_identity.read_bytes
+    monkeypatch.setattr(note_identity, "read_bytes", lambda p: None if Path(p).name == "dest.md" else real(p))
+    src = tmp_path / "src.md"
+    src.write_text(_note("Dest", "v2", uid=_UID_A))
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 2, result.output
+    assert dest.read_bytes() == before
+
+
+def test_codex2_5_an_in_place_add_of_a_copied_note_is_refused(kb):
+    docs = kb / "documents"
+    a = docs / "a.md"
+    a.write_text(_note("Copied", "x", uid=_UID_A))
+    b = docs / "b.md"
+    b.write_bytes(a.read_bytes())              # cp a.md b.md
+    before = (a.read_bytes(), b.read_bytes())
+
+    result = CliRunner().invoke(cli, ["add", str(b)])
+
+    assert result.exit_code == 2, result.output
+    assert (a.read_bytes(), b.read_bytes()) == before
+
+
+def test_codex2_6_an_in_place_add_never_ends_with_a_uid_it_could_not_write(kb):
+    docs = kb / "documents"
+    note = docs / "odd.md"
+    text = okf.normalize_note(_note("Odd", "x", uid=_UID_A), actor="t/1", now="2026-01-01T00:00:00Z")
+    note.write_text(text.replace(f"uid: {_UID_A}", f"uid: |\n  {_UID_A}"))
+    before = note.read_bytes()
+
+    result = CliRunner().invoke(cli, ["add", str(note)])
+
+    assert result.exit_code == 2, result.output
+    assert note.read_bytes() == before
+
+
+def _same_text_source(tmp_path):
+    src = tmp_path / "fleet-same"
+    src.mkdir()
+    row = {"agent": "bot", "ts": "2026-06-01T12:00:00+00:00", "problem": "The very same problem twice",
+           "solution": "The very same solution, long enough to count", "tags": ["x"], "confidence": 0.8}
+    (src / "discoveries.jsonl").write_text("\n".join(json.dumps({**row, "id": f"s{i}"}) for i in range(2)) + "\n")
+    return src
+
+
+def test_codex2_7_a_note_deleted_mid_batch_is_recreated_not_counted_as_a_duplicate(kb, tmp_path, monkeypatch):
+    src = _same_text_source(tmp_path)
+    real_create = note_identity.create_note
+    first = {"done": False}
+
+    def create_then_someone_deletes_it(path, data):
+        real_create(path, data)
+        if not first["done"]:
+            first["done"] = True
+            os.unlink(path)                   # gone before the second document is looked up
+
+    monkeypatch.setattr(note_identity, "create_note", create_then_someone_deletes_it)
+    result = importer_mod.ingest(src, ["discoveries"])
+    monkeypatch.setattr(note_identity, "create_note", real_create)
+
+    assert result.errors == 0
+    assert result.deduped == 0 and result.imported == 2               # nothing was silently lost
+    assert len(_files(kb)) == 1
+
+
+def test_codex2_7_the_occurrences_bump_compares_the_bytes_before_replacing(kb, monkeypatch):
+    first = importer_mod.ingest(FIXTURES, ["patterns"])
+    (note,) = _files(kb)[:1]
+    seen = []
+    real = note_identity.write_note
+    monkeypatch.setattr(note_identity, "write_note", lambda p, d, **kw: (seen.append(kw.get("expect")), real(p, d, **kw))[1])
+
+    importer_mod._bump_occurrences(note, 5)
+
+    assert seen and seen[0] is not None

@@ -889,3 +889,79 @@ def test_codex7_reindex_gets_an_absolute_path_for_a_relative_import_target(tmp_p
     (cmd, kw), = calls
     assert kw["env"]["GLOBAL_LEARNINGS_PATH"] == str((tmp_path / "restored").resolve())
     assert Path(kw["cwd"]).is_absolute()
+
+
+# ── codex round 2 ───────────────────────────────────────────────────────────
+
+
+def _drain_wrapper(tmp_path, monkeypatch, docs, conn):
+    import stat as stat_mod
+
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(docs.parent))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir(exist_ok=True)
+    monkeypatch.setattr(reflect_db, "get_conn", lambda *a, **k: conn)
+    wrapper = tmp_path / "reflect-wrapper"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'from reflect_kb.cli.learnings_cli import cli; cli()' \"$@\"\n")
+    wrapper.chmod(wrapper.stat().st_mode | stat_mod.S_IXUSR)
+    return str(wrapper)
+
+
+_FAKE = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+
+
+@pytest.mark.parametrize("env,title", [
+    ({}, "x" * 70 + " uid: " + _FAKE),                 # the title wraps and a line starts with "uid: <ulid>"
+    ({"COLUMNS": "20"}, "Narrow terminal title"),      # the uid itself splits across lines
+    ({"FORCE_COLOR": "1"}, "Colourful title"),         # an escape code sits before "uid:"
+], ids=["wrapping title", "narrow columns", "forced colour"])
+def test_codex2_1_the_drain_binds_the_row_to_the_stored_note_whatever_the_terminal_does(
+        docs, conn, tmp_path, monkeypatch, env, title):
+    import drain_extract
+
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    wrapper = _drain_wrapper(tmp_path, monkeypatch, docs, conn)
+    learning = {"title": title, "category": "ops", "key_insight": "k", "rule": "Always",
+                "problem": "p", "fix": "f", "body": "## Problem\nfirst"}
+
+    ok, warn = drain_extract.execute_create(learning, source_path="s", session_id="s1", reflect_bin=wrapper)
+
+    assert ok, warn
+    (note,) = list(docs.glob("*.md"))
+    uid = _keys(note, "uid")["uid"]
+    (row,) = conn.execute("SELECT id, content_hash, artifact_path FROM learnings").fetchall()
+    assert row[1] == uid and Path(row[2]).resolve() == note.resolve()
+    reflect_db.update_learning_status(row[0], "reverted", conn=conn)
+    assert _keys(note, "status") == {"status": "retired"} and note_lifecycle.pending_count(conn) == 0
+
+
+def test_codex2_1_a_cli_that_reports_no_note_fails_loudly_and_records_no_legacy_row(docs, conn, tmp_path, monkeypatch):
+    import drain_extract
+    import stat as stat_mod
+
+    monkeypatch.setattr(reflect_db, "get_conn", lambda *a, **k: conn)
+    silent = tmp_path / "reflect-silent"
+    silent.write_text("#!/bin/sh\nexit 0\n")
+    silent.chmod(silent.stat().st_mode | stat_mod.S_IXUSR)
+
+    ok, warn = drain_extract.execute_create({"title": "T", "category": "c", "key_insight": "k", "rule": "r"},
+                                            source_path="s", session_id="s", reflect_bin=str(silent))
+
+    assert ok is False and "did not report" in warn
+    assert conn.execute("SELECT COUNT(*) FROM learnings").fetchone()[0] == 0     # no legacy-id row
+
+
+def test_codex2_2_a_copied_drained_note_keeps_the_retirement_pending_even_through_artifact_path(docs, conn):
+    uid = okf_profile.new_uid()
+    note = _note(docs, "orig", "lrn-orig-111111", uid=uid)
+    lid = reflect_db.add_learning("orig", content_hash=uid, artifact_path=str(note), conn=conn)   # bound by uid
+    copy_ = docs / "copy.md"
+    copy_.write_bytes(note.read_bytes())               # copied before the retirement: two notes, one uid
+    before = (note.read_bytes(), copy_.read_bytes())
+
+    reflect_db.update_learning_status(lid, "reverted", conn=conn)
+
+    assert (note.read_bytes(), copy_.read_bytes()) == before        # neither is tombstoned
+    (row,) = note_lifecycle.pending_rows(conn, docs)
+    assert "several notes" in row["error"]

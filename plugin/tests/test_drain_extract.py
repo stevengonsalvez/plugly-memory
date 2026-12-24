@@ -103,8 +103,12 @@ def _claude_stub(tmp: Path, envelope: dict) -> str:
 
 def _reflect_stub(tmp: Path, log: Path, rc: int = 0) -> str:
     # reflect add --force <md> --entities <yaml> : append the md path, exit rc
+    # a successful add reports the stored note on stdout like `reflect add --porcelain`
     return _stub(tmp / "reflect",
-                 f'echo "$@" >> {log}\nexit {rc}\n')
+                 f'echo "$@" >> {log}\n[ {rc} -ne 0 ] && exit {rc}\n'
+                 f'md="$4"\nmkdir -p "{tmp}/documents" && cp "$md" "{tmp}/documents/stub.md"\n'
+                 f'uid=$(sed -n "s/^uid: //p" "$md" | head -1)\n'
+                 f'printf \'{{"uid": "%s", "path": "%s"}}\\n\' "$uid" "{tmp}/documents/stub.md"\nexit 0\n')
 
 
 def _envelope(result_obj: dict, cost: float = 0.37) -> dict:
