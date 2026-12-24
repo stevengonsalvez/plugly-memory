@@ -35,9 +35,11 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+
+import yaml
 
 from reflect_kb import okf
 from reflect_kb.note_identity import LOCK_NAME
@@ -348,16 +350,28 @@ def short_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
+class _UnsupportedIdentifier(ValueError):
+    """A source_path or session_id of a type the gate cannot rewrite."""
+
+
 def _fix_provenance(container: dict[str, Any], home: Path | None, labels: frozenset[str]) -> dict[str, Any]:
     out = dict(container)
-    if isinstance(out.get("source_path"), str):
-        new = shared_path(out["source_path"], home, labels)
+    path = out.get("source_path")
+    if path is not None and not isinstance(path, str):
+        raise _UnsupportedIdentifier("source_path")
+    if isinstance(path, str):
+        new = shared_path(path, home, labels)
         if new is None:
             out.pop("source_path")
         else:
             out["source_path"] = new
-    if isinstance(out.get("session_id"), str):
-        out["session_id"] = short_hash(out["session_id"])
+    sid = out.get("session_id")
+    if isinstance(sid, (int, float)) and not isinstance(sid, bool):
+        sid = str(sid)
+    if sid is not None and not isinstance(sid, str):
+        raise _UnsupportedIdentifier("session_id")
+    if sid is not None:
+        out["session_id"] = short_hash(sid)
     return out
 
 
@@ -367,7 +381,7 @@ def _fix_sources(sources: list[Any], home: Path | None, labels: frozenset[str]) 
         res = entry.get("resource") if isinstance(entry, dict) else None
         if isinstance(res, str) and res.startswith("session:"):
             entry = {**entry, "resource": "session:" + short_hash(res[len("session:"):])}
-        elif isinstance(res, str) and _is_absolute(res):
+        elif isinstance(res, str):
             new = shared_path(res, home, labels)
             if new is None:
                 continue
@@ -432,6 +446,29 @@ def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], exclude
     for value in _source_values(fm):
         names |= {s.casefold() for s in _segments(value)}
     return bool(names & excluded)
+
+
+def _has_duplicate_key(raw: str) -> bool:
+    """True when any mapping in the frontmatter block repeats a key."""
+    lines = raw.split("\n")
+    end = okf._closing_delimiter(lines)
+    if end is None:
+        return False
+    try:
+        root = yaml.compose("\n".join(lines[1:end]), Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return False
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, yaml.MappingNode):
+            keys = [k.value for k, _ in node.value if isinstance(k, yaml.ScalarNode) and k.tag != "tag:yaml.org,2002:merge"]
+            if len(keys) != len(set(keys)):
+                return True
+            stack.extend(x for pair in node.value for x in pair)
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+    return False
 
 
 def _visibility_reasons(fm: dict[str, Any]) -> list[str]:
@@ -551,6 +588,8 @@ def gate(
         fm, _body = okf.parse_note(raw)
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
+    if _has_duplicate_key(raw):  # safe_load keeps the last copy, so a held value could be hidden
+        return _held(kind, "duplicate_key")
     reasons = _visibility_reasons(fm)
     if _in_excluded_project(fm, PurePosixPath(rel).parts, policy.exclude_projects):
         reasons.append("excluded_project")
@@ -559,6 +598,8 @@ def gate(
 
     try:
         rewritten = _rewrite_provenance(raw, fm, home, _project_labels(fm))
+    except _UnsupportedIdentifier:
+        return _held(kind, "provenance_unsupported")
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
     text, stripped, home_changed = _shared_text(rewritten, home_re)
@@ -639,8 +680,10 @@ def scan_kb(
                 candidates[kind].append(file)
             else:
                 never[kind] = never.get(kind, 0) + 1
-    notes = {p: gate(p, kb, policy=policy, home=home, scan=scan) for p in candidates["note"]}
-    sidecars = [gate(p, kb, policy=policy, home=home, scan=scan, _notes=notes) for p in candidates["sidecar"]]
+    # Decision.text is dropped as soon as it is judged: only counts and owner flags are kept.
+    notes = {p: replace(gate(p, kb, policy=policy, home=home, scan=scan), text="") for p in candidates["note"]}
+    sidecars = [replace(gate(p, kb, policy=policy, home=home, scan=scan, _notes=notes), text="")
+                for p in candidates["sidecar"]]
     return {
         "notes": _tally(list(notes.values())),
         "sidecars": _tally(sidecars),

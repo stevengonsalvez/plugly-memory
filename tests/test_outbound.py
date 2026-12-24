@@ -916,3 +916,94 @@ def test_init_leaves_an_existing_gitignore_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     CliRunner().invoke(cli, ["init"])
     assert (repo / ".gitignore").read_text() == "custom/\n"
+
+
+# ------------------------------------------------------------ codex round 1
+
+
+def _raw(lines: str, body: str = "Body.\n") -> str:
+    return "---\ntitle: T\n" + lines + "---\n\n" + body
+
+
+@pytest.mark.parametrize("lines", [
+    "visibility: local\nvisibility: shared\n",
+    "visibility: shared\nvisibility: local\n",
+    "project: ok\nproject: ok\n",
+    "provenance:\n  source_path: /x\n  source_path: /y\n",
+])
+def test_a_duplicate_frontmatter_key_holds_the_note(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert not d.allowed and d.reasons == ["duplicate_key"]
+
+
+def test_the_same_key_in_different_mappings_is_not_a_duplicate(kb):
+    raw = _raw("provenance:\n  session_id: a\nsources:\n  - resource: r\n  - resource: s\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb).allowed
+
+
+def test_a_duplicate_excluded_project_cannot_hide_behind_the_last_value(kb):
+    raw = _raw("project: secret-proj\nproject: other\n")
+    d = run_gate(make_note(kb, raw=raw), kb, policy=Policy(exclude_projects=frozenset({"secret-proj"})))
+
+    assert not d.allowed
+
+
+@pytest.mark.parametrize("value, shown", [("123456", "123456"), ("12.5", "12.5"), ("017", "15")])
+def test_a_numeric_session_id_is_hashed_not_passed_through(kb, value, shown):
+    d = run_gate(make_note(kb, raw=_raw(f"session_id: {value}\n")), kb)
+
+    assert d.allowed
+    got = okf.parse_note(d.text)[0]["session_id"]
+    assert got == outbound.short_hash(str(shown)) and str(shown) != got
+
+
+def test_a_numeric_session_id_in_provenance_is_hashed(kb):
+    d = run_gate(make_note(kb, raw=_raw("provenance:\n  session_id: 987654\n")), kb)
+
+    assert d.allowed and "987654" not in d.text
+
+
+@pytest.mark.parametrize("lines", [
+    "session_id: [a, b]\n",
+    "session_id: {a: b}\n",
+    "session_id: true\n",
+    "session_id: 2026-01-02\n",
+    "provenance:\n  session_id: [a]\n",
+    "provenance:\n  source_path: [/a/b]\n",
+    "source_path: 42\n",
+])
+def test_an_unsupported_identifier_type_holds_the_note(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert not d.allowed and d.reasons == ["provenance_unsupported"]
+
+
+def test_an_empty_session_id_is_not_a_hold(kb):
+    assert run_gate(make_note(kb, raw=_raw("session_id:\n")), kb).allowed
+
+
+@pytest.mark.parametrize("res", ["../private/a.py", "a/../../b.py", "..\\private\\a.py"])
+def test_a_relative_source_resource_with_dotdot_is_dropped(kb, res):
+    fm = {"sources": [{"resource": res}, {"resource": "src/ok.py"}]}
+    d = run_gate(make_note(kb, fm=fm), kb)
+
+    assert d.allowed and ".." not in d.text and "src/ok.py" in d.text and d.paths_rewritten
+
+
+def test_scan_kb_does_not_keep_every_shared_body_in_memory(kb):
+    import tracemalloc
+
+    blob = "word " * (200 * 1024)  # about 1 MiB per note
+    for i in range(30):
+        make_note(kb, name=f"n{i}.md", body=blob)
+    tracemalloc.start()
+    try:
+        report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert report["notes"]["share"] == 30
+    assert peak < 12 * 1024 * 1024
