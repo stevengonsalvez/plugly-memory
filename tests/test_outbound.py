@@ -715,7 +715,7 @@ def test_provenance_and_okf_sources_are_rewritten_too(kb, home):
     assert out["provenance"] == {"source_tool": "claude",
                                  "session_id": hashlib.sha256(b"abc").hexdigest()[:12]}
     assert [s["resource"] for s in out["sources"]] == [
-        "src/a.py", "session:" + hashlib.sha256(b"abc").hexdigest()[:12], "https://example.com/x"]
+        "src/a.py", "session:" + hashlib.sha256(b"abc").hexdigest()[:12]]  # a URI is dropped
     assert str(home) not in d.text
 
 
@@ -997,21 +997,23 @@ def test_scan_kb_does_not_keep_every_shared_body_in_memory(kb, monkeypatch):
     import weakref
 
     seen: list[weakref.ref] = []
-    real = outbound.gate
+    real = outbound._gate
+    holding: list[int] = []
 
     def spy(*a, **kw):
+        gc.collect()
+        holding.append(sum(1 for r in seen if r() is not None and r().text))  # earlier decisions, mid-scan
         d = real(*a, **kw)
         seen.append(weakref.ref(d))
         return d
 
-    for i in range(3):
+    for i in range(4):
         make_note(kb, name=f"n{i}.md")
-    monkeypatch.setattr(outbound, "gate", spy)
+    monkeypatch.setattr(outbound, "_gate", spy)
     report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
-    gc.collect()
 
-    assert report["notes"]["share"] == 3 and len(seen) == 3
-    assert [r() for r in seen if r() is not None and r().text] == []
+    assert report["notes"]["share"] == 4 and len(seen) == 4
+    assert max(holding) == 0
 
 
 # ------------------------------------------------------------ codex round 2
@@ -1135,9 +1137,11 @@ def test_drive_relative_paths_and_file_uris_are_dropped(kb, res):
         assert d.allowed and "secretproj" not in d.text and "secret" not in d.text and d.paths_rewritten
 
 
-def test_a_malformed_block_is_held_not_assumed_clean():
-    assert outbound._yaml_shape_reason("a: [\n") == "frontmatter_unparseable"
-    assert outbound._yaml_shape_reason("a: 1\n---\nb: 2\n") == "frontmatter_unparseable"
+@pytest.mark.parametrize("lines", ["a: [\n", "a: 1\n--- {visibility: local}\n", "a: 1\n--- # x\nb: 2\n"])
+def test_a_malformed_or_multi_document_block_is_held(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert not d.allowed and d.reasons == ["frontmatter_unparseable"]
 
 
 # sidecars: the writer emits document_id, extracted_at, entities, relationships and nothing else.
@@ -1181,3 +1185,171 @@ def test_a_private_field_nested_in_a_sidecar_entity_is_held(kb):
 @pytest.mark.parametrize("text", ["", "- a\n- b\n", "just text\n"])
 def test_a_sidecar_that_is_not_a_mapping_is_held(kb, text):
     assert run_gate(_sidecar(kb, text), kb).reasons == ["frontmatter_unparseable"]
+
+
+# ------------------------------------------------------------ codex round 3
+
+
+@pytest.mark.parametrize("lines", [
+    "project: !!binary c2VjcmV0cHJvag==\n",
+    "p: !!python/name:os.system\n",
+    "p: !foo bar\n",
+    "p: !!str x\n",
+    "p: ! x\n",
+    "? [a, b]\n: c\n",
+    "? {a: b}\n: c\n",
+    "? session_id\n: RAWSESSION123\n",
+    "?\n  session_id\n: RAWSESSION123\n",
+    "1: x\n",
+    "1.0: x\n",
+    "yes: x\n",
+    "null: x\n",
+    "~: x\n",
+    '"session\\x5fid": RAWSESSION123\n',
+    '"visib\\u0069lity": local\n',
+    "a: {? b : c}\n",
+])
+def test_yaml_that_is_not_plain_is_held(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=Policy(exclude_projects=frozenset({"secretproj"})))
+
+    assert not d.allowed and d.reasons == ["yaml_unsupported"]
+
+
+@pytest.mark.parametrize("lines", ["'session_id': a\n", '"title2": x\n', "a b: c\n", "k-1: v\n", "'1': v\n", '"yes": v\n'])
+def test_quoted_and_ordinary_string_keys_are_plain(kb, lines):
+    assert run_gate(make_note(kb, raw=_raw(lines)), kb).allowed or "session_id" in lines
+
+
+def test_a_numeric_key_cannot_hide_a_collision(kb):
+    d = run_gate(make_note(kb, raw=_raw("1: a\n1.0: b\n")), kb)
+
+    assert d.reasons == ["yaml_unsupported"]
+
+
+def test_nesting_past_the_limit_is_held_and_never_raises(kb, deadline):
+    deep = "a: " + "[" * 40 + "]" * 40 + "\n"
+    very = "a: " + "[" * 5000 + "]" * 5000 + "\n"
+    ok = "a: " + "[" * 20 + "]" * 20 + "\n"
+
+    assert run_gate(make_note(kb, raw=_raw(deep)), kb).reasons == ["yaml_unsupported"]
+    assert run_gate(make_note(kb, name="v.md", raw=_raw(very)), kb).reasons == ["yaml_unsupported"]
+    assert run_gate(make_note(kb, name="o.md", raw=_raw(ok)), kb).allowed
+
+
+def test_the_shared_text_is_checked_after_the_rewrite(kb, monkeypatch):
+    note = make_note(kb, raw=_raw("provenance:\n  session_id: RAWSESSION123\n"))
+    monkeypatch.setattr(outbound, "_rewrite_provenance", lambda text, *a, **k: text)
+
+    d = run_gate(note, kb)
+
+    assert not d.allowed and d.reasons == ["rewrite_unverified"] and d.text == ""
+
+
+def test_a_private_field_the_rewrite_does_not_reach_is_held(kb):
+    d = run_gate(make_note(kb, raw=_raw("meta:\n  Session_ID: RAWSESSION123\n")), kb)
+
+    assert d.reasons == ["rewrite_unverified"]
+
+
+def test_a_raw_value_that_survives_in_the_body_is_held(kb):
+    raw = _raw("provenance:\n  session_id: RAWSESSION123\n", body="see RAWSESSION123 here\n")
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert d.reasons == ["rewrite_unverified"]
+
+
+def test_rewrite_refuses_a_key_it_cannot_locate():
+    text = "---\n? session_id\n: RAWSESSION123\n---\n"
+
+    with pytest.raises(ValueError):
+        okf._with_frontmatter(text, {"session_id": "x"}, replace_only=True)
+
+
+@pytest.mark.parametrize("scheme", ["smb://host/secretproj/a", "http://x/y", "ssh://u@h/p", "git+ssh://h/r", "s3://b/k"])
+def test_a_value_with_a_uri_scheme_is_dropped(kb, scheme):
+    for lines in (f"source_path: {scheme}\n", f"sources:\n  - resource: {scheme}\n"):
+        d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+        assert d.allowed and "://" not in d.text and d.paths_rewritten
+
+
+@pytest.mark.parametrize("body", [
+    "document_id: {session_id: X, source_path: /srv/x/secretproj/a.md}\n",
+    "document_id: [a]\n",
+    "extracted_at: {a: b}\n",
+    "entities:\n  - name: A\n    description: {extra: x}\n",
+    "entities:\n  - name: [a]\n",
+    "entities:\n  - [a, b]\n",
+    "entities: {name: A}\n",
+    "relationships:\n  - source: a\n    strength: {x: 1}\n",
+    "relationships:\n  - source: a\n    strength: true\n",
+])
+def test_sidecar_values_must_be_the_writers_types(kb, body):
+    d = run_gate(_sidecar(kb, "document_id: x\n" + body if not body.startswith("document_id") else body), kb)
+
+    assert not d.allowed and d.reasons == ["sidecar_unexpected_key"]
+
+
+def test_a_well_formed_sidecar_with_dates_and_numbers_is_shared(kb):
+    text = "document_id: x\nextracted_at: 2026-10-19T21:35:03Z\nentities:\n  - name: A\n    type: t\n    description: ''\nrelationships:\n  - source: A\n    target: B\n    type: uses\n    strength: 7\n"
+
+    assert run_gate(_sidecar(kb, text), kb).allowed
+
+
+@pytest.mark.parametrize("value", ["secretproj", "SecretProj", "a/secretproj/b"])
+def test_an_excluded_project_in_a_sidecar_value_holds_it(kb, value):
+    side = _sidecar(kb, f"document_id: x\nentities:\n  - name: {value}\n")
+    d = run_gate(side, kb, policy=Policy(exclude_projects=frozenset({"secretproj"})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", ["/srv/x/a.md", "C:\\\\x\\\\a", "smb://h/x", "../a/b", "C:x"])
+def test_a_path_or_uri_valued_sidecar_field_is_held(kb, value):
+    d = run_gate(_sidecar(kb, f"document_id: x\nentities:\n  - name: A\n    description: '{value}'\n"), kb)
+
+    assert d.reasons == ["sidecar_path"]
+
+
+def test_prose_with_a_slash_in_a_sidecar_is_not_a_path(kb):
+    assert run_gate(_sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: use /tmp for it\n"), kb).allowed
+
+
+@pytest.mark.parametrize("stamp", ["2025-02-30", "2025-13-01T00:00:00Z"])
+def test_a_bad_timestamp_holds_one_file_and_never_stops_the_report(kb, stamp):
+    make_note(kb, name="good.md")
+    make_note(kb, name="odd.md")
+    make_note(kb, name="bad.md", raw=_raw(f"created: {stamp}\n"))
+    (kb / "documents" / "odd.entities.yaml").write_text(f"document_id: b\nextracted_at: {stamp}\n")
+    (kb / "documents" / "good.entities.yaml").write_text(GOOD_SIDECAR)
+
+    report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
+
+    assert report["notes"]["total"] == 3 and report["notes"]["share"] == 2
+    assert report["sidecars"]["total"] == 2 and report["sidecars"]["share"] == 1
+    assert report["sidecars"]["held_by_reason"] == {"frontmatter_unparseable": 1}
+
+
+def test_any_unexpected_error_in_one_file_holds_it_and_the_scan_goes_on(kb, monkeypatch):
+    make_note(kb, name="a.md")
+    make_note(kb, name="b.md")
+    real = outbound._shared_text
+
+    def flaky(text, home_re):
+        if "title" in text and flaky.n == 0:
+            flaky.n = 1
+            raise RuntimeError("boom")
+        return real(text, home_re)
+
+    flaky.n = 0
+    monkeypatch.setattr(outbound, "_shared_text", flaky)
+    report = outbound.scan_kb(kb, policy=Policy(), home=kb.parent / "home", scan=NO_GITLEAKS)
+
+    assert report["notes"]["held_by_reason"] == {"gate_error": 1} and report["notes"]["share"] == 1
+
+
+def test_gate_still_raises_for_an_unreadable_config(kb, tmp_path, monkeypatch):
+    monkeypatch.setenv("REFLECT_CONFIG", str(tmp_path / "missing.toml"))
+
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.gate(make_note(kb), kb, scan=NO_GITLEAKS)

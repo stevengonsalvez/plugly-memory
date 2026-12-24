@@ -25,6 +25,7 @@ pass through unchanged.
 
 from __future__ import annotations
 
+import datetime
 import errno
 import hashlib
 import importlib
@@ -316,6 +317,7 @@ def _home_pattern(home: Path | None) -> re.Pattern[str] | None:
     return re.compile(r"(?<![\w.-])(?:" + "|".join(map(re.escape, forms)) + r")(?![\w-])")
 
 
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]+:")
 _DRIVE_RELATIVE = re.compile(r"^[A-Za-z]:(?![\\/])")
 
 
@@ -334,7 +336,7 @@ def shared_path(value: str, home: Path | None, labels: frozenset[str] = frozense
     the home prefix); a path with no such folder is dropped (None).
     """
     segs = _segments(value)
-    if ".." in segs or _DRIVE_RELATIVE.match(value) or value[:5].casefold() == "file:":
+    if ".." in segs or _DRIVE_RELATIVE.match(value) or _SCHEME.match(value):
         return None
     if not _is_absolute(value):
         return value
@@ -351,6 +353,10 @@ def shared_path(value: str, home: Path | None, labels: frozenset[str] = frozense
 
 def short_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+class _RewriteUnverified(ValueError):
+    """The rewrite could not be applied or checked cleanly."""
 
 
 class _UnsupportedIdentifier(ValueError):
@@ -439,7 +445,12 @@ def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels
         sources = fm[key]
         if (new := _fix_sources(sources, home, labels)) != (sources or []):
             updates[key] = new or okf._DELETE
-    return okf._with_frontmatter(text, updates) if updates else text
+    if not updates:
+        return text
+    try:
+        return okf._with_frontmatter(text, updates, replace_only=True)
+    except ValueError as exc:
+        raise _RewriteUnverified(str(exc)) from exc
 
 
 def _flatten(value: Any) -> list[str]:
@@ -482,39 +493,81 @@ def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], exclude
 
 
 _MERGE_TAG = "tag:yaml.org,2002:merge"
+_STR_TAG = "tag:yaml.org,2002:str"
+_MAX_DEPTH = 32
+_RESOLVER = yaml.resolver.Resolver()
+
+
+def _plain_key(block: str, ev: yaml.ScalarEvent) -> bool:
+    """A key written as a plain or single or double quoted string, with no escapes and no `?`."""
+    if ev.style is None:
+        if _RESOLVER.resolve(yaml.ScalarNode, ev.value, ev.implicit) != _STR_TAG:
+            return False
+    elif ev.style not in ("'", '"') or (ev.style == '"' and "\\" in block[ev.start_mark.index:ev.end_mark.index]):
+        return False
+    return re.search(r"(?:^|[\s{\[,])\?\s*\Z", block[:ev.start_mark.index]) is None
+
+
+def _plain_yaml_reason(block: str) -> str | None:
+    """Decide from parser events (nothing is built) whether the block is plain YAML.
+
+    Held: anchors, aliases, merge keys (yaml_alias); explicit tags, complex or
+    explicit keys, keys that are not plain strings, nesting past _MAX_DEPTH
+    (yaml_unsupported).
+    """
+    stack: list[list[Any]] = []
+
+    def at_key() -> bool:
+        return bool(stack) and stack[-1][0] == "m" and stack[-1][1] % 2 == 0
+
+    def bump() -> None:
+        if stack:
+            stack[-1][1] += 1
+
+    for ev in yaml.parse(block, Loader=yaml.SafeLoader):
+        if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) is not None:
+            return "yaml_alias"
+        tag = getattr(ev, "tag", None)
+        if isinstance(ev, yaml.ScalarEvent) and (
+            tag == _MERGE_TAG or (ev.value == "<<" and tag is None and ev.style is None)
+        ):
+            return "yaml_alias"
+        if tag is not None:
+            return "yaml_unsupported"
+        if isinstance(ev, yaml.ScalarEvent):
+            if at_key() and not _plain_key(block, ev):
+                return "yaml_unsupported"
+            bump()
+        elif isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+            if at_key():
+                return "yaml_unsupported"
+            stack.append(["m" if isinstance(ev, yaml.MappingStartEvent) else "s", 0])
+            if len(stack) > _MAX_DEPTH:
+                return "yaml_unsupported"
+        elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+            stack.pop()
+            bump()
+    return None
 
 
 def _yaml_shape_reason(block: str) -> str | None:
-    """Why a YAML block cannot be judged safely, or None.
-
-    Anchors, aliases and merge keys can hide or copy a value, and a repeated key
-    (in any letter case) is resolved by the loader to the last copy: all are held.
-    Events are read first so a recursive alias is never walked.
-    """
+    """Why a YAML block cannot be judged safely, or None (plain YAML, no repeated key)."""
     try:
-        for ev in yaml.parse(block, Loader=yaml.SafeLoader):
-            if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) is not None:
-                return "yaml_alias"
-            if isinstance(ev, yaml.ScalarEvent) and (
-                ev.tag == _MERGE_TAG or (ev.value == "<<" and ev.tag is None and ev.style is None)
-            ):
-                return "yaml_alias"
+        if reason := _plain_yaml_reason(block):
+            return reason
         root = yaml.compose(block, Loader=yaml.SafeLoader)
-    except yaml.YAMLError:
+    except RecursionError:
+        return "yaml_unsupported"
+    except (yaml.YAMLError, ValueError):
         return "frontmatter_unparseable"
-    seen: set[int] = set()
     stack = [root]
     while stack:
         node = stack.pop()
-        if node is None or id(node) in seen:
-            continue
-        seen.add(id(node))
         if isinstance(node, yaml.MappingNode):
-            keys = [str(k.value).strip().casefold() if isinstance(k, yaml.ScalarNode) else repr(id(k))
-                    for k, _ in node.value]
+            keys = [str(k.value).strip().casefold() for k, _ in node.value]
             if len(keys) != len(set(keys)):
                 return "duplicate_key"
-            stack.extend(x for pair in node.value for x in pair)
+            stack.extend(v for _, v in node.value)
         elif isinstance(node, yaml.SequenceNode):
             stack.extend(node.value)
     return None
@@ -609,8 +662,19 @@ def gate(
     OutboundConfigError, so nothing is allowed on a guess. scan stands in for
     gitleaks (tests); without it gitleaks is used when on PATH.
     """
-    path, kb = Path(path), Path(kb)
     policy = load_policy() if policy is None else policy
+    try:
+        return _gate(Path(path), Path(kb), policy, home, scan, _notes)
+    except OutboundConfigError:
+        raise
+    except Exception:  # noqa: BLE001  (fail closed: one bad file must never stop a scan)
+        return _held("note", "gate_error")
+
+
+def _gate(
+    path: Path, kb: Path, policy: Policy, home: Path | None, scan: GitleaksScan | None,
+    _notes: dict[Path, Decision] | None,
+) -> Decision:
     home = Path.home() if home is None else home
     try:
         rel = path.relative_to(kb).as_posix()
@@ -650,20 +714,84 @@ def gate(
         rewritten = _rewrite_provenance(raw, fm, home, _project_labels(fm))
     except _UnsupportedIdentifier:
         return _held(kind, "provenance_unsupported")
+    except _RewriteUnverified:
+        return _held(kind, "rewrite_unverified")
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
     text, stripped, home_changed = _shared_text(rewritten, home_re)
     try:
         if not okf.has_closing_fence(text):
             raise ValueError("frontmatter lost")
-        okf.parse_note(text)
+        out_fm, _ = okf.parse_note(text)
     except ValueError:
         return _held(kind, "frontmatter_broken_by_strip", private_stripped=stripped)
+    if not _output_is_clean(fm, text, out_fm, home, _project_labels(fm)):
+        return _held(kind, "rewrite_unverified", private_stripped=stripped)
     paths = rewritten != raw or home_changed
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=allow):
         return _held(kind, *secrets, private_stripped=stripped, paths_rewritten=paths)
     return Decision(True, [], text, kind, private_stripped=stripped, paths_rewritten=paths)
+
+
+_HASH12 = re.compile(r"[0-9a-f]{12}")
+_MIN_RAW = 6  # shorter raw values would match ordinary words
+
+
+def _mappings(value: Any) -> Iterable[dict[Any, Any]]:
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            yield node
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _raw_private_values(fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> list[str]:
+    """Values the rewrite had to change: none may survive anywhere in the shared text."""
+    raw: list[str] = []
+    for m in _mappings(fm):
+        for key, value in m.items():
+            name = str(key).strip().casefold()
+            if value is None or isinstance(value, (dict, list)):
+                continue
+            text = str(value)
+            if name == "session_id":
+                raw.append(text)
+            elif name in ("source_path", "resource"):
+                if text.startswith("session:"):
+                    raw.append(text[len("session:"):])
+                elif shared_path(text, home, labels) != text:
+                    raw.append(text)
+    return [v for v in raw if len(v) >= _MIN_RAW]
+
+
+def _output_is_clean(
+    fm: dict[str, Any], text: str, out_fm: dict[str, Any], home: Path | None, labels: frozenset[str],
+) -> bool:
+    """Re-check the shared text itself: plain YAML, and no private field holds anything but its rewritten form."""
+    lines = text.split("\n")
+    end = okf._closing_delimiter(lines)
+    if end is None or _yaml_shape_reason("\n".join(lines[1:end])) is not None:
+        return False
+    for m in _mappings(out_fm):
+        for key, value in m.items():
+            name = str(key).strip().casefold()
+            if value is None:
+                continue
+            if name == "session_id" and not (isinstance(value, str) and _HASH12.fullmatch(value)):
+                return False
+            if name in ("source_path", "resource"):
+                if not isinstance(value, str):
+                    return False
+                if value.startswith("session:"):
+                    if not _HASH12.fullmatch(value[len("session:"):]):
+                        return False
+                elif shared_path(value, home, labels) != value:
+                    return False
+    return not any(raw in text for raw in _raw_private_values(fm, home, labels))
 
 
 # The writer (entity_store) emits exactly these keys; anything else could carry a path or an id.
@@ -674,24 +802,55 @@ _SIDECAR_ITEM_KEYS = {
 }
 
 
+_NO_BOOL = (int, float)
+
+
+def _flat_values_ok(item: Any, allowed: set[str]) -> bool:
+    return isinstance(item, dict) and not set(item) - allowed and all(
+        v is None or isinstance(v, str) or (isinstance(v, _NO_BOOL) and not isinstance(v, bool))
+        for v in item.values()
+    )
+
+
 def _sidecar_reason(raw: str) -> str | None:
+    """Plain YAML in the writer's exact shape: scalar fields, lists of flat mappings."""
     if shape := _yaml_shape_reason(raw):
         return shape
     try:
         data = yaml.safe_load(raw)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, RecursionError):
         return "frontmatter_unparseable"
     if not isinstance(data, dict):
         return "frontmatter_unparseable"
     if set(data) - _SIDECAR_KEYS:
         return "sidecar_unexpected_key"
+    for name in ("document_id", "extracted_at"):
+        value = data.get(name)
+        if value is not None and not isinstance(value, (str, datetime.date)):
+            return "sidecar_unexpected_key"
     for name, allowed in _SIDECAR_ITEM_KEYS.items():
         items = data.get(name)
         if items is None:
             continue
-        if not isinstance(items, list) or any(not isinstance(i, dict) or set(i) - allowed for i in items):
+        if not isinstance(items, list) or not all(_flat_values_ok(i, allowed) for i in items):
             return "sidecar_unexpected_key"
     return None
+
+
+def _sidecar_strings(raw: str) -> list[str]:
+    data = yaml.safe_load(raw)
+    found: list[str] = []
+    for m in _mappings(data):
+        found.extend(v for v in m.values() if isinstance(v, str))
+    return found
+
+
+def _pathlike(value: str) -> bool:
+    """A whole value that is an absolute path, a URI or climbs out with .. (a home prefix is already ~)."""
+    return not re.search(r"\s", value) and not value.startswith("~") and (
+        value.startswith("/") or PureWindowsPath(value).is_absolute() or ".." in _segments(value)
+        or bool(_SCHEME.match(value)) or bool(_DRIVE_RELATIVE.match(value))
+    )
 
 
 def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision:
@@ -708,6 +867,14 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
     if bad := _sidecar_reason(raw):
         return _held("sidecar", bad)
     text, stripped, home_changed = _shared_text(raw, home_re)
+    if _sidecar_reason(text) is not None:
+        return _held("sidecar", "rewrite_unverified")
+    strings = _sidecar_strings(text)
+    names = {seg.casefold() for v in strings for seg in _segments(v)}
+    if names & policy.exclude_projects:
+        return _held("sidecar", "excluded_project")
+    if any(_pathlike(v) for v in strings):
+        return _held("sidecar", "sidecar_path")
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):
         return _held("sidecar", *secrets)
