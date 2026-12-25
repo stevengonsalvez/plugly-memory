@@ -140,7 +140,12 @@ def sync_status(as_json: bool):
     click.echo(f"held back: {report['held']['total']} notes")
     for reason, n in report["held"]["by_reason"].items():
         click.echo(f"  held: {reason}: {n}")
-    click.echo(f"pending: {report['pending']}")
+    click.echo(f"pending: {report['pending']}" + (f" ({report['queue_corrupt']} unreadable)" if report["queue_corrupt"] else ""))
+    if report["stale"]:
+        click.echo(f"stale: {report['stale']} notes changed since they were last committed "
+                   "(run sync init --commit-existing)")
+    if report["stale_lock"]:
+        click.echo("stale_lock: a git lock older than the git timeout is waiting to be cleared by the next write")
     click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")
 
 
