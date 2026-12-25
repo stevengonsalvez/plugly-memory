@@ -1127,3 +1127,174 @@ def test_a_plugin_writer_checks_the_stored_policy_before_it_queues(box, monkeypa
     report = status_json(box)
     assert report["pending"] == 0 and report["refused"]["reason"] == "config"
     assert not [c for c in box.git_calls() if c.startswith("reflect ")]   # no engine process was started
+
+
+# ================================================================ round 6
+
+
+def test_a_refresh_between_the_writers_policy_read_and_its_lock_cannot_leak(box, monkeypatch):
+    from reflect_kb import outbound, outbox
+
+    config(box)
+    box.init()
+    monkeypatch.setenv("REFLECT_SYNC_ENABLED", "0")                  # write the note without committing it
+    box.add("Secret note", project="secretproj")
+    monkeypatch.delenv("REFLECT_SYNC_ENABLED")
+    note = box.note_for("Secret note")
+    real_locked = outbox._locked
+    refreshed = []
+
+    def refresh_before_the_lock(*args, **kw):
+        if not refreshed:                                            # the refresh lands just before the writer locks
+            refreshed.append(1)
+            config(box, exclude="secretproj")
+            outbox._store_policy(outbound.load_policy(user_only=True))
+        return real_locked(*args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "_locked", refresh_before_the_lock)
+        outbox.commit_on_write(box.kb, note)
+
+    assert shared_notes(box) == []                                   # the policy was read after the lock
+    assert status_json(box)["policy"]["drift"] is False
+
+
+def test_a_marker_suspended_during_a_retry_batch_is_not_committed(box, monkeypatch):
+    from reflect_kb import outbox
+    from reflect_kb.plugin_scripts import plugin_module
+
+    box.enable()
+    box.init()
+    box.fail_all_flag.write_text("")
+    box.add("First queued")
+    box.add("Second queued")
+    box.fail_all_flag.unlink()
+    first, second = box.note_for("First queued"), box.note_for("Second queued")
+    queue = plugin_module("sync_queue")
+    real = outbox._attempt
+
+    def attempt_then_suspend_the_next(repo, kb, note, *args, **kw):
+        result = real(repo, kb, note, *args, **kw)
+        if note == first:
+            queue.suspend(second)                                    # a refusal lands while the batch runs
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "_attempt", attempt_then_suspend_the_next)
+        box.add("Trigger")
+
+    names = " ".join(shared_notes(box))
+    assert "first-queued" in names and "second-queued" not in names
+    assert status_json(box)["suspended"] == 1
+
+
+def test_a_spawned_commit_skips_a_note_suspended_after_it_was_queued(box):
+    from reflect_kb.plugin_scripts import plugin_module
+
+    box.enable()
+    box.init()
+    box.fail_all_flag.write_text("")
+    box.add("Refused after queueing")
+    box.fail_all_flag.unlink()
+    note = box.note_for("Refused after queueing")
+    queue = plugin_module("sync_queue")
+    assert queue.pending() == [note]
+    queue.suspend(note)                                              # the refusal came after notify queued it
+
+    result = box.sync("commit", str(note), "--kb", str(box.kb))
+
+    assert result.output.strip() == "skipped"
+    assert shared_notes(box) == []
+
+
+def test_suspending_a_marker_changes_its_stamp_so_a_commit_cannot_delete_it(box):
+    from reflect_kb.plugin_scripts import plugin_module
+
+    box.enable()
+    box.init()
+    box.add("A note")
+    note = box.note_for("A note")
+    queue = plugin_module("sync_queue")
+    queue.enqueue(note)
+    read_before_gating = queue.stamp_for(note)
+    queue.suspend(note)                                              # a refusal lands while that commit runs
+    assert queue.stamp_for(note) != read_before_gating
+    queue.forget(note, read_before_gating)                           # the commit finishes
+    assert [e.suspended for e in queue.entries()] == [True]          # the suspended marker survives
+
+
+def test_the_refusal_hint_names_policy_refresh(box, monkeypatch):
+    box.enable()
+    box.init()
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "x")
+    box.add("Refused")
+    monkeypatch.delenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+    line = next(ln for ln in box.sync("status").output.splitlines() if ln.startswith("refused:"))
+    assert "reflect sync policy --refresh" in line and "init --commit-existing" not in line
+
+
+def test_refresh_says_when_the_policy_was_stored_but_the_reconcile_failed(box):
+    config(box)
+    box.init()
+    box.add("Keep")
+    box.add("New project note", project="newproj")
+    config(box, exclude="newproj")
+    box.fail_all_flag.write_text("")
+
+    result = box.sync("policy", "--refresh")
+
+    assert result.exit_code == 1
+    assert "policy stored, reconcile failed: retry reflect sync policy --refresh" in result.output
+    assert "unchanged" not in result.output
+    box.fail_all_flag.unlink()
+    assert status_json(box)["policy"]["exclusions"] == 1            # the new policy is in force
+
+
+def test_sync_check_and_sync_policy_do_not_hash_the_whole_kb(box, monkeypatch):
+    from reflect_kb import outbox
+
+    config(box)
+    box.init()
+    box.add("A note")
+
+    def never(*args, **kw):
+        raise AssertionError("the full status (which hashes every note) was computed")
+
+    monkeypatch.setattr(outbox, "_stale", never)
+    assert box.sync("check").exit_code == 0
+    result = box.sync("policy")
+    assert result.exit_code == 0 and "stored policy: valid" in result.output
+
+
+def test_refresh_stores_and_reconciles_under_the_outbox_lock(box, monkeypatch):
+    from reflect_kb import outbox
+
+    config(box)
+    box.init()
+    box.add("A note")
+    config(box, exclude="newproj")
+    repo = outbox.outbox_repo()
+    held_during: dict[str, bool] = {}
+
+    def lock_is_held(step):
+        try:
+            with outbox._locked(repo, wait_s=0.3):                   # another writer trying to start
+                held_during[step] = False
+        except outbox.OutboxError:
+            held_during[step] = True
+
+    real_store, real_reconcile = outbox._store_policy, outbox._reconcile
+
+    def store(policy):
+        lock_is_held("store")
+        return real_store(policy)
+
+    def reconcile(*args, **kw):
+        lock_is_held("reconcile")
+        return real_reconcile(*args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "_store_policy", store)
+        patch.setattr(outbox, "_reconcile", reconcile)
+        assert box.sync("policy", "--refresh").exit_code == 0
+    assert held_during == {"store": True, "reconcile": True}
