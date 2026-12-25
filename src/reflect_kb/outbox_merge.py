@@ -20,8 +20,10 @@ Local only: this module runs no fetch and no push, and talks to no remote.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import uuid
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -156,12 +158,17 @@ def _is_clean(repo: Path, old: str) -> bool:
 
 def _restore(repo: Path, old: str) -> bool:
     """Put the index, the work tree, HEAD and the spool exactly as they were before the merge. A cleanup
-    git refused (a stale lock) is not hidden: it returns False, keeps the spool and marks the outbox stuck."""
-    if _merging(repo):
-        git(repo, "merge", "--abort", check=False)
-    git(repo, "reset", "-q", "--hard", old, check=False)
-    if not _is_clean(repo, old):
-        _set_stuck(True)
+    git refused (a stale lock) or could not run (a timeout) is not hidden: the outbox is marked stuck
+    BEFORE the cleanup starts and the mark is cleared only after it is verified, so it returns False and
+    keeps the spool and the mark however the cleanup fails."""
+    _set_stuck(True)
+    try:
+        if _merging(repo):
+            git(repo, "merge", "--abort", check=False)
+        git(repo, "reset", "-q", "--hard", old, check=False)
+        if not _is_clean(repo, old):
+            return False
+    except OutboxError:
         return False
     _clear_spool(repo)
     _set_stuck(False)
@@ -182,6 +189,13 @@ def _safe_name(uid: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", uid)[:80] or "note"
 
 
+def sync_merge_write(path: Path, text: str) -> None:
+    """Write a record through a fresh file, so an existing name (a plain file) is replaced, never followed."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _collect(repo: Path, extra: list[dict[str, Any]]) -> tuple[int, int]:
     """Write the driver's spooled conflicts (and the delete-against-edit ones) to conflicts/<uid>.yaml and
     stage them: (conflicts, false conflicts)."""
@@ -196,13 +210,19 @@ def _collect(repo: Path, extra: list[dict[str, Any]]) -> tuple[int, int]:
         else:
             conflicts += 1
             by_uid.setdefault(data["uid"], []).append({**data["entry"], "path": data["path"]})
+    folder_path = Path(repo) / _CONFLICTS_DIR
     for uid, entries in by_uid.items():
         rel = f"{_CONFLICTS_DIR}/{_safe_name(uid)}.yaml"
         target = Path(repo) / rel
-        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+        # the other machine's tree is not trusted: never read or write through a link, and never into a non-folder
+        if folder_path.is_symlink() or (folder_path.exists() and not folder_path.is_dir()) or target.is_symlink():
+            raise OutboxError("a conflict record path is a link")
+        existing = ""
+        if target.exists():
+            existing = outbound.read_capped(target)[0] or ""
         new = sync_merge.render_conflicts(uid, entries)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(sync_merge.merge_conflicts(None, existing, new), encoding="utf-8")
+        folder_path.mkdir(parents=True, exist_ok=True)
+        sync_merge_write(target, sync_merge.merge_conflicts(None, existing, new))
         git(repo, "add", "--", rel)
     return conflicts, false
 
@@ -213,8 +233,8 @@ def _keep_the_edit(repo: Path, stages: set[str], path: str) -> dict[str, Any] | 
     git(repo, "add", "--", path)
     if outbound.classify(path) != "note":
         return None
-    text = (Path(repo) / path).read_text(encoding="utf-8", errors="replace")
-    return {"uid": sync_merge._uid_of(text, path), "path": path, "entry": {"kind": "deleted"}}
+    text, _ = outbound.read_capped(Path(repo) / path)         # bounded, never through a link
+    return {"uid": sync_merge._uid_of(text or "", path), "path": path, "entry": {"kind": "deleted"}}
 
 
 def _drop(repo: Path, old: str, path: str, in_old: bool, *, changed: set[str]) -> bool:
@@ -236,16 +256,22 @@ def _is_record(path: str) -> bool:
     return len(parts) == 2 and parts[0] == _CONFLICTS_DIR and path.endswith(".yaml")
 
 
-def _record_notes(text: str) -> list[str]:
-    """The note paths a conflict record speaks about."""
+def _record_entries(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """(uid, entries) of a conflict record; ("", []) when it is not one."""
     import yaml
 
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError:
-        return []
-    entries = data.get("entries") if isinstance(data, dict) else None
-    return [str(e["path"]) for e in entries or [] if isinstance(e, dict) and e.get("path")]
+        return "", []
+    if not isinstance(data, dict):
+        return "", []
+    return str(data.get("uid", "")), [e for e in data.get("entries") or [] if isinstance(e, dict)]
+
+
+def _record_notes(text: str) -> list[str]:
+    """The note paths a conflict record speaks about."""
+    return [str(e["path"]) for e in _record_entries(text)[1] if e.get("path")]
 
 
 def _record_reason(text: str, policy: Any, scan: Any) -> str | None:
@@ -259,11 +285,23 @@ def _record_reason(text: str, policy: Any, scan: Any) -> str | None:
     return hits[0] if hits else None
 
 
+def _unsafe_name(path: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in path)
+
+
+def _old_text(repo: Path, old: str, path: str) -> str | None:
+    done = git(repo, "cat-file", "blob", f"{old}:{path}", check=False)
+    return done.stdout if done.returncode == 0 else None
+
+
 def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[str]:
     """Judge every path the merge changed against this machine's policy; drop what it would not take.
 
-    A conflict record follows its note: no note, no record; and a record that cannot be kept takes its
-    note with it (this machine's copy stays), so a losing edit is never silently lost."""
+    The other machine's tree is data until it has been judged: nothing here follows a link, reads more than
+    the gate's size cap, or acts on a path the merge did not change. A conflict record follows its note
+    (no note, no record), records only ever grow (a removal is never taken, a replacement is merged with the
+    old record), and a record that cannot be kept takes its changed notes with it, so a losing edit is
+    never silently lost."""
     raw = git(repo, "diff", "--cached", "--raw", "-z", "--no-renames", old).stdout.split("\0")
     changes: list[tuple[str, str, str]] = []                  # (status, mode after, path)
     it = iter(filter(None, raw))
@@ -275,7 +313,6 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
     in_old = set(git(repo, "ls-tree", "-r", "-z", "--name-only", old, "--", *paths).stdout.split("\0")) - {""} if paths else set()
     dropped: Counter[str] = Counter()
     gone: set[str] = set()
-
     changed_paths = set(paths)
 
     def drop(path: str, reason: str) -> None:
@@ -291,33 +328,59 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
 
     records = []
     for status, mode, path in changes:
-        if _is_record(path):
+        if _unsafe_name(path):
+            drop(path, "path")                                 # a control character can make two names look alike
+        elif _is_record(path):
             records.append((status, mode, path))
         elif reason := _why_not(repo, status, mode, path, policy, scan):
             drop(path, reason)
     sidecars_of_dropped_notes()
     changed_notes = {p for _, _, p in changes if outbound.classify(p) == "note"}
-    kept: list[tuple[str, list[str]]] = []
+    kept: list[tuple[str, str, str | None, list[str]]] = []
     for status, mode, path in records:                        # first decide which records may be taken at all
-        if status == "D" or path in gone:
+        if path in gone:
+            continue
+        before = _old_text(repo, old, path) if path in in_old else None
+        if status == "D":
+            if before is not None:
+                drop(path, "record_removed")                   # records only grow: this machine's stays
             continue
         if mode not in _REGULAR:
             drop(path, "not_a_regular_file")
             continue
-        text = (Path(repo) / path).read_text(encoding="utf-8", errors="replace")
+        text, why = outbound.read_capped(Path(repo) / path)
+        if text is None:
+            drop(path, why or "unreadable")
+            continue
+        if before is not None:
+            union = sync_merge.merge_conflicts(None, before, text)
+            if union != text:                                  # a replaced record keeps every old entry
+                sync_merge_write(Path(repo) / path, union)
+                git(repo, "add", "--", path)
+                text = union
         # a record is data from another machine: only paths that are notes of this repo mean anything
-        notes = [n for n in _record_notes(text) if outbound.classify(n) == "note"]
+        notes = [n for n in _record_notes(text) if outbound.classify(n) == "note" and not _unsafe_name(n)]
         if reason := _record_reason(text, policy, scan):
             drop(path, reason)
             for n in notes:
                 if n in changed_notes:                         # only a note this merge changed can be put back
                     drop(n, "record_dropped")                  # the losing edit must not vanish: keep this machine's note
         else:
-            kept.append((path, notes))
+            kept.append((path, text, before, notes))
     sidecars_of_dropped_notes()
-    for path, notes in kept:                                   # then, with every note decided: no note, no record
-        if path not in gone and not any(n not in gone and (Path(repo) / n).is_file() for n in notes):
-            drop(path, "note_dropped")
+    for path, text, before, _notes in kept:                    # then, with every note decided
+        if path in gone:
+            continue
+        uid, entries = _record_entries(text)
+        known = {sync_merge._canon(e) for e in _record_entries(before)[1]} if before else set()
+        final = [e for e in entries if sync_merge._canon(e) in known or str(e.get("path", "")) not in gone]
+        if len(final) != len(entries):                         # an entry of a refused note does not stay
+            text = sync_merge.render_conflicts(uid, final)
+            sync_merge_write(Path(repo) / path, text)
+            git(repo, "add", "--", path)
+        survivors = [str(e["path"]) for e in final if e.get("path")]
+        if not any(outbound.classify(n) == "note" and (Path(repo) / n).is_file() for n in survivors):
+            drop(path, "note_dropped")                         # no note, no record
     return dropped
 
 
@@ -335,7 +398,10 @@ def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: A
 
 
 def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> MergeResult:
-    """Merge ref into the checked-out branch with the driver. See the module docstring."""
+    """Merge ref into the checked-out branch with the driver. See the module docstring.
+
+    The caller must hold the outbox lock (outbox._locked), so no commit on write is halfway while the work
+    tree is merged and, on failure, reset: sync now takes it around this call."""
     repo = Path(repo)
     if policy is None:
         policy = outbound.load_stored_policy()

@@ -55,6 +55,7 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
+    "cat-file",
 })
 
 # Every outbox starts from this one commit (empty tree, fixed author, fixed date, fixed message), so it has
@@ -236,13 +237,18 @@ def git(
     cmd = [binary, "-C", str(repo),
            "-c", f"core.hooksPath={os.devnull}", "-c", f"core.excludesFile={os.devnull}",
            "-c", f"core.attributesFile={os.devnull}", "-c", "commit.gpgsign=false",
+           "-c", "core.symlinks=false",                 # git never makes a link in the outbox: a link becomes a plain file
            "-c", "user.name=reflect-sync", "-c", "user.email=reflect-sync@localhost",
            "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *args]
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
-                              check=False, env={**_git_env(), **(env or {})})
+        raw = subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S,
+                             check=False, env={**_git_env(), **(env or {})})
     except (OSError, subprocess.SubprocessError) as exc:
         raise OutboxError(f"git {sub} could not run") from exc
+    # decoded by hand: text mode would turn a carriage return into a newline, also inside -z output, and
+    # a path with one would be read as another path
+    done = subprocess.CompletedProcess(
+        raw.args, raw.returncode, raw.stdout.decode("utf-8", "surrogateescape"), raw.stderr.decode("utf-8", "surrogateescape"))
     if check and done.returncode != 0:
         raise OutboxError(f"git {sub} failed (exit {done.returncode})")
     return done
