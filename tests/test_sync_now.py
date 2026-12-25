@@ -436,3 +436,13 @@ def test_a_pack_objects_hook_in_the_hub_config_never_runs(fleet):
     assert fleet.now("b").exit_code == 0
     assert not marker.exists()
     assert any(f.endswith(".md") for f in fleet.tracked("b"))        # and the fetch still worked
+
+
+def test_the_hub_is_still_remembered_after_sync_init_runs_again(fleet):
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    assert fleet.sync("a", "init", "--commit-existing").exit_code == 0
+    result = fleet.sync("a", "now")                                   # no --hub: the recorded one is used
+    assert result.exit_code == 0, result.output
+    assert fleet.status("a")["sync"]["hub"] is True
