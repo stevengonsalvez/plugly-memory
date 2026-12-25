@@ -16,6 +16,16 @@ versioning.
 - `reflect migrate-ids --kb <dir>` is optional. It is a dry run by default and
   refuses the live KB without `--i-have-a-backup`.
 
+### Fixed
+
+- `sync.exclude_projects` now also holds a note whose excluded project path sits
+  inside quotes, backticks, brackets or markdown marks in prose, also after a
+  closing quote and a comma, in a markdown link or an `href`; a name that starts
+  with punctuation (`.secret`) still matches. Config errors for an
+  `exclude_projects` entry name it by position, never by value, and a bad config
+  file is named by its layer, never by its path, so `sync check` output stays
+  counts only. Refs #88.
+
 ### Added
 
 - `reflect sync check` and the outbound gate (`reflect_kb.outbound`): a read-only

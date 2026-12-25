@@ -36,6 +36,7 @@ import stat
 import subprocess
 import tempfile
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -192,13 +193,17 @@ class Policy:
 
     def __post_init__(self) -> None:
         for name in self.exclude_projects:
-            if re.search(r"[,;\r\n]", name):
-                raise OutboundConfigError(
-                    f"sync.exclude_projects entry {name!r} looks like two names: list each name on its own")
-            if not _folders(name):
-                raise OutboundConfigError(
-                    f"sync.exclude_projects entry {name!r} is empty once normalised (a bare separator or "
-                    "zero-width text): it would match nothing")
+            if problem := _bad_exclusion(name):
+                raise OutboundConfigError(f"a sync.exclude_projects entry {problem}")
+
+
+def _bad_exclusion(name: str) -> str | None:
+    """Why a name cannot be an exclusion. The text never repeats the name: reports are counts only."""
+    if re.search(r"[,;\r\n]", name):
+        return "looks like two names: list each name on its own"
+    if not _folders(name):
+        return "is empty once normalised (a bare separator or zero-width text): it would match nothing"
+    return None
 
 
 def load_policy() -> Policy:
@@ -216,15 +221,20 @@ def load_policy() -> Policy:
         lists = cfg.layer_values("sync", "exclude_projects")
         flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
-        raise OutboundConfigError(str(exc)) from exc
-    values = [v for _level, v in lists]
+        # the file path can hold a project name (a folder under the project layer): name the layer instead
+        raise OutboundConfigError(f"sync config, {exc.label}: {exc.reason}") from exc
+    values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
-        values.append(re.split(r"[,;\r\n]", env))
+        values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", re.split(r"[,;\r\n]", env)))
     names: set[str] = set()
-    for value in values:
+    for where, value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise OutboundConfigError("sync.exclude_projects must be a list of strings")
+        for position, v in enumerate(value, 1):
+            # an entry is named by its place, never by its value: the report must stay counts only
+            if v.strip() and (problem := _bad_exclusion(v)):
+                raise OutboundConfigError(f"{where} entry {position} {problem}")
         names |= {v.strip().casefold() for v in value if v.strip()}
     allow = False
     warnings: list[str] = []
@@ -575,13 +585,43 @@ def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
     return False
 
 
+# What may wrap a path in prose or markup. Quotes of every style count in both directions (a Swedish "x" opens
+# with the mark that closes an English one). A leading "." or "!" is part of a name (.secret), so it is never
+# taken off the front; closing punctuation may follow the end.
+_QUOTES = "\"'`\u201c\u201d\u201e\u201a\u2018\u2019\u00ab\u00bb\u2039\u203a"
+_WRAP_OPEN = _QUOTES + "([{<*_|~"
+_WRAP_CLOSE = _QUOTES + ")]}>*_|~.,;:!?"
+_PIECE_SPLIT = re.compile(r"\s+|\]\(|=")
+_MAX_FORMS = 48
+
+
+def _unwrapped(piece: str) -> set[str]:
+    """The piece, its fully unwrapped forms, and the forms between, as wrappers come off its ends one at a time.
+
+    The fully unwrapped forms always come first, so a path buried under any number of wrappers is tested;
+    the one-at-a-time forms (the original is never replaced: .secret, [x]) are cut off at _MAX_FORMS.
+    """
+    left = piece.lstrip(_WRAP_OPEN)
+    forms = {piece, left, piece.rstrip(_WRAP_CLOSE), left.rstrip(_WRAP_CLOSE)}
+    queue = deque([piece])
+    while queue and len(forms) < _MAX_FORMS:
+        p = queue.popleft()
+        for q in ((p[1:] if p[:1] and p[0] in _WRAP_OPEN else None),
+                  (p[:-1] if p[-1:] and p[-1] in _WRAP_CLOSE else None)):
+            if q and q not in forms:
+                forms.add(q)
+                queue.append(q)
+    forms.discard("")
+    return forms
+
+
 def _folder_lists(raw: str) -> list[list[str]]:
-    """The value's folders, and for prose (a value with spaces) also those of each piece that is a path."""
-    folders = _folders(raw)
-    lists = [folders]
-    if any(re.search(r"\s", f) for f in folders):
-        pieces = [p for p in re.split(r"\s+", _normalised(raw)) if "/" in p or "\\" in p]
-        lists.extend(_folders(p) for p in pieces)
+    """The value's folders, and also those of each piece of it that is a path, in every unwrapped form."""
+    text = _normalised(raw)
+    lists = [_folders(raw)]
+    for piece in _PIECE_SPLIT.split(text):
+        if "/" in piece or "\\" in piece:
+            lists.extend(_folders(form) for form in _unwrapped(piece) if form != text)
     return lists
 
 
