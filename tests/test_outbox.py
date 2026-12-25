@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,10 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake git and en
 
 GIT_SHIM = """#!/bin/sh
 echo "$*" >> "$SHIM_LOG"
+if [ -e "$SHIM_FAIL_ALL" ]; then echo "fatal: simulated failure" >&2; exit 1; fi
+if [ -e "$SHIM_SLOW_COMMIT" ]; then
+  case " $* " in *" commit "*) sleep 8;; esac
+fi
 if [ -e "$SHIM_FAIL_COMMIT" ]; then
   case " $* " in *" commit "*) echo "fatal: simulated failure" >&2; exit 1;; esac
 fi
@@ -53,6 +58,8 @@ class Box:
         self.state = tmp_path / "state"
         self.git_log = tmp_path / "git.log"
         self.fail_flag = tmp_path / "fail-commit"
+        self.fail_all_flag = tmp_path / "fail-all"
+        self.slow_flag = tmp_path / "slow-commit"
         self.docs = self.kb / "documents"
         self.docs.mkdir(parents=True)
         self.state.mkdir()
@@ -70,6 +77,8 @@ class Box:
         monkeypatch.setenv("REFLECT_STATE_DIR", str(self.state))
         monkeypatch.setenv("SHIM_LOG", str(self.git_log))
         monkeypatch.setenv("SHIM_FAIL_COMMIT", str(self.fail_flag))
+        monkeypatch.setenv("SHIM_FAIL_ALL", str(self.fail_all_flag))
+        monkeypatch.setenv("SHIM_SLOW_COMMIT", str(self.slow_flag))
         monkeypatch.setenv("REAL_GIT", REAL_GIT)
         for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR", "CLAUDE_CONFIG_DIR",
                      "REFLECT_SYNC_ENABLED", "REFLECT_CONFIG"):
@@ -317,6 +326,7 @@ def test_a_tombstone_commits_as_an_ordinary_edit(box, monkeypatch):
 
     assert note_lifecycle.tombstone(note, "retired") is True
 
+    assert wait_for(lambda: len(box.commits()) == 3)    # the commit runs in the background, outside the notes lock
     assert box.commits() == ["sync: init", f"sync: add {rel}", f"sync: edit {rel}"]
     assert "status: retired" in box.shown(rel)
     assert only_local_git(box.git_calls()) is None
@@ -391,3 +401,223 @@ def test_the_git_runner_refuses_network_commands(box):
         with pytest.raises(outbox.OutboxError):
             outbox.git(box.tmp, sub)
     assert box.git_calls() == []
+
+
+# ================================================================ round 2
+
+
+def wait_for(condition, timeout: float = 60.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def status_json(box: Box) -> dict:
+    return json.loads(box.sync("status", "--json").output)
+
+
+def test_a_removal_whose_commit_failed_is_finished_by_the_retry(box):
+    box.enable()
+    box.init()
+    box.add("Was shared", body="v1")
+    note = box.note_for("Was shared")
+    uid = okf.parse_note(note.read_text())[0]["uid"]
+    rel = f"documents/{note.name}"
+    box.fail_flag.write_text("")
+
+    box.add("Was shared", body="v2", uid=uid, visibility="local")   # held now; the removal commit fails
+    assert rel in box.tracked() and status_json(box)["pending"] == 1
+
+    box.fail_flag.unlink()
+    box.add("Another note")                                          # the next commit retries the queue
+
+    assert rel not in box.tracked()                                  # HEAD no longer has the shared copy
+    assert box.git("diff", "--cached", "--name-only").strip() == ""  # and nothing is left staged
+    assert box.git("status", "--porcelain").strip() == ""
+    assert status_json(box)["pending"] == 0
+
+
+def test_a_slow_commit_never_holds_the_notes_lock(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Soon retired")
+    note = box.note_for("Soon retired")
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import note_lifecycle
+
+    box.slow_flag.write_text("")                                     # every commit now takes 8 s
+    with note_lifecycle._kb_write_lock(box.docs):                    # the lock add and retire wait on
+        started = time.monotonic()
+        assert note_lifecycle.tombstone(note, "retired") is True
+        held_for = time.monotonic() - started
+    assert held_for < 3                                              # no sync work under the lock
+    assert wait_for(lambda: len(box.commits()) == 3)                 # and the edit still lands
+    assert "status: retired" in box.shown(f"documents/{note.name}")
+
+
+@pytest.fixture
+def other_kb(box, tmp_path) -> Path:
+    other = tmp_path / "kb-b"
+    (other / "documents").mkdir(parents=True)
+    return other
+
+
+def test_a_write_in_another_kb_never_touches_the_outbox(box, other_kb):
+    box.enable()
+    box.init()
+    src = box.tmp / "b.md"
+    src.write_text("---\ntitle: From the other KB\ncategory: patterns\nkey_insight: k\n---\n\nbody\n")
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"], env={"GLOBAL_LEARNINGS_PATH": str(other_kb)})
+    assert result.exit_code == 0, result.output
+    assert list((other_kb / "documents").glob("*.md"))               # the note was written there
+    assert box.commits() == ["sync: init"] and box.tracked() == [".gitignore"]
+    assert status_json(box)["pending"] == 0
+
+
+def test_a_note_held_in_another_kb_does_not_remove_a_copy_shared_from_the_bound_kb(box, other_kb):
+    from reflect_kb import outbox
+
+    box.enable()
+    box.init()
+    box.add("Shared here")
+    mine = box.note_for("Shared here")
+    clash = other_kb / "documents" / mine.name                       # same KB-relative path, other KB
+    clash.write_text("---\ntitle: Shared here\nvisibility: local\n---\n\nbody\n")
+
+    assert outbox.commit_on_write(other_kb, clash) == "other-kb"
+
+    assert f"documents/{mine.name}" in box.tracked()
+    assert len(box.commits()) == 2
+
+
+def test_init_and_commit_existing_refuse_a_kb_the_outbox_is_not_bound_to(box, other_kb):
+    box.enable()
+    box.init()
+    for args in (("--kb", str(other_kb)), ("--kb", str(other_kb), "--commit-existing")):
+        result = box.sync("init", "--local", str(box.outbox_dir), *args)
+        assert result.exit_code == 2, args
+    assert box.commits() == ["sync: init"]
+
+
+def test_a_retry_keeps_the_exclusions_of_the_folder_the_write_ran_in(box, monkeypatch):
+    box.enable()
+    box.init()
+    folder_a = box.tmp / "proj-a"
+    folder_a.mkdir()
+    (folder_a / ".reflect.toml").write_text('[sync]\nexclude_projects = ["secretproj"]\n')
+    box.fail_all_flag.write_text("")
+    monkeypatch.chdir(folder_a)
+    box.add("Excluded where written", project="secretproj")          # git is down: queued
+    assert status_json(box)["pending"] == 1
+    box.fail_all_flag.unlink()
+
+    monkeypatch.chdir(box.tmp)                                       # a folder with no exclusions
+    box.add("Plain note")                                            # its commit retries the queue
+
+    shared = [t for t in box.tracked() if t.endswith(".md")]
+    assert len(shared) == 1 and "plain-note" in shared[0]            # the excluded note was never committed
+    assert status_json(box)["pending"] == 0
+
+
+def test_a_stale_git_lock_does_not_queue_every_later_write(box):
+    box.enable()
+    box.init()
+    lock = box.outbox_dir / ".git" / "index.lock"
+    lock.write_text("")
+    old = time.time() - 600
+    os.utime(lock, (old, old))
+    assert status_json(box)["stale_lock"] is True
+
+    box.add("Written past a stale lock")
+
+    assert len([t for t in box.tracked() if t.endswith(".md")]) == 1
+    report = status_json(box)
+    assert report["stale_lock"] is False and report["stale_locks_cleared"] == 1 and report["pending"] == 0
+
+
+def test_status_reports_notes_changed_outside_the_write_paths_as_stale(box):
+    box.add("Written while sync was off")
+    box.enable()
+    box.init()
+    assert status_json(box)["stale"] == 1                            # never gated
+    box.init("--commit-existing")
+    assert status_json(box)["stale"] == 0
+
+    note = box.note_for("Written while sync was off")
+    note.write_text(note.read_text() + "\nedited by migrate-ids or by hand\n")
+    assert status_json(box)["stale"] == 1
+    box.init("--commit-existing")
+    assert status_json(box)["stale"] == 0
+    assert "edited by migrate-ids" in box.shown(f"documents/{note.name}")
+
+
+def test_user_level_git_attributes_cannot_change_the_committed_bytes(box):
+    attributes = Path(os.environ["HOME"]) / ".config" / "git" / "attributes"
+    attributes.parent.mkdir(parents=True)
+    attributes.write_text("*.md ident\n")                            # would rewrite $Id: ...$ on add
+    box.enable()
+    box.init()
+    box.add("Has an id string", body="build $Id: abc123$ here")
+    note = box.note_for("Has an id string")
+    assert "$Id: abc123$" in box.shown(f"documents/{note.name}")
+
+
+def test_a_half_written_queue_entry_is_counted_not_skipped(box):
+    box.enable()
+    box.init()
+    pending = box.state / "sync" / "pending"
+    pending.mkdir(mode=0o700)
+    (pending / "deadbeef").write_text('{"note": "/x')                # a torn write
+    box.add("A note")
+    report = status_json(box)
+    assert report["pending"] == 1 and report["queue_corrupt"] == 1
+    assert not [p for p in pending.iterdir() if p.name.startswith(".")]   # no temp file left behind
+
+
+def test_commit_existing_without_local_reuses_the_recorded_outbox(box):
+    box.enable()
+    elsewhere = box.tmp / "elsewhere-outbox"
+    assert box.sync("init", "--local", str(elsewhere)).exit_code == 0
+    box.add("A note")
+    result = box.sync("init", "--commit-existing")
+    assert result.exit_code == 0, result.output
+    assert (elsewhere / "documents").is_dir() and not box.outbox_dir.exists()
+
+
+def test_commit_existing_exits_nonzero_when_it_could_not_read_the_notes(box):
+    box.enable()
+    box.init()
+    shutil.rmtree(box.docs)
+    result = box.sync("init", "--commit-existing")
+    assert result.exit_code == 1, result.output
+    assert "failed: 1" in result.output
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_commit_existing_counts_an_unreadable_folder_as_a_failure(box):
+    box.enable()
+    box.init()
+    box.add("Readable")
+    locked = box.docs / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        result = box.sync("init", "--commit-existing")
+    finally:
+        locked.chmod(0o755)
+    assert result.exit_code == 1 and "failed: 1" in result.output
+
+
+def test_a_mixed_case_extension_is_committed_like_the_gate_accepts_it(box):
+    from reflect_kb import outbox
+
+    box.enable()
+    box.init()
+    path = box.docs / "Mixed-Case.MD"
+    path.write_text("---\ntitle: Mixed\ncreated: 2026-01-01T00:00:00Z\n---\n\nbody\n")
+    assert outbox.commit_on_write(box.kb, path) == "committed"
+    assert "documents/Mixed-Case.MD" in box.tracked()
+    assert status_json(box)["pending"] == 0
