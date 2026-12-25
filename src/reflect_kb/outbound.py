@@ -35,10 +35,12 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import unicodedata
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -507,48 +509,53 @@ def _in_a_row(want: Sequence[str], have: Sequence[str]) -> bool:
     return any(list(have[i:i + n]) == list(want) for i in range(len(have) - n + 1))
 
 
+def _normalised(raw: str) -> str:
+    """The text a person would read: percent-decoded, NFKC, no zero-width or other format characters."""
+    text = raw
+    for _ in range(3):  # a doubly encoded %252F still decodes
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(c for c in text if unicodedata.category(c) != "Cf").casefold()
+
+
+def _folders(raw: str) -> list[list[str]]:
+    """The value as folder lists: split on / \\ , : ; and also with a trailing .git taken off each folder."""
+    folders = [f.strip() for f in re.split(r"[\\/,:;]+", _normalised(raw))]
+    folders = [f for f in folders if f]
+    return [folders, [f[:-4] if f.endswith(".git") and len(f) > 4 else f for f in folders]]
+
+
 def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
-    """Does any string name an excluded project? Every string is split into folders on both separators.
+    """Does any scalar name an excluded project? Each is normalised, then split into folders.
 
     A folder equals the excluded name (a name written as a path, code/x, needs its folders in a row).
     A folder with a dash and no space also holds the name's words in a row: Claude names a project
     folder after the working path with every character that is not a letter or digit turned into
     "-" (-home-bob-x, C--Users-bob-x), so the name cannot be read back exactly. A value with spaces
-    is prose: it only counts when it equals the name. A name with no ASCII letter or digit has no
-    words, so it matches by equality only.
+    is prose: it only counts when a whole piece between separators equals the name. A name with no
+    ASCII letter or digit has no words, so it matches by equality only.
     """
-    wanted = [(_segments(name), _tokens(name)) for name in excluded]
+    wanted = [(_folders(name)[0], _tokens(_normalised(name))) for name in excluded]
     for raw in strings:
-        folders = [s.strip().casefold() for s in _segments(raw)]
-        for want, words in wanted:
-            if want and _in_a_row(want, folders):
-                return True
-            if words and any("-" in f and not re.search(r"\s", f) and _in_a_row(words, _tokens(f)) for f in folders):
-                return True
+        for folders in _folders(raw):
+            for want, words in wanted:
+                if want and _in_a_row(want, folders):
+                    return True
+                if words and any(
+                    "-" in f and not re.search(r"\s", f) and _in_a_row(words, _tokens(f)) for f in folders
+                ):
+                    return True
     return False
 
 
-def _frontmatter_strings(value: Any) -> Iterator[str]:
-    """Every string in the frontmatter, keys included, at any depth (numbers as written)."""
-    stack = [value]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            stack.extend(node.keys())
-            stack.extend(node.values())
-        elif isinstance(node, (list, tuple)):
-            stack.extend(node)
-        elif isinstance(node, str):
-            yield node
-        elif isinstance(node, (int, float)) and not isinstance(node, bool):
-            yield str(node)
-
-
-def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], excluded: frozenset[str]) -> bool:
-    """Judged on the note as written, before any rewrite, so a path the rewrite would drop still counts."""
+def _in_excluded_project(scalars: Iterable[str], rel_parts: tuple[str, ...], excluded: frozenset[str]) -> bool:
+    """Judged on the note as written (every scalar as its text, before any rewrite), plus its folder path."""
     if not excluded:
         return False
-    return _names_excluded([*rel_parts[1:-1], *_frontmatter_strings(fm)], excluded)
+    return _names_excluded([*scalars, "/".join(rel_parts[1:-1])], excluded)
 
 
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -576,12 +583,12 @@ def _plain_key(block: str, ev: yaml.ScalarEvent) -> bool:
     return ev.style == "'"
 
 
-def _plain_yaml_reason(block: str) -> str | None:
+def _plain_yaml_reason(block: str, scalars: list[str] | None = None) -> str | None:
     """Decide from parser events (nothing is built) whether the block is plain YAML.
 
     Held: anchors, aliases, merge keys (yaml_alias); explicit tags, complex or
     explicit keys, keys that are not plain strings, nesting past _MAX_DEPTH
-    (yaml_unsupported).
+    (yaml_unsupported). Every scalar's text, as written, is added to scalars when given.
     """
     stack: list[list[Any]] = []
 
@@ -610,6 +617,8 @@ def _plain_yaml_reason(block: str) -> str | None:
             if isinstance(ev, yaml.ScalarEvent):
                 if at_key() and not _plain_key(block, ev):
                     return "yaml_unsupported"
+                if scalars is not None:
+                    scalars.append(ev.value)
                 bump()
             elif isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
                 if at_key():
@@ -625,10 +634,10 @@ def _plain_yaml_reason(block: str) -> str | None:
     return None
 
 
-def _yaml_shape_reason(block: str) -> str | None:
+def _yaml_shape_reason(block: str, scalars: list[str] | None = None) -> str | None:
     """Why a YAML block cannot be judged safely, or None (plain YAML, no repeated key)."""
     try:
-        if reason := _plain_yaml_reason(block):
+        if reason := _plain_yaml_reason(block, scalars):
             return reason
         root = yaml.compose(block, Loader=yaml.SafeLoader)
     except RecursionError:
@@ -783,14 +792,15 @@ def _gate(
     if not okf.has_closing_fence(raw):  # a legacy glued fence can hide keys in the body
         return _held(kind, "frontmatter_unclosed")
     lines = raw.split("\n")
-    if shape := _yaml_shape_reason("\n".join(lines[1:okf._closing_delimiter(lines)])):
+    scalars: list[str] = []
+    if shape := _yaml_shape_reason("\n".join(lines[1:okf._closing_delimiter(lines)]), scalars):
         return _held(kind, shape)
     try:
         fm, _body = okf.parse_note(raw)
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
     reasons = _visibility_reasons(fm)
-    if _in_excluded_project(fm, PurePosixPath(rel).parts, policy.exclude_projects):
+    if _in_excluded_project(scalars, PurePosixPath(rel).parts, policy.exclude_projects):
         reasons.append("excluded_project")
     if reasons:
         return _held(kind, *reasons)
@@ -878,9 +888,9 @@ def _flat_values_ok(item: Any, allowed: set[str]) -> bool:
     )
 
 
-def _sidecar_reason(raw: str) -> str | None:
+def _sidecar_reason(raw: str, scalars: list[str] | None = None) -> str | None:
     """Plain YAML in the writer's exact shape: scalar fields, lists of flat mappings."""
-    if shape := _yaml_shape_reason(raw):
+    if shape := _yaml_shape_reason(raw, scalars):
         return shape
     try:
         data = yaml.safe_load(raw)
@@ -903,14 +913,6 @@ def _sidecar_reason(raw: str) -> str | None:
     return None
 
 
-def _sidecar_strings(raw: str) -> list[str]:
-    data = yaml.safe_load(raw)
-    found: list[str] = []
-    for m in _mappings(data):
-        found.extend(v for v in m.values() if isinstance(v, str))
-    return found
-
-
 def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision:
     note = path.with_name(path.name[: -len(SIDECAR_SUFFIX)] + ".md")
     if not note.is_file():
@@ -922,13 +924,13 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
         return _held("sidecar", "note_held")
     if owner.private_stripped:
         return _held("sidecar", "private_note_sidecar")  # entities may come from the stripped span
-    if bad := _sidecar_reason(raw):
+    scalars: list[str] = []
+    if bad := _sidecar_reason(raw, scalars):
         return _held("sidecar", bad)
     text, stripped, home_changed = _shared_text(raw, home_re, _munged_home_pattern(home))
     if _sidecar_reason(text) is not None:
         return _held("sidecar", "rewrite_unverified")
-    strings = _sidecar_strings(text)
-    if _names_excluded(strings, policy.exclude_projects):
+    if _names_excluded(scalars, policy.exclude_projects):
         return _held("sidecar", "excluded_project")
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):

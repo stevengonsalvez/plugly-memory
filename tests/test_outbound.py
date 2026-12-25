@@ -1651,3 +1651,88 @@ def test_sources_emptied_by_filtering_are_dropped(kb):
     d = run_gate(make_note(kb, raw=_raw("project: app\nsources:\n  - resource: /srv/other/x\n")), kb)
 
     assert d.allowed and "sources" not in d.text and d.paths_rewritten
+
+
+# ---------------------------------------------------------------- codex-7
+
+
+@pytest.mark.parametrize("name, lines", [
+    ("2024-01-01", "project: 2024-01-01\n"),
+    ("true", "project: true\n"),
+    ("yes", "project: yes\n"),
+    ("1.10", "project: 1.10\n"),
+    ("007", "project: 007\n"),
+    ("007", "tags: [pub, 007]\n"),
+    ("1.10", "meta:\n  version: 1.10\n"),
+])
+def test_exclusion_matches_the_scalar_text_as_written(kb, name, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=Policy(exclude_projects=frozenset({name})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("name, line", [
+    ("2024", "    description: x\n  - name: 2024\n"),
+    ("1.10", "    description: 1.10\n"),
+    ("007", "    type: 007\n"),
+])
+def test_exclusion_matches_sidecar_scalars_as_written(kb, name, line):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n" + line)
+    d = run_gate(side, kb, policy=Policy(exclude_projects=frozenset({name})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_exclusion_sees_the_note_folder_path_as_one_string(kb):
+    policy = Policy(exclude_projects=frozenset({"code/secret"}))
+
+    held = run_gate(make_note(kb, sub="code/secret", name="a.md"), kb, policy=policy)
+    deeper = run_gate(make_note(kb, sub="x/code/secret/y", name="b.md"), kb, policy=policy)
+    other = run_gate(make_note(kb, sub="code/other/secret", name="c.md"), kb, policy=policy)
+    flipped = run_gate(make_note(kb, sub="secret/code", name="d.md"), kb, policy=policy)
+
+    assert held.reasons == ["excluded_project"] and deeper.reasons == ["excluded_project"]
+    assert other.allowed and flipped.allowed
+
+
+@pytest.mark.parametrize("value", [
+    "My%20Secret",
+    "/home/bob%2Fsecret/a.py",
+    "/x/bob%252Fsecret/a",
+    "git@github.com:bob/secret.git",
+    "https://github.com/bob/secret.git",
+    "a.py,secret/b.py",
+    "secret:/x",
+    "a;secret;b",
+    "secret\u200b",
+    "sec\u00adret",
+    "sec%E2%80%8Bret",
+    "\uff53\uff45\uff43\uff52\uff45\uff54",
+    "C:\\x\\Secret.git",
+])
+def test_exclusion_normalises_before_matching(kb, value):
+    name = "my secret" if value == "My%20Secret" else "secret"
+    raw = _raw("project: pub\nsource_path: " + json.dumps(value) + "\n")
+    d = run_gate(make_note(kb, raw=raw), kb, policy=Policy(exclude_projects=frozenset({name})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_a_normalised_name_in_a_sidecar_value_is_held(kb):
+    side = _sidecar(kb, 'document_id: x\nentities:\n  - name: A\n    description: "git@h.com:bob/secret.git"\n')
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "notes about secret things",
+    "100% done and 50%25 off",
+    "https://github.com/bob/secrets.git",
+    "/home/bob/other/a.py,b.py",
+    "ordinary:text;here",
+    "pub%2Fpublic",
+])
+def test_prose_and_other_projects_stay_shared_after_normalising(kb, value):
+    raw = _raw("project: pub\nsource_path: " + json.dumps(value) + "\nsummary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
