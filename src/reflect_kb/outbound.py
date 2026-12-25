@@ -36,6 +36,7 @@ import stat
 import subprocess
 import tempfile
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -584,25 +585,34 @@ def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
     return False
 
 
-# What may wrap a path in prose or markup. Leading: quotes, backticks, brackets, markdown marks. Trailing: the
-# same, and closing punctuation. A leading "." or "!" is part of a name (.secret), so it is never taken off.
-_WRAP_OPEN = "\"'`\u201c\u2018\u00ab([{<*_|~"
-_WRAP_CLOSE = "\"'`\u201d\u2019\u00bb)]}>*_|~.,;:!?"
+# What may wrap a path in prose or markup. Quotes of every style count in both directions (a Swedish "x" opens
+# with the mark that closes an English one). A leading "." or "!" is part of a name (.secret), so it is never
+# taken off the front; closing punctuation may follow the end.
+_QUOTES = "\"'`\u201c\u201d\u201e\u201a\u2018\u2019\u00ab\u00bb\u2039\u203a"
+_WRAP_OPEN = _QUOTES + "([{<*_|~"
+_WRAP_CLOSE = _QUOTES + ")]}>*_|~.,;:!?"
 _PIECE_SPLIT = re.compile(r"\s+|\]\(|=")
+_MAX_FORMS = 48
 
 
 def _unwrapped(piece: str) -> set[str]:
-    """The piece and every form it takes as wrappers come off its ends, one at a time (nothing is replaced)."""
-    seen = {piece}
-    todo = [piece]
-    while todo and len(seen) < 64:
-        p = todo.pop()
+    """The piece, its fully unwrapped forms, and the forms between, as wrappers come off its ends one at a time.
+
+    The fully unwrapped forms always come first, so a path buried under any number of wrappers is tested;
+    the one-at-a-time forms (the original is never replaced: .secret, [x]) are cut off at _MAX_FORMS.
+    """
+    left = piece.lstrip(_WRAP_OPEN)
+    forms = {piece, left, piece.rstrip(_WRAP_CLOSE), left.rstrip(_WRAP_CLOSE)}
+    queue = deque([piece])
+    while queue and len(forms) < _MAX_FORMS:
+        p = queue.popleft()
         for q in ((p[1:] if p[:1] and p[0] in _WRAP_OPEN else None),
                   (p[:-1] if p[-1:] and p[-1] in _WRAP_CLOSE else None)):
-            if q and q not in seen:
-                seen.add(q)
-                todo.append(q)
-    return seen
+            if q and q not in forms:
+                forms.add(q)
+                queue.append(q)
+    forms.discard("")
+    return forms
 
 
 def _folder_lists(raw: str) -> list[list[str]]:

@@ -2187,3 +2187,58 @@ def test_sync_check_stderr_has_no_config_path(kb, tmp_path, monkeypatch):
 
     assert result.exit_code == 2 and "project layer" in result.output
     assert "secret" not in result.output and str(tmp_path) not in result.output
+
+
+# ---------------------------------------------------------------- PR 90 round 3
+
+
+@pytest.mark.parametrize("value", [
+    "see \u201dsecret/api.py\u201d",
+    "see \u201esecret/api.py\u201c",
+    "see \u2019secret/api.py\u2019",
+    "see \u201asecret/api.py\u2018",
+    "see \u00bbsecret/api.py\u00ab",
+    "see \u2039secret/api.py\u203a",
+    "see \u201csecret/api.py\u201d",
+    "see \u00absecret/api.py\u00bb",
+])
+def test_curly_quotes_and_guillemets_count_in_either_direction(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "see \u201dother/api.py\u201d",
+    "see \u00bbother/api.py\u00ab and plain prose",
+])
+def test_curly_quoted_paths_of_other_projects_stay_shared(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+@pytest.mark.parametrize("value", [
+    "(" * 33 + "secret/a" + ")" * 33,
+    "(" * 22 + "code/secret" + ")" * 22,
+    "[" * 100 + "secret/a" + "]" * 100,
+    '"' * 70 + "secret/a",
+    "secret/a" + "." * 90,
+    "(" * 40 + "x/secret/a.py" + ")" * 40 + ",",
+])
+def test_a_deeply_wrapped_path_is_still_tested_in_its_fully_unwrapped_form(kb, value):
+    raw = _raw("summary: " + json.dumps("see " + value + " now") + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+def test_a_deeply_wrapped_path_of_another_project_stays_shared(kb):
+    value = "see " + "(" * 40 + "other/a.py" + ")" * 40 + " now"
+
+    assert run_gate(make_note(kb, raw=_raw("summary: " + json.dumps(value) + "\n")), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_the_forms_tried_for_one_piece_are_bounded():
+    value = "see " + "(" * 200 + "other/a.py" + ")" * 200 + " now"
+
+    assert len(outbound._folder_lists(value)) < 60
