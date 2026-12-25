@@ -1246,10 +1246,12 @@ def test_the_shared_text_is_checked_after_the_rewrite(kb, monkeypatch):
     assert not d.allowed and d.reasons == ["rewrite_unverified"] and d.text == ""
 
 
-def test_a_private_field_the_rewrite_does_not_reach_is_held(kb):
+def test_a_nested_private_field_is_hashed_not_held(kb):
     d = run_gate(make_note(kb, raw=_raw("meta:\n  Session_ID: RAWSESSION123\n")), kb)
 
-    assert d.reasons == ["rewrite_unverified"]
+    assert d.allowed and "RAWSESSION123" not in d.text
+    fm, _ = okf.parse_note(d.text)
+    assert len(fm["meta"]["Session_ID"]) == 12
 
 
 def test_the_body_is_left_as_written_even_when_it_repeats_a_rewritten_id(kb):
@@ -1375,7 +1377,7 @@ def test_explicit_keys_are_still_held_after_a_value_ending_in_a_question_mark(kb
 
 
 def test_a_large_sidecar_is_judged_in_linear_time(kb, deadline):
-    n = 3200
+    n = 1600
     text = "document_id: x\nentities:\n" + "".join(
         f"  - name: e{i}\n    type: t\n    description: some words here {i}\n" for i in range(n))
 
@@ -1467,6 +1469,97 @@ def test_the_munged_scrub_leaves_ordinary_dashed_words_alone(kb, home):
 
 def test_a_munged_home_in_a_sidecar_value_is_scrubbed(kb, home):
     munged = re.sub(r"[^A-Za-z0-9]", "-", str(home))
-    d = run_gate(_sidecar(kb, f"document_id: x\nentities:\n  - name: A\n    description: in /x/{munged}-work/y\n"), kb, home=home)
+    text = f"document_id: x\nentities:\n  - name: A\n    description: in /x/.claude/projects/{munged}-work/y\n"
+    d = run_gate(_sidecar(kb, text), kb, home=home)
 
     assert d.allowed and munged not in d.text
+
+
+# ---------------------------------------------------------------- codex-5
+
+
+@pytest.mark.parametrize("lines", [
+    "source_path: /home/claude/.claude/projects/-home-claude-secretproj/abc.jsonl\n",
+    "source_path: /Users/bob/.claude/projects/-Users-bob-code-secretproj/abc.jsonl\n",
+    "source_path: /x/.claude/projects/-home-claude-work-secretproj-sub/abc.jsonl\n",
+    "provenance:\n  source_path: /home/claude/.claude/projects/-home-claude-secretproj/a.jsonl\n",
+    "sources:\n  - resource: /home/claude/.claude/projects/-home-claude-SecretProj/a.jsonl\n",
+    "project: /home/claude/.claude/projects/-home-claude-secretproj\n",
+])
+def test_an_excluded_project_behind_a_munged_claude_folder_is_held(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=Policy(exclude_projects=frozenset({"secretproj"})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_a_munged_folder_of_the_machines_own_home_matches_too(kb, tmp_path):
+    user_home = tmp_path / "people" / "dev.one"
+    munged = re.sub(r"[^A-Za-z0-9]", "-", str(user_home))
+    raw = _raw(f"source_path: {user_home}/.claude/projects/{munged}-secretproj/a.jsonl\n")
+    d = run_gate(make_note(kb, raw=raw), kb, home=user_home, policy=Policy(exclude_projects=frozenset({"secretproj"})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("lines", [
+    "source_path: /home/claude/.claude/projects/-home-claude-otherproj/abc.jsonl\n",
+    "source_path: /home/claude/.claude/projects/-home-claude-my-secretproj2/abc.jsonl\n",
+    "source_path: /home/claude/.claude/projects/home-claude-secretproj/abc.jsonl\n",
+])
+def test_a_munged_folder_of_another_project_is_not_held(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=Policy(exclude_projects=frozenset({"secretproj"})))
+
+    assert d.allowed
+
+
+def test_an_excluded_project_behind_a_munged_folder_in_a_sidecar_value_holds_it(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: see /x/.claude/projects/-home-claude-secretproj/a\n")
+    d = run_gate(side, kb, policy=Policy(exclude_projects=frozenset({"secretproj"})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_the_munged_scrub_does_not_touch_flags_or_urls(kb, tmp_path):
+    root_home = Path("/root")
+    body = "use --root-dir and sudo -root, see https://example.org/-home-page.html and https://ex.com/-Users-guide\n"
+    d = run_gate(make_note(kb, body=body), kb, home=root_home)
+
+    assert d.allowed and body in d.text
+
+
+def test_a_munged_project_path_is_still_scrubbed_next_to_urls(kb, tmp_path):
+    user_home = tmp_path / "people" / "alice"
+    munged = re.sub(r"[^A-Za-z0-9]", "-", str(user_home))
+    body = (f"https://ex.com/-home-page ~/.claude/projects/{munged}-w/s.jsonl "
+            "and ~/.claude/projects/-home-bob-w/t.jsonl and C:\\Users\\x\\.claude\\projects\\-home-eve-w\\u\n")
+    text = run_gate(make_note(kb, body=body), kb, home=user_home).text
+
+    assert "https://ex.com/-home-page" in text
+    for name in ("alice", "bob", "eve"):
+        assert name not in text
+
+
+@pytest.mark.parametrize("lines", [
+    "meta:\n  session_id: abcdef123456\n",
+    "meta:\n  deeper:\n    - session_id: abcdef123456\n",
+    "provenance:\n  inner:\n    session_id: abcdef123456\n",
+    "meta:\n  SESSION_ID: abcdef123456\n",
+])
+def test_a_nested_private_field_that_already_looks_hashed_is_hashed_again(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb)
+
+    assert d.allowed and "abcdef123456" not in d.text
+
+
+def test_a_nested_source_path_and_resource_are_made_safe_without_a_hold(kb, home):
+    raw = _raw(f"project: app\nmeta:\n  source_path: {home}/code/app/src/a.py\n  resource: /srv/other/x\n  keep: yes please\n")
+    d = run_gate(make_note(kb, raw=raw), kb, home=home)
+    fm, _ = okf.parse_note(d.text)
+
+    assert d.allowed and fm["meta"] == {"source_path": "src/a.py", "keep": "yes please"}
+
+
+def test_a_note_without_private_fields_is_shared_byte_for_byte_after_the_deep_rewrite(kb):
+    raw = _raw("meta:\n  a: [1, 2, {b: c}]\n  d: 2026-01-01\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb).text == raw

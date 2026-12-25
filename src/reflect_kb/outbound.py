@@ -311,14 +311,16 @@ _GENERIC_HOME = re.compile(r"(?<![\w.-])(?:" + _sanitize.HOME_PATH_RE.pattern + 
 
 
 # A project folder under .claude/projects is the working path with every non-alphanumeric turned into "-".
-_GENERIC_MUNGED_HOME = re.compile(r"(?<=/)-(?:home|Users)-[A-Za-z0-9_]+")
+# Only that place is scrubbed: elsewhere "-home-x" or "-root" is ordinary text (flags, URLs).
+_CLAUDE_PROJECTS = r"(?:(?<=\.claude/projects/)|(?<=\.claude\\projects\\))"
+_GENERIC_MUNGED_HOME = re.compile(_CLAUDE_PROJECTS + r"-(?:home|Users)-[A-Za-z0-9_]+")
 
 
 def _munged_home_pattern(home: Path | None) -> re.Pattern[str] | None:
-    if home is None or len(home.parts) < 2:
+    if home is None or len(home.parts) < 3:
         return None
     munged = re.sub(r"[^A-Za-z0-9]", "-", str(home))
-    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(munged) + r"(?![A-Za-z0-9_.])")
+    return re.compile(_CLAUDE_PROJECTS + re.escape(munged) + r"(?![A-Za-z0-9_.])")
 
 
 def _home_pattern(home: Path | None) -> re.Pattern[str] | None:
@@ -383,7 +385,17 @@ def _ci_values(mapping: dict[Any, Any], *names: str) -> list[Any]:
     return [mapping[k] for name in names for k in _ci_keys(mapping, name)]
 
 
+def _fix_resource(res: Any, home: Path | None, labels: frozenset[str]) -> str | None:
+    """The shared form of a resource value, or None when it must go."""
+    if not isinstance(res, str):
+        raise _UnsupportedIdentifier("resource")
+    if res.startswith("session:"):
+        return "session:" + short_hash(res[len("session:"):])
+    return shared_path(res, home, labels)
+
+
 def _fix_provenance(container: dict[str, Any], home: Path | None, labels: frozenset[str]) -> dict[str, Any]:
+    """Rewrite source_path, session_id and resource in this mapping and in every mapping below it."""
     out = dict(container)
     for key in _ci_keys(out, "source_path"):
         path = out[key]
@@ -405,7 +417,22 @@ def _fix_provenance(container: dict[str, Any], home: Path | None, labels: frozen
         if not isinstance(sid, str):
             raise _UnsupportedIdentifier("session_id")
         out[key] = short_hash(sid)
+    for key in _ci_keys(out, "resource"):
+        if out[key] is not None and (new := _fix_resource(out[key], home, labels)) is not None:
+            out[key] = new
+        elif out[key] is not None:
+            out.pop(key)
+    for key, value in out.items():
+        out[key] = _fix_deep(value, home, labels)
     return out
+
+
+def _fix_deep(value: Any, home: Path | None, labels: frozenset[str]) -> Any:
+    if isinstance(value, dict):
+        return _fix_provenance(value, home, labels)
+    if isinstance(value, list):
+        return [_fix_deep(v, home, labels) for v in value]
+    return value
 
 
 def _fix_sources(sources: Any, home: Path | None, labels: frozenset[str]) -> list[Any]:
@@ -417,45 +444,29 @@ def _fix_sources(sources: Any, home: Path | None, labels: frozenset[str]) -> lis
     for entry in sources:
         if not isinstance(entry, dict):
             raise _UnsupportedIdentifier("sources entry")
-        entry = _fix_provenance(entry, home, labels)
-        drop = False
-        for key in _ci_keys(entry, "resource"):
-            res = entry[key]
-            if res is None:
-                continue
-            if not isinstance(res, str):
-                raise _UnsupportedIdentifier("resource")
-            if res.startswith("session:"):
-                entry[key] = "session:" + short_hash(res[len("session:"):])
-            elif (new := shared_path(res, home, labels)) is None:
-                drop = True
-            else:
-                entry[key] = new
-        if not drop:
-            kept.append(entry)
+        fixed = _fix_provenance(entry, home, labels)
+        # an entry whose resource had to be dropped is dropped whole
+        if not any(k in entry and entry[k] is not None and k not in fixed for k in _ci_keys(entry, "resource")):
+            kept.append(fixed)
     return kept
 
 
 def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> str:
-    """Rewrite source_path / session_id (top level, provenance, sources[]) in the frontmatter."""
-    updates: dict[str, Any] = {}
-    present = {k: fm[k] for name in PRIVATE_FIELDS for k in _ci_keys(fm, name)}
-    fixed = _fix_provenance(present, home, labels)
-    for key, old in present.items():
-        if fixed.get(key) != old:
-            updates[key] = fixed.get(key, okf._DELETE)
+    """Rewrite source_path / session_id / resource anywhere in the frontmatter (best effort)."""
     for key in _ci_keys(fm, "provenance"):
-        prov = fm[key]
-        if prov is None:
-            continue
-        if not isinstance(prov, dict):
+        if fm[key] is not None and not isinstance(fm[key], dict):
             raise _UnsupportedIdentifier("provenance")
-        if (new := _fix_provenance(prov, home, labels)) != prov:
-            updates[key] = new
+    fixed = _fix_provenance(fm, home, labels)
     for key in _ci_keys(fm, "sources"):
-        sources = fm[key]
-        if (new := _fix_sources(sources, home, labels)) != (sources or []):
-            updates[key] = new or okf._DELETE
+        fixed[key] = _fix_sources(fm[key], home, labels)
+        if not fixed[key]:
+            fixed.pop(key)
+    updates: dict[str, Any] = {}
+    for key, old in fm.items():
+        if key not in fixed:
+            updates[key] = okf._DELETE
+        elif fixed[key] != old and not (key in _ci_keys(fm, "sources") and fixed[key] == (old or [])):
+            updates[key] = fixed[key]
     if not updates:
         return text
     try:
@@ -490,17 +501,40 @@ def _project_labels(fm: dict[str, Any]) -> frozenset[str]:
     return frozenset(labels)
 
 
+def _tokens(value: str) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", value.casefold()) if t]
+
+
+def _names_excluded(segments: Iterable[str], excluded: frozenset[str]) -> bool:
+    """A folder name equals an excluded name, or a munged folder (-home-user-name) holds its words in a row.
+
+    Claude names a project folder after the working path with every character that is not a
+    letter or digit turned into "-", so the name cannot be read back exactly: any run of the
+    excluded name's words inside it holds the note.
+    """
+    names = {s.casefold() for s in segments}
+    if names & excluded:
+        return True
+    munged = [_tokens(s) for s in names if s.startswith("-")]
+    for name in excluded:
+        words = _tokens(name)
+        n = len(words)
+        if n and any(words == m[i:i + n] for m in munged for i in range(len(m) - n + 1)):
+            return True
+    return False
+
+
 def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], excluded: frozenset[str]) -> bool:
     if not excluded:
         return False
     names: set[str] = set()
     for value in _flatten(_ci_values(fm, *_PROJECT_KEYS)):
-        names.add(value.casefold())
-        names |= {s.casefold() for s in _segments(value)}
-    names |= {p.casefold() for p in rel_parts[1:-1]}
+        names.add(value)
+        names |= set(_segments(value))
+    names |= set(rel_parts[1:-1])
     for value in _source_values(fm):
-        names |= {s.casefold() for s in _segments(value)}
-    return bool(names & excluded)
+        names |= set(_segments(value))
+    return _names_excluded(names, excluded)
 
 
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -880,8 +914,7 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
     if _sidecar_reason(text) is not None:
         return _held("sidecar", "rewrite_unverified")
     strings = _sidecar_strings(text)
-    names = {seg.casefold() for v in strings for seg in _segments(v)}
-    if names & policy.exclude_projects:
+    if _names_excluded((seg for v in strings for seg in _segments(v)), policy.exclude_projects):
         return _held("sidecar", "excluded_project")
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):
