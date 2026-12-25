@@ -652,7 +652,7 @@ def refresh_policy(kb: Path, *, scan: Any = None) -> dict[str, Any]:
         _store_policy(policy)
         try:
             return _reconcile(repo, Path(kb), None, scan)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise PolicyStoredError(str(exc)) from exc
 
 
