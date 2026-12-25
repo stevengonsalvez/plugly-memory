@@ -662,8 +662,9 @@ def _reconcile(repo: Path, kb: Path, policy: Any, scan: Any) -> dict[str, Any]:
     if not unreadable and not failed:              # only a complete walk proves a note is gone
         seen = {n.relative_to(kb).as_posix() for n in notes}
         failed_rels: set[str] = set()
+        own = set(_read_json(sync_dir() / "synced.json", {}))      # notes this machine gated: only these can be "deleted here"
         for rel in sorted(_head_notes(repo) - seen):
-            if os.path.lexists(kb / rel):
+            if os.path.lexists(kb / rel) or rel not in own:        # a note that came from another machine is not ours to remove
                 continue
             outcome = _attempt(repo, kb, kb / rel, policy, scan)
             if outcome is None:

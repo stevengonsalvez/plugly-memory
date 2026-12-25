@@ -367,8 +367,14 @@ def _gate_merged_tree(
     def changed_notes_set() -> set[str]:
         return {p for _, _, p in changes if outbound.classify(p) == "note"}
 
+    in_index = set(git(repo, "ls-files", "-z").stdout.split("\0")) - {""}
     records = []
     for status, mode, path in changes:
+        if (outbound.classify(path) == "sidecar" and status != "D" and not _unsafe_name(path)
+                and path[: -len(outbound.SIDECAR_SUFFIX)] + ".md" not in in_index):
+            git(repo, "rm", "-q", "-f", "--", path)            # a sidecar whose note is gone goes with it, never kept or put back
+            gone.add(path)
+            continue
         if _unsafe_name(path):
             drop(path, "path")                                 # a control character can make two names look alike
         elif _is_record(path):
@@ -462,6 +468,15 @@ def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: A
     if _idempotent_form(text) != _idempotent_form(decision.text):
         return "rewritten"
     return None
+
+
+def recover(repo: Path) -> bool:
+    """Clean up what a crashed run left behind (a merge in progress, a stuck mark) before anything else commits.
+    False when the cleanup could not be done (sync stops, and sync status shows merge_stuck)."""
+    old = _safe_head(repo)
+    if _merging(repo) or stuck(repo):
+        return _restore(repo, old)
+    return True
 
 
 def retake(repo: Path, ref: str, paths: list[str], policy: Any, scan: Any) -> int:

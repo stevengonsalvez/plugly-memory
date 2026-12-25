@@ -153,6 +153,41 @@ def _blobs(repo: Path, rev: str, paths: list[str]) -> dict[str, str]:
     return out
 
 
+def hold_back_stricter(repo: Path, policy, scan) -> int:
+    """After the policy got stricter: the notes that CAME FROM other machines (not ones this machine shared itself)
+    that it no longer takes leave the host branch and go in the held-back list, so main keeps them. What this machine
+    shared itself and now holds back is the owner taking it back: that removal travels, as before. The list is
+    written before the commit. Returns how many paths were held back."""
+    synced = outbox._read_json(outbox.sync_dir() / "synced.json", {})
+    refuse: dict[str, str] = {}
+    for rel in sorted(r for r in outbox._head_notes(repo) if r not in synced):
+        side = rel[: -len(".md")] + outbound.SIDECAR_SUFFIX
+        has_side = bool(_blobs(repo, "HEAD", [side]))
+        if reason := outbox_merge._why_not(repo, "M", "100644", rel, policy, scan):
+            refuse[rel] = reason
+            if has_side:
+                refuse[side] = "note_held"
+        elif has_side and (reason := outbox_merge._why_not(repo, "M", "100644", side, policy, scan)):
+            refuse[side] = reason
+    refuse = {p: r for p, r in refuse.items() if _blobs(repo, "HEAD", [p])}
+    if not refuse:
+        return 0
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    held = _load_held()
+    blobs = _blobs(repo, "HEAD", sorted(refuse))
+    outbox._write_state(_not_taken_path(), json.dumps(
+        {**held, **{p: {"reason": r, "held": blobs.get(p), "diverged": False} for p, r in refuse.items() if p not in held}},
+        sort_keys=True))
+    try:
+        for path in sorted(refuse):
+            git(repo, "rm", "-q", "-f", "--", path)
+        git(repo, "commit", "-q", "-m", "sync: hold back paths this machine no longer takes")
+    except BaseException:
+        outbox_merge._restore(repo, old)
+        raise
+    return len(refuse)
+
+
 def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
     """A merge only ever looks at what changed since the last one, so a path dropped under an old policy would
     stay dropped for good. When the stored policy differs from the one the held-back paths were judged under,
@@ -160,8 +195,10 @@ def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
     config = outbox._read_json(outbox.sync_dir() / "config.json", {})
     current = outbox._queue().read_policy()["hash"]
     held = _load_held()
-    if held and config.get("not_taken_policy") not in (None, current):
-        outbox_merge.retake(repo, "refs/sync/main", sorted(held), policy, scan)
+    if config.get("not_taken_policy") not in (None, current):
+        if held:
+            outbox_merge.retake(repo, "refs/sync/main", sorted(held), policy, scan)
+        hold_back_stricter(repo, policy, scan)
     if config.get("not_taken_policy") != current:
         if not _not_taken_path().exists():
             outbox._write_state(_not_taken_path(), "{}")           # from now on a missing list means damage
@@ -191,8 +228,16 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
     for path, entry in held.items():
         if path not in entries or on_host.get(path) == entries[path]:
             continue
+        # what main has NOW decides, not the reason stored earlier: a link, a special file or an unsafe name is
+        # never put back (the one removal a machine may make for all)
+        if modes.get(path) not in ("100644", "100755") or outbox_merge._unsafe_name(path):
+            continue
         # the copy this machine holds is not what it refused: someone here changed it since (both sides changed it)
         keep[path] = {**entry, "diverged": on_host.get(path) != entry.get("held")}
+    notes_here = _blobs(repo, "HEAD", [p[: -len(outbound.SIDECAR_SUFFIX)] + ".md" for p in keep if p.endswith(outbound.SIDECAR_SUFFIX)])
+    keep = {p: e for p, e in keep.items()                      # a sidecar without its note is not put back
+            if not p.endswith(outbound.SIDECAR_SUFFIX) or (p[: -len(outbound.SIDECAR_SUFFIX)] + ".md") in notes_here
+            or (p[: -len(outbound.SIDECAR_SUFFIX)] + ".md") in keep}
     if keep != held:
         outbox._write_state(_not_taken_path(), json.dumps(keep, sort_keys=True))
     if not keep:
@@ -245,6 +290,8 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
             if _hub_has_main(hub):
                 if _transfer(repo, "fetch", hub, "+refs/heads/main:refs/sync/main").returncode != 0:
                     return _fail(result, "fetch")
+                if not outbox_merge.recover(repo):                 # a crashed run's merge or stuck mark goes first
+                    return _fail(result, "cleanup")
                 _retake_if_policy_changed(repo, policy, scan)
 
                 def remember(dropped_paths, old, result=result):
