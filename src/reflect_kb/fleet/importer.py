@@ -402,8 +402,8 @@ def _bump_occurrences(
         if not frontmatter:
             return "unreadable", "its frontmatter cannot be read"
         carried = frontmatter.get("content_hash")
-        if must_carry_hash and carried is not None and str(carried) != content_hash:
-            return "changed", ""                       # another note has this name now
+        if must_carry_hash and str(carried or "") != content_hash:
+            return "changed", ""                       # another note has this name now (one without the field too)
         frontmatter["occurrences"] = _next_count(content_hash, ledger_file)
         front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
         try:
