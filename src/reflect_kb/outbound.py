@@ -87,8 +87,8 @@ _GITIGNORE = (
     "!/documents/",
     "/documents/**",
     "!/documents/**/",
-    "!/documents/**/*.md",
-    "!/documents/**/*.entities.yaml",
+    f"!/documents/**/*{_any_case('.md')}",
+    f"!/documents/**/*{_any_case('.entities.yaml')}",
     f"/documents/{_any_case('memories')}/",
     "/documents/**/.*",
     f"/documents/**/{_any_case('archived')}/",
@@ -209,8 +209,11 @@ def _bad_exclusion(name: str) -> str | None:
     return None
 
 
-def load_policy() -> Policy:
+def load_policy(project_dir: Path | str | None = None) -> Policy:
     """Read the sync policy from every reflect.toml layer plus the environment.
+
+    project_dir names the folder whose ./.reflect.toml is the project layer (default: the working
+    folder); the outbox retry uses it to re-apply the exclusions of the folder a write ran in.
 
     Exclusions are the union of all layers (a layer can only add). The opt-out
     sync.allow_without_gitleaks is read from user-level layers only: a
@@ -221,8 +224,8 @@ def load_policy() -> Policy:
     """
     cfg = _plugin_module("reflect_config")
     try:
-        lists = cfg.layer_values("sync", "exclude_projects")
-        flags = cfg.layer_values("sync", "allow_without_gitleaks")
+        lists = cfg.layer_values("sync", "exclude_projects", project_dir=project_dir)
+        flags = cfg.layer_values("sync", "allow_without_gitleaks", project_dir=project_dir)
     except cfg.ConfigError as exc:
         # the file path can hold a project name (a folder under the project layer): name the layer instead
         raise OutboundConfigError(f"sync config, {exc.label}: {exc.reason}") from exc

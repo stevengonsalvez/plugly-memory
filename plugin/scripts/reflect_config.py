@@ -99,7 +99,7 @@ def _load_toml_strict(path: Path, *, required: bool = False, label: str = "confi
         raise fail(f"is not valid TOML {where.group(0)}" if where else "is not valid TOML", exc) from exc
 
 
-def layer_files() -> list[tuple[str, Path, bool]]:
+def layer_files(project_dir: Path | str | None = None) -> list[tuple[str, Path, bool]]:
     """(level, path, required) for every file layer, lowest priority first.
 
     Levels: "default" (the plugin file), "user" (the files named by
@@ -111,11 +111,11 @@ def layer_files() -> list[tuple[str, Path, bool]]:
     explicit_path = Path(explicit).expanduser() if explicit else None
     layers: list[tuple[str, Path, bool]] = [("default", _plugin_default_path(), False)]
     layers += [("user", p, p == explicit_path) for p in reversed(user_layer_paths())]
-    layers.append(("project", _project_override_path(), False))
+    layers.append(("project", _project_override_path(project_dir), False))
     return layers
 
 
-def layer_values(*keys: str) -> list[tuple[str, Any]]:
+def layer_values(*keys: str, project_dir: Path | str | None = None) -> list[tuple[str, Any]]:
     """(level, value) of a key path in each file layer, lowest priority first.
 
     Layers without the key are skipped. Unlike load_config, a layer that cannot
@@ -124,7 +124,7 @@ def layer_values(*keys: str) -> list[tuple[str, Any]]:
     back to defaults.
     """
     found: list[tuple[str, Any]] = []
-    for level, path, required in layer_files():
+    for level, path, required in layer_files(project_dir):
         label = "REFLECT_CONFIG" if required else f"{level} layer"
         node: Any = _load_toml_strict(path, required=required, label=label)
         for depth, key in enumerate(keys):
@@ -166,8 +166,8 @@ def user_layer_paths() -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
-def _project_override_path() -> Path:
-    return Path.cwd() / ".reflect.toml"
+def _project_override_path(project_dir: Path | str | None = None) -> Path:
+    return (Path(project_dir) if project_dir else Path.cwd()) / ".reflect.toml"
 
 
 def sync_enabled() -> bool:
