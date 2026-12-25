@@ -11,12 +11,13 @@ A writer that cannot import the engine (the plugin scripts) calls notify(note) a
 rewrote a note. With sync.enabled off that is one config read and nothing else: no process
 starts. With it on, the note is queued (one small marker file) and the engine's
 `sync commit` is started in the background: the writer never waits for git, so it can call
-notify while it holds the notes lock. The engine clears the marker when HEAD matches the gate's
-decision; until then the next successful commit retries it.
+notify while it holds the notes lock.
 
-A marker holds the note path and the working folders of the writers that queued it: a
-./.reflect.toml in that folder can exclude projects, and a retry from another folder must not
-lose those exclusions.
+A marker is a record of the note path plus a stamp that changes on every enqueue. The engine
+reads the stamp before it gates a note and clears the marker only if the stamp is unchanged, so a
+note queued again while an older version was being committed stays queued. Enqueue and clear
+take the same small lock. The sync policy does not live in the marker: it is the same for every
+writer (user-level config and environment).
 """
 
 from __future__ import annotations
@@ -26,11 +27,11 @@ import json
 import os
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
+import _filelock
 from identity_env import find_cli, getenv
-
-MAX_CWDS = 8
 
 
 def state_dir() -> Path:
@@ -68,63 +69,86 @@ def _marker(note: Path) -> Path:
     return pending_dir() / hashlib.sha256(str(note).encode("utf-8")).hexdigest()[:24]
 
 
-def _read_marker(marker: Path) -> tuple[Path | None, list[str]]:
-    """(note, cwds) of a marker; (None, []) when it is torn or not ours."""
+class _QueueLock:
+    """The small lock that makes a marker's read-compare-delete and its rewrite one step."""
+
+    def __enter__(self):
+        pending_dir().mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.handle = open(pending_dir() / ".lock", "a+")   # closed in __exit__
+        _filelock.lock(self.handle)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            _filelock.unlock(self.handle)
+        finally:
+            self.handle.close()
+
+
+def _read_marker(marker: Path) -> tuple[Path | None, str]:
+    """(note, stamp) of a marker; (None, "") when it is torn or not ours."""
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
-        note = data["note"]
-        cwds = data.get("cwds", [])
-        if isinstance(note, str) and note and isinstance(cwds, list) and all(isinstance(c, str) for c in cwds):
-            return Path(note), cwds
+        note, stamp = data["note"], data["stamp"]
+        if isinstance(note, str) and note and isinstance(stamp, str) and stamp:
+            return Path(note), stamp
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return None, []
+    return None, ""
 
 
 def enqueue(note: Path) -> None:
-    """Remember that this note still has to be committed (idempotent; adds this writer's folder)."""
+    """Remember that this note still has to be committed (idempotent; a new stamp each time)."""
     note = Path(os.path.abspath(note))
-    folder = pending_dir()
-    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
-    marker = _marker(note)
-    _, cwds = _read_marker(marker)
-    here = os.getcwd()
-    if here not in cwds:
-        cwds = (cwds + [here])[-MAX_CWDS:]
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")   # atomic: a marker is whole or absent
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"note": str(note), "cwds": cwds}, fh)
-        os.replace(tmp, marker)
-    finally:
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
+    with _QueueLock():
+        fd, tmp = tempfile.mkstemp(dir=pending_dir(), prefix=".", suffix=".tmp")   # a marker is whole or absent
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"note": str(note), "stamp": uuid.uuid4().hex}, fh)
+            os.replace(tmp, _marker(note))
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
 
 
-def cwds_for(note: Path) -> list[str]:
+def stamp_for(note: Path) -> str:
+    """The stamp of this note's marker now ("" when it has none). Read it before gating the note."""
     return _read_marker(_marker(Path(os.path.abspath(note))))[1]
 
 
-def forget(note: Path) -> None:
+def forget(note: Path, stamp: str | None = None) -> None:
+    """Remove the note's marker. With a stamp, only if it still carries that stamp (nobody re-queued it)."""
+    marker = _marker(Path(os.path.abspath(note)))
+    with _QueueLock():
+        if stamp is not None and _read_marker(marker)[1] != stamp:
+            return
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def rotate(note: Path) -> None:
+    """Move a note's marker to the back of the queue (a failing entry must not starve the ones behind it)."""
     try:
-        _marker(Path(os.path.abspath(note))).unlink()
-    except FileNotFoundError:
+        os.utime(_marker(Path(os.path.abspath(note))))
+    except OSError:
         pass
 
 
-def entries() -> list[tuple[Path | None, list[str]]]:
-    """Every queue marker, oldest first, as (note, cwds); note is None for a torn marker."""
+def entries() -> list[Path | None]:
+    """Every queue marker, oldest first, as its note; None for a torn marker."""
     try:
         markers = sorted((p for p in pending_dir().iterdir() if not p.name.startswith(".")),
                          key=lambda p: p.stat().st_mtime)
     except OSError:
         return []
-    return [_read_marker(m) for m in markers]
+    return [_read_marker(m)[0] for m in markers]
 
 
 def pending() -> list[Path]:
     """The queued notes, oldest first (torn markers are not listed; entries() counts them)."""
-    return [note for note, _ in entries() if note is not None]
+    return [note for note in entries() if note is not None]
 
 
 def notify(note: Path) -> None:
@@ -132,7 +156,7 @@ def notify(note: Path) -> None:
     try:
         import reflect_config
 
-        if not reflect_config.sync_enabled():
+        if not reflect_config.sync_enabled() or reflect_config.project_sync_settings():
             return
         note = Path(os.path.abspath(note))
         kb = next((p.parent for p in note.parents if p.name == "documents"), None)
