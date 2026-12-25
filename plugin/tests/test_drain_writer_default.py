@@ -140,7 +140,9 @@ def test_codex3_1_an_engine_without_porcelain_stops_the_run_and_leaves_the_queue
 def _replay_env(tmp_path: Path) -> dict:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    return {"HOME": str(home), "REFLECT_DRAIN_CASCADE": "1", "REFLECT_DRAIN_CWD": str(tmp_path)}
+    # REFLECT_DB_PATH too: a value leaked by an earlier test would make every replay share one chunk-hash store
+    return {"HOME": str(home), "REFLECT_DRAIN_CASCADE": "1", "REFLECT_DRAIN_CWD": str(tmp_path),
+            "REFLECT_DB_PATH": str(home / ".reflect" / "reflect.db")}
 
 
 def test_codex4_1_a_transcript_queued_on_an_old_engine_is_captured_after_the_upgrade(tmp_path):
