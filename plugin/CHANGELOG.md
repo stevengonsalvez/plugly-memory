@@ -6,6 +6,13 @@ versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- `sync.exclude_projects` now also holds a note whose excluded project path sits
+  inside quotes, backticks or brackets in prose.
+  Config errors for an `exclude_projects` entry name it by position, never by
+  value, so `sync check` output stays counts only. Refs #88.
+
 ### Added
 
 - `reflect sync check` and the outbound gate (`reflect_kb.outbound`): a read-only
