@@ -779,6 +779,7 @@ When done, summarize what you captured. Do NOT touch the queue file — the drai
     # stderr goes to a temp capture first (M3: the quota store scans it for
     # 429/529 markers) and is then appended to the drain log as before.
     stderr_tmp=$(mktemp)
+    local engine_too_old=0
 
     # W7: single-shot extraction path. Runs one tool-free claude -p call
     # (inside drain_extract.py) and reshapes its summary into the SAME envelope
@@ -805,6 +806,10 @@ When done, summarize what you captured. Do NOT touch the queue file — the drai
             2>"$stderr_tmp")
         exit_code=$?
         cat "$stderr_tmp" >> "$LOG_FILE" 2>/dev/null || true
+        # An engine without `reflect add --porcelain` is an install-level fault (see rc 3 below).
+        if printf '%s' "$extract_json" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("engine_too_old") else 1)' 2>/dev/null; then
+            engine_too_old=1
+        fi
         # Reshape drain_extract's summary into the agentic envelope
         # (is_error/result/num_turns/usage/total_cost/rate_limit_info). is_error
         # keys on drain_extract's retryable_failure signal, NOT the capture
@@ -849,6 +854,16 @@ print(json.dumps({
 
     # Slice is consumed — remove it regardless of how the run turns out.
     [[ -n "$slice_path" ]] && rm -f "$slice_path"
+
+    # The installed engine is older than this plugin (no `reflect add --porcelain`): no model call was made
+    # and nothing was written. Like an unresolved plugin command this is not the transcript's fault, so no
+    # retry is charged and the run stops with the queue intact until `uv tool upgrade plugly-memory`.
+    if [[ "$engine_too_old" == "1" ]]; then
+        log "    ENGINE TOO OLD: the installed engine has no 'reflect add --porcelain'; nothing drained or written; run: uv tool upgrade plugly-memory"
+        emit_error error drain_engine_too_old "engine too old for this plugin; run: uv tool upgrade plugly-memory" "$transcript"
+        record_cost_event 1 "$transcript" "fail_engine_too_old" 0 0 0 "" 0 0 0 0 ""
+        return 3
+    fi
 
     # We expect a JSON object on stdout regardless of exit code (claude -p
     # writes the result envelope even on max_turns / errors).
@@ -1163,7 +1178,7 @@ main() {
                 # against until the install is repaired). Same shape as the
                 # quota-gate defer above.
                 fail=$((fail + 1))
-                log "aborting run: unresolved plugin command is an install-level fault, not a transcript fault; queue left intact for replay once the install is fixed"
+                log "aborting run: an unresolved plugin command or an engine older than the plugin is an install-level fault, not a transcript fault; queue left intact for replay once the install is fixed"
                 break
                 ;;
             *)

@@ -304,11 +304,29 @@ def render_sidecar(learning: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+class EngineTooOld(RuntimeError):
+    """The installed engine has no `reflect add --porcelain` (engine 0.5.0 and older)."""
+
+
+def check_engine(reflect_bin: str) -> None:
+    """Stop before any model call or write when the engine cannot report the note it stored.
+    A plugin that updates before its engine would otherwise fail every CREATE and write nothing."""
+    try:
+        proc = subprocess.run([reflect_bin, "add", "--help"], capture_output=True, text=True,
+                              timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EngineTooOld(f"cannot run {reflect_bin} add --help ({exc}); is the engine installed? "
+                           f"run: uv tool upgrade plugly-memory") from exc
+    if "--porcelain" not in (proc.stdout or ""):
+        raise EngineTooOld("engine too old: `reflect add` has no --porcelain, so the drain cannot tell which "
+                           "note it stored. Nothing was drained or written; run: uv tool upgrade plugly-memory")
+
+
 def _reported_note(stdout: str) -> tuple[str, str]:
-    """(uid, path) of the stored note, from the one machine-readable line `reflect add --porcelain`
-    prints on stdout, checked against the stored note itself. ('', '') when it cannot be established:
-    the human report on stderr (wrapped, coloured) is never parsed."""
-    for line in reversed((stdout or "").splitlines()):
+    """(uid, path) of the stored note: the FIRST valid line of the form `reflect add --porcelain` prints on
+    stdout (an indexer may print after it), whose path is a note inside the KB's documents/ and which
+    carries that uid. ('', '') when it cannot be established: the human report on stderr is never parsed."""
+    for line in (stdout or "").splitlines():
         try:
             data = json.loads(line)
         except ValueError:
@@ -321,7 +339,10 @@ def _reported_note(stdout: str) -> tuple[str, str]:
         try:
             import note_lifecycle
 
-            stored = note_lifecycle.read_keys(Path(path).read_text(encoding="utf-8"), "uid").get("uid")
+            note = Path(path).resolve()
+            if note.parent != note_lifecycle.documents_dir():
+                return "", ""
+            stored = note_lifecycle.read_keys(note.read_text(encoding="utf-8"), "uid").get("uid")
         except Exception:
             return "", ""
         return (uid, path) if stored == uid else ("", "")
@@ -355,7 +376,8 @@ def execute_create(learning: dict, *, source_path: str, session_id: str,
         # (it does not reduce the capture count or force a retry). content_hash =
         # the uid `reflect add` printed (a re-drain adopts the existing note's uid), and
         # artifact_path = that note, so a later retirement finds exactly this note.
-        # Without a printed uid (an older CLI) the legacy note id is kept.
+        # run() has already refused an engine without --porcelain; a note that is still not reported
+        # (see below) is a failure, never a guess.
         warn = ""
         note_uid, note_path = _reported_note(proc.stdout)
         if not note_uid:
@@ -395,6 +417,7 @@ def execute_revisions(revisions: list[dict], *, source_id: str) -> dict:
 
 def run(*, slice_path: str, transcript: str, session_id: str, model: str,
         timeout: int, claude_bin: str, reflect_bin: str, cwd: str) -> dict:
+    check_engine(reflect_bin)          # before the model call: no quota spent on an engine that cannot be drained to
     slice_text = Path(slice_path).read_text(encoding="utf-8")
     envelope = call_model(build_prompt(slice_text), model=model, timeout=timeout,
                           claude_bin=claude_bin, cwd=cwd)
@@ -510,8 +533,8 @@ def main() -> int:
                       timeout=args.timeout, claude_bin=args.claude_bin,
                       reflect_bin=args.reflect_bin, cwd=args.cwd)
     except Exception as exc:
-        print(json.dumps({"error": str(exc), "created": 0, "updated": 0,
-                          "deleted": 0}), flush=True)
+        print(json.dumps({"error": str(exc), "created": 0, "updated": 0, "deleted": 0,
+                          "engine_too_old": isinstance(exc, EngineTooOld)}), flush=True)
         return 1
     print(json.dumps(summary), flush=True)
     return 0
