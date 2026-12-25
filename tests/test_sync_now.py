@@ -1,0 +1,438 @@
+"""sync now (slice 3b, part 2a): machines meet through a local hub repo; local paths only, no network."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from reflect_kb import outbox, outbox_merge, sync_merge
+from reflect_kb.cli import learnings_cli
+from reflect_kb.cli.learnings_cli import cli
+
+GIT = shutil.which("git")
+pytestmark = pytest.mark.skipif(GIT is None or sys.platform == "win32", reason="needs git and sh")
+
+SHIM = """#!/bin/sh
+echo "$*" >> "$SHIM_LOG"
+exec "$REAL_GIT" "$@"
+"""
+REFUSAL = "remote sync arrives in slice 4"
+
+
+def plain_git(repo: Path, *args: str, check: bool = True) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run([GIT, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                           "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, env=env, check=False)
+    if check and done.returncode:
+        raise AssertionError(f"git {args}: {done.stderr}")
+    return done.stdout
+
+
+class Fleet:
+    """Machines with their own KB, state dir and outbox, and one local bare hub they all sync through."""
+
+    def __init__(self, tmp: Path, monkeypatch):
+        self.tmp, self.mp = tmp, monkeypatch
+        self.hub = tmp / "hub.git"
+        self.log = tmp / "git.log"
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git").write_text(SHIM)
+        (bin_dir / "git").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+        monkeypatch.setenv("SHIM_LOG", str(self.log))
+        monkeypatch.setenv("REAL_GIT", GIT)
+        for name in ("REFLECT_SYNC_ENABLED", "REFLECT_CONFIG", "REFLECT_SYNC_EXCLUDE_PROJECTS", "REFLECT_LEARNINGS_DIR",
+                     "PLUGLY_MEMORY_LEARNINGS_DIR", "CLAUDE_CONFIG_DIR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(learnings_cli, "_sync_qmd", lambda: None)
+
+        class Engine:
+            def insert_document(self, content, entities_formatted=None):
+                pass
+
+        monkeypatch.setattr(learnings_cli, "_get_graph_engine", lambda: Engine())
+        self.names: list[str] = []
+
+    # -- machines
+    def root(self, name: str) -> Path:
+        return self.tmp / f"m-{name}"
+
+    def kb(self, name: str) -> Path:
+        return self.root(name) / "kb"
+
+    def state(self, name: str) -> Path:
+        return self.root(name) / "state"
+
+    def outbox_dir(self, name: str) -> Path:
+        return self.root(name) / "outbox"
+
+    def make(self, name: str, copy_of: str | None = None, exclude: str = "") -> None:
+        (self.root(name) / "home").mkdir(parents=True)
+        self.state(name).mkdir()
+        if copy_of:
+            shutil.copytree(self.kb(copy_of), self.kb(name))
+        else:
+            (self.kb(name) / "documents").mkdir(parents=True)
+        text = "[sync]\nenabled = true\nallow_without_gitleaks = true\n" + (f'exclude_projects = ["{exclude}"]\n' if exclude else "")
+        (self.state(name) / "reflect.toml").write_text(text)
+        self.names.append(name)
+
+    def use(self, name: str) -> None:
+        self.mp.setenv("HOME", str(self.root(name) / "home"))
+        self.mp.setenv("GLOBAL_LEARNINGS_PATH", str(self.kb(name)))
+        self.mp.setenv("REFLECT_STATE_DIR", str(self.state(name)))
+        self.mp.setattr(learnings_cli, "DEFAULT_REPO_PATH", self.root(name) / "home" / ".learnings")
+        self.mp.chdir(self.tmp)
+
+    def sync(self, name: str, *args: str):
+        self.use(name)
+        return CliRunner().invoke(cli, ["sync", *args])
+
+    def init(self, name: str, *extra: str) -> None:
+        result = self.sync(name, "init", "--local", str(self.outbox_dir(name)), *extra)
+        assert result.exit_code == 0, result.output
+
+    def now(self, name: str, *extra: str, hub: Path | str | None = None):
+        return self.sync(name, "now", "--hub", str(hub or self.hub), *extra)
+
+    def add(self, name: str, title: str, body: str = "body", **extra) -> Path:
+        self.use(name)
+        fm = {"title": title, "category": "patterns", "key_insight": "k", **extra}
+        src = self.tmp / f"src-{name}-{len(list(self.tmp.glob('src-*.md')))}.md"
+        src.write_text("---\n" + yaml.safe_dump(fm, sort_keys=False) + "---\n\n" + body + "\n")
+        result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+        assert result.exit_code == 0, result.output
+        return src
+
+    def note(self, name: str, title: str) -> Path:
+        (found,) = [p for p in sorted((self.kb(name) / "documents").glob("*.md")) if f"title: {title}" in p.read_text()
+                    or f"title: '{title}'" in p.read_text()]
+        return found
+
+    def digest(self, name: str) -> dict[str, str]:
+        return {str(p.relative_to(self.kb(name))): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(self.kb(name).rglob("*")) if p.is_file()}
+
+    def tracked(self, name: str, ref: str = "HEAD") -> list[str]:
+        return plain_git(self.outbox_dir(name), "ls-tree", "-r", "--name-only", ref).split()
+
+    def hub_files(self) -> list[str]:
+        return plain_git(self.hub, "ls-tree", "-r", "--name-only", "main").split()
+
+    def git_calls(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def status(self, name: str) -> dict:
+        out = self.sync(name, "status", "--json").output
+        return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch) -> Fleet:
+    return Fleet(tmp_path, monkeypatch)
+
+
+def two_machines(fleet: Fleet) -> None:
+    for name in ("a", "b"):
+        fleet.make(name)
+        fleet.init(name)
+
+
+# ---------------------------------------------------------------- only local hubs
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/kb.git", "ssh://git@example.com/kb.git", "git@example.com:kb.git", "git://example.com/kb.git",
+    "ext::sh -c 'touch /tmp/x'", "file://remote-host/srv/kb.git", "http://localhost/kb.git",
+])
+def test_a_hub_that_is_not_a_local_path_is_refused_before_any_git_runs(fleet, url):
+    two_machines(fleet)
+    calls = len(fleet.git_calls())
+    result = fleet.now("a", hub=url)
+    assert result.exit_code == 2 and REFUSAL in result.output
+    assert len(fleet.git_calls()) == calls                           # not even a probe
+    assert not fleet.hub.exists()
+
+
+def test_a_file_url_to_a_local_path_is_accepted(fleet):
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    result = fleet.now("a", hub=f"file://{fleet.hub}")
+    assert result.exit_code == 0, result.output
+    assert any("documents/" in f for f in fleet.hub_files())
+
+
+def test_every_transfer_is_a_local_path_with_network_protocols_off(fleet):
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    moves = [c for c in fleet.git_calls() if " fetch " in f" {c} " or " push " in f" {c} "]
+    assert moves
+    for call in moves:
+        assert "protocol.allow=never" in call and "protocol.file.allow=always" in call, call
+        assert str(fleet.hub) in call and "://" not in call, call
+    assert not [c for c in fleet.git_calls() if any(w in c.split() for w in ("clone", "remote", "ls-remote", "pull"))]
+
+
+def test_a_hook_in_the_hub_never_runs(fleet):
+    two_machines(fleet)
+    plain_git(fleet.tmp, "init", "-q", "--bare", "-b", "main", str(fleet.hub))
+    marker = fleet.tmp / "hook-ran"
+    hook = fleet.hub / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(hook.stat().st_mode | stat.S_IXUSR)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("make", ["file", "plain_dir", "inside_kb", "outbox_itself"])
+def test_a_hub_that_is_not_a_fit_folder_is_refused(fleet, make):
+    two_machines(fleet)
+    hub = {"file": fleet.tmp / "afile", "plain_dir": fleet.tmp / "plain",
+           "inside_kb": fleet.kb("a") / "hub", "outbox_itself": fleet.outbox_dir("a")}[make]
+    if make == "file":
+        hub.write_text("x")
+    if make == "plain_dir":
+        hub.mkdir()
+        (hub / "stuff.txt").write_text("x")
+    result = fleet.now("a", hub=hub)
+    assert result.exit_code == 2, result.output
+
+
+# ---------------------------------------------------------------- machines meet
+
+
+def test_two_machines_get_each_others_notes_through_the_hub_both_ways(fleet):
+    two_machines(fleet)
+    fleet.add("a", "Learned on a")
+    fleet.add("b", "Learned on b")
+    before = {n: fleet.digest(n) for n in ("a", "b")}
+
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0                             # b merges what a shared, then adds its own
+    assert fleet.now("a").exit_code == 0                             # a now receives b's note
+
+    a_files, b_files = set(fleet.tracked("a")), set(fleet.tracked("b"))
+    docs = lambda files: {f for f in files if f.startswith("documents/") and f.endswith(".md")}
+    assert len(docs(a_files)) == 2 and docs(a_files) == docs(b_files) == docs(set(fleet.hub_files()))
+    for name in ("a", "b"):                                          # shared copies never land in a local KB
+        assert fleet.digest(name) == before[name]
+        assert len(list((fleet.kb(name) / "documents").glob("*.md"))) == 1
+
+
+def test_three_machines_converge_on_the_same_files(fleet):
+    for name in ("a", "b", "c"):
+        fleet.make(name)
+        fleet.init(name)
+        fleet.add(name, f"Learned on {name}")
+    for _ in range(2):
+        for name in ("a", "b", "c"):
+            assert fleet.now(name).exit_code == 0
+    trees = [sorted(f for f in fleet.tracked(n) if f.startswith("documents/") and f.endswith(".md")) for n in ("a", "b", "c")]
+    assert trees[0] == trees[1] == trees[2] and len(trees[0]) == 3
+
+
+def test_both_machines_editing_the_same_note_converge_with_a_record(fleet):
+    fleet.make("a")
+    fleet.init("a")
+    fleet.add("a", "Shared note", tag="start", owner="x")
+    fleet.make("b", copy_of="a")
+    fleet.init("b", "--commit-existing")
+    assert fleet.sync("a", "init", "--commit-existing").exit_code == 0
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    uid = yaml.safe_load(fleet.note("a", "Shared note").read_text().split("---")[1])["uid"]
+    fleet.add("a", "Shared note", tag="from-a", owner="x", uid=uid)
+    fleet.add("b", "Shared note", tag="from-b", owner="x", uid=uid)
+
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0
+    assert fleet.now("a").exit_code == 0
+
+    files = {n: {f: (fleet.outbox_dir(n) / f).read_text() for f in fleet.tracked(n)
+                 if f.startswith(("documents/", "conflicts/"))} for n in ("a", "b")}
+    assert files["a"] == files["b"]
+    assert any(f.startswith("conflicts/") for f in files["a"])
+    assert not any("<<<<<<<" in t or ">>>>>>>" in t for t in files["a"].values())
+    assert fleet.status("b")["sync"]["conflicts"] >= 1
+
+
+def test_neighbouring_key_edits_are_counted_as_false_conflicts(fleet):
+    fleet.make("a")
+    fleet.init("a")
+    fleet.add("a", "Shared note", tag="start", owner="x")
+    fleet.make("b", copy_of="a")
+    fleet.init("b", "--commit-existing")
+    assert fleet.sync("a", "init", "--commit-existing").exit_code == 0
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    uid = yaml.safe_load(fleet.note("a", "Shared note").read_text().split("---")[1])["uid"]
+    fleet.add("a", "Shared note", tag="changed-on-a", owner="x", uid=uid)
+    fleet.add("b", "Shared note", tag="start", owner="changed-on-b", uid=uid)
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    report = fleet.status("b")["sync"]
+    assert report["false_conflicts"] == 1 and report["conflicts"] == 0 and report["syncs"] == 2
+    assert report["last_sync"] and report["hub"] is True
+
+
+def test_a_second_sync_with_nothing_new_changes_nothing(fleet):
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    head, hub_head = plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD"), plain_git(fleet.hub, "rev-parse", "main")
+    assert fleet.sync("a", "now").exit_code == 0                      # the hub is remembered
+    assert plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD") == head
+    assert plain_git(fleet.hub, "rev-parse", "main") == hub_head
+
+
+def test_main_never_holds_a_conflict_marker_after_any_sync(fleet):
+    two_machines(fleet)
+    fleet.add("a", "From a", body="<<<<<<< not a marker of ours\nquoted\n")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    out = plain_git(fleet.hub, "grep", "-n", "-E", "^(<{7}|>{7})( |$)", "main", check=False)
+    assert "conflicts/" not in out                                   # a note that quotes markers is data; records are clean
+
+
+# ---------------------------------------------------------------- when things go wrong
+
+
+def test_a_main_that_moves_between_the_fetch_and_the_push_is_retried(fleet, monkeypatch):
+    from reflect_kb import outbox_sync
+
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    fleet.add("b", "From b")
+    real = outbox_sync._transfer
+    moved = []
+
+    def main_moves_first(repo, op, hub, *refspecs, **kw):
+        if op == "push" and any(r.endswith(":refs/heads/main") for r in refspecs) and not moved:
+            moved.append(1)
+            tree = plain_git(fleet.hub, "rev-parse", "main^{tree}").strip()
+            new = plain_git(fleet.hub, "commit-tree", tree, "-p", "main", "-m", "someone else").strip()
+            plain_git(fleet.hub, "update-ref", "refs/heads/main", new)
+        return real(repo, op, hub, *refspecs, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_sync, "_transfer", main_moves_first)
+        result = fleet.now("b")
+    assert result.exit_code == 0, result.output
+    assert plain_git(fleet.hub, "merge-base", "--is-ancestor", plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD").strip(),
+                     "main", check=False) == ""
+    assert len([f for f in fleet.hub_files() if f.startswith("documents/") and f.endswith(".md")]) == 2
+
+
+def test_a_main_that_always_moves_ends_in_a_bounded_error(fleet, monkeypatch):
+    from reflect_kb import outbox_sync
+
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    fleet.add("b", "From b")
+    real = outbox_sync._transfer
+    pushes = []
+
+    def always_moves(repo, op, hub, *refspecs, **kw):
+        if op == "push" and any(r.endswith(":refs/heads/main") for r in refspecs):
+            pushes.append(1)
+            tree = plain_git(fleet.hub, "rev-parse", "main^{tree}").strip()
+            new = plain_git(fleet.hub, "commit-tree", tree, "-p", "main", "-m", f"move {len(pushes)}").strip()
+            plain_git(fleet.hub, "update-ref", "refs/heads/main", new)
+        return real(repo, op, hub, *refspecs, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_sync, "_transfer", always_moves)
+        result = fleet.now("b")
+    assert result.exit_code == 1 and "busy" in result.output
+    assert len(pushes) <= outbox_sync.RETRIES + 1
+
+
+def test_a_merge_that_fails_pushes_nothing(fleet, monkeypatch):
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    hub_head = plain_git(fleet.hub, "rev-parse", "main")
+    fleet.add("b", "From b")
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_merge, "merge_ref", lambda *a, **k: outbox_merge.MergeResult(False, "unresolved"))
+        result = fleet.now("b")
+    assert result.exit_code == 1 and "unresolved" in result.output
+    assert plain_git(fleet.hub, "rev-parse", "main") == hub_head
+    assert "refs/heads/host/" not in plain_git(fleet.hub, "for-each-ref", "--format=%(refname)").replace(
+        f"refs/heads/host/{(fleet.state('a') / 'sync' / 'host-id').read_text().strip()}", "")
+
+
+def test_sync_now_refuses_while_a_per_folder_or_per_process_setting_exists(fleet, monkeypatch):
+    two_machines(fleet)
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "x")
+    result = fleet.now("a")
+    assert result.exit_code == 2 and not fleet.hub.exists()
+
+
+def test_sync_now_needs_an_outbox(fleet):
+    fleet.make("a")
+    result = fleet.now("a")
+    assert result.exit_code == 2 and "sync init" in result.output
+
+
+def test_what_this_machine_excludes_is_not_taken_from_the_hub(fleet):
+    fleet.make("a")
+    fleet.init("a")
+    fleet.make("b", exclude="secretproj")
+    fleet.init("b")
+    fleet.add("a", "Secret on a", project="secretproj")
+    fleet.add("a", "Open on a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    names = [f for f in fleet.tracked("b") if f.endswith(".md")]
+    assert len(names) == 1 and "open-on-a" in names[0]
+    assert fleet.status("b")["sync"]["dropped"] >= 1                 # the note (and its sidecar), counted, never named
+    assert not [f for f in fleet.tracked("b") if "secret" in f]
+
+
+# ---------------------------------------------------------------- leftovers from part 1
+
+
+def test_a_sidecar_whose_note_the_other_machine_removed_goes_with_it(fleet):
+    two_machines(fleet)
+    fleet.add("a", "Has a sidecar", body="Redis and Postgres are tools. " * 5)
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    sidecars = [f for f in fleet.tracked("b") if f.endswith(".entities.yaml")]
+    if not sidecars:
+        pytest.skip("no sidecar was generated for this note")
+    note_rel = sidecars[0][: -len(".entities.yaml")] + ".md"
+    plain_git(fleet.outbox_dir("a"), "rm", "-q", "--", note_rel)                      # the other machine drops only the note
+    plain_git(fleet.outbox_dir("a"), "commit", "-q", "-m", "remove note")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert note_rel not in fleet.tracked("b") and sidecars[0] not in fleet.tracked("b")
+
+
+def test_only_the_hash_form_of_a_session_id_is_masked_when_judging_a_copy():
+    assert outbox_merge._idempotent_form("session_id: c8d9cf2851b3\n") == outbox_merge._idempotent_form("session_id: e9e9b277862a\n")
+    assert outbox_merge._idempotent_form("session_id: sess-123\n") != outbox_merge._idempotent_form("session_id: sess-456\n")
+    assert outbox_merge._idempotent_form("session_id: 'c8d9cf2851b3'\n") == outbox_merge._idempotent_form("session_id: c8d9cf2851b3\n")
+
+
+def test_a_pack_objects_hook_in_the_hub_config_never_runs(fleet):
+    two_machines(fleet)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    marker = fleet.tmp / "packhook-ran"
+    script = fleet.tmp / "packhook.sh"
+    script.write_text(f"#!/bin/sh\ntouch {marker}\nexec \"$@\"\n")
+    script.chmod(0o755)
+    plain_git(fleet.hub, "config", "uploadpack.packObjectsHook", str(script))
+    assert fleet.now("b").exit_code == 0
+    assert not marker.exists()
+    assert any(f.endswith(".md") for f in fleet.tracked("b"))        # and the fetch still worked
