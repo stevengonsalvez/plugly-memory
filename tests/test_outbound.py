@@ -2057,3 +2057,133 @@ def test_sync_check_prints_no_project_name_for_a_bad_entry(kb, home, monkeypatch
     result = _sync_check(kb)
 
     assert result.exit_code == 2 and "acme" not in result.output and "internal" not in result.output
+
+
+# ---------------------------------------------------------------- PR 90 round 2
+
+
+@pytest.mark.parametrize("value", [
+    'see "code/secret", then stop',
+    'see "code/secret".',
+    'see ("a/b/secret"), ok',
+    "see (see `secret/a.py`).",
+    "[x](secret/a.py)",
+    'a [x](secret/a.py) b',
+    '<a href="secret/a">link</a>',
+    "**secret/a.py**",
+    "_secret/a.py_",
+    "|secret/a.py|",
+    "\u00absecret/a\u00bb",
+    "~~secret/a~~",
+    "see **`secret/a.py`**, please",
+])
+def test_punctuation_after_a_closing_quote_and_inner_markup_do_not_hide_an_excluded_path(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("name, value", [
+    (".secret", "see .secret/api.py"),
+    ("[legacy]", "see [legacy]/x"),
+    ("_secret", "see _secret/api.py"),
+    ("-home-x-secret", "see -home-x-secret/a"),
+    ("~secret", "see ~secret/a.py"),
+])
+def test_a_name_that_starts_with_punctuation_still_matches_the_original_piece(kb, name, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+    d = run_gate(make_note(kb, raw=raw), kb, policy=Policy(exclude_projects=frozenset({name})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "see .secret/api.py",
+    "see ..secret/api.py",
+    "see !secret/api.py",
+])
+def test_a_leading_dot_or_bang_makes_another_project_not_the_excluded_one(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+@pytest.mark.parametrize("value", [
+    "**bold** and _italic_ with [link](other/page.md)",
+    "a=b and c|d and e~f",
+    'see "src/main.py", then stop',
+    '<a href="docs/index.html">home</a>',
+    "plain prose, with commas. And a/b.",
+])
+def test_ordinary_markdown_and_markup_stay_shared(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def _cwd_config(tmp_path, monkeypatch, cwd_name="secretproj", home_name="secrethome"):
+    home = tmp_path / home_name
+    (home / ".reflect").mkdir(parents=True)
+    work = tmp_path / cwd_name
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    for var in ("REFLECT_SYNC_EXCLUDE_PROJECTS", "REFLECT_CONFIG", "REFLECT_STATE_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    return home / ".reflect" / "reflect.toml", work / ".reflect.toml"
+
+
+def test_a_bad_project_layer_is_named_by_level_never_by_path(tmp_path, monkeypatch):
+    _user, project = _cwd_config(tmp_path, monkeypatch)
+    project.write_text("[sync\nbroken")
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    message = str(caught.value)
+    assert "project layer" in message and "secret" not in message and str(tmp_path) not in message
+
+
+def test_a_bad_user_layer_is_named_by_level_never_by_path(tmp_path, monkeypatch):
+    user, _project = _cwd_config(tmp_path, monkeypatch)
+    user.write_text("[sync\nbroken")
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "user layer" in str(caught.value) and "secret" not in str(caught.value)
+
+
+def test_a_missing_named_config_is_reported_as_reflect_config_not_its_path(tmp_path, monkeypatch):
+    _cwd_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_CONFIG", str(tmp_path / "secretcfg" / "x.toml"))
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "REFLECT_CONFIG" in str(caught.value) and "secret" not in str(caught.value)
+
+
+def test_a_config_that_is_a_folder_or_not_a_table_is_reported_without_a_path(tmp_path, monkeypatch):
+    user, _project = _cwd_config(tmp_path, monkeypatch)
+    user.mkdir()
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+    assert "not a regular file" in str(caught.value) and "secret" not in str(caught.value)
+
+    user.rmdir()
+    user.write_text('sync = "x"\n')
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+    assert "secret" not in str(caught.value)
+
+
+def test_sync_check_stderr_has_no_config_path(kb, tmp_path, monkeypatch):
+    make_note(kb, "a.md")
+    _user, project = _cwd_config(tmp_path, monkeypatch)
+    project.write_text("[sync\nbroken")
+    result = _sync_check(kb)
+
+    assert result.exit_code == 2 and "project layer" in result.output
+    assert "secret" not in result.output and str(tmp_path) not in result.output

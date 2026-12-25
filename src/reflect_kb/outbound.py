@@ -220,7 +220,8 @@ def load_policy() -> Policy:
         lists = cfg.layer_values("sync", "exclude_projects")
         flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
-        raise OutboundConfigError(str(exc)) from exc
+        # the file path can hold a project name (a folder under the project layer): name the layer instead
+        raise OutboundConfigError(f"sync config, {exc.label}: {exc.reason}") from exc
     values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
@@ -583,23 +584,34 @@ def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
     return False
 
 
-_WRAPPERS = "\"'`\u201c\u201d\u2018\u2019()[]{}<>.!"
+# What may wrap a path in prose or markup. Leading: quotes, backticks, brackets, markdown marks. Trailing: the
+# same, and closing punctuation. A leading "." or "!" is part of a name (.secret), so it is never taken off.
+_WRAP_OPEN = "\"'`\u201c\u2018\u00ab([{<*_|~"
+_WRAP_CLOSE = "\"'`\u201d\u2019\u00bb)]}>*_|~.,;:!?"
+_PIECE_SPLIT = re.compile(r"\s+|\]\(|=")
+
+
+def _unwrapped(piece: str) -> set[str]:
+    """The piece and every form it takes as wrappers come off its ends, one at a time (nothing is replaced)."""
+    seen = {piece}
+    todo = [piece]
+    while todo and len(seen) < 64:
+        p = todo.pop()
+        for q in ((p[1:] if p[:1] and p[0] in _WRAP_OPEN else None),
+                  (p[:-1] if p[-1:] and p[-1] in _WRAP_CLOSE else None)):
+            if q and q not in seen:
+                seen.add(q)
+                todo.append(q)
+    return seen
 
 
 def _folder_lists(raw: str) -> list[list[str]]:
-    """The value's folders, and also those of each piece of it that is a path.
-
-    A piece is cut at spaces; quotes, backticks, brackets and closing punctuation around it are taken off
-    first, so `(secret/api.py)` and "secret/api.py" read as the path inside them.
-    """
-    folders = _folders(raw)
-    lists = [folders]
-    pieces = re.split(r"\s+", _normalised(raw))
-    prose = len(pieces) > 1
-    for piece in pieces:
-        bare = piece.strip(_WRAPPERS)
-        if ("/" in bare or "\\" in bare) and (prose or bare != piece):
-            lists.append(_folders(bare))
+    """The value's folders, and also those of each piece of it that is a path, in every unwrapped form."""
+    text = _normalised(raw)
+    lists = [_folders(raw)]
+    for piece in _PIECE_SPLIT.split(text):
+        if "/" in piece or "\\" in piece:
+            lists.extend(_folders(form) for form in _unwrapped(piece) if form != text)
     return lists
 
 
