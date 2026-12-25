@@ -7,14 +7,14 @@ from pathlib import Path
 
 import click
 
-from reflect_kb import outbound
+from reflect_kb import outbound, outbox
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
 
 
 @click.group("sync")
 def sync_group():
-    """Shared-memory sync tools (nothing is synced yet)."""
+    """Shared-memory sync tools (nothing leaves this machine yet)."""
 
 
 @sync_group.command("check")
@@ -69,6 +69,87 @@ def sync_check(kb: Path | None, as_json: bool):
         ", ".join(f"{k}={n}" for k, n in report["never_shared"].items()) or "none"))
     click.echo(f"gitleaks: {report['gitleaks']}; excluded projects: {report['excluded_projects']}")
     _fail_on_gate_errors(errors)
+
+
+def _kb_root(kb: Path | None) -> Path:
+    from reflect_kb.cli.learnings_cli import get_repo_path
+
+    return kb if kb is not None else get_repo_path()
+
+
+@sync_group.command("init")
+@click.option("--local", "local", type=str, default=None,
+              help="Folder for the outbox repo (default: <state dir>/sync/outbox). Never a URL.")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+@click.option("--commit-existing", is_flag=True,
+              help="Gate every note already in the KB and commit the shared copies (one commit each)")
+def sync_init(local: str | None, kb: Path | None, commit_existing: bool):
+    """Create this machine's outbox: a private local git repo of shared copies.
+
+    The outbox is its own folder (mode 0700), never the KB. Notes are copied into it only as
+    the outbound gate shares them, and nothing is ever written back to a note. No network:
+    a URL is refused. Commit on write stays off until sync.enabled is set in a user-level
+    reflect.toml.
+
+    Examples:
+        reflect sync init --local ~/.reflect/sync/outbox
+        reflect sync init --commit-existing
+    """
+    root = _kb_root(kb)
+    try:
+        outbox.init_local(local, root)
+    except outbox.OutboxError as exc:
+        click.echo(f"{exc}", err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo("outbox ready; host branch " + outbox.BRANCH_PREFIX + outbox.host_id())
+    if not outbox.enabled():
+        click.echo("sync.enabled is off: nothing is committed on write until a user-level reflect.toml sets it")
+    if commit_existing:
+        try:
+            counts = outbox.commit_existing(root)
+        except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+            click.echo(f"commit-existing stopped: {exc}", err=True)
+            raise click.exceptions.Exit(2) from exc
+        click.echo(f"notes: {counts['notes']}; committed: {counts['committed']}; "
+                   f"held back: {counts['held_notes']}; failed: {counts['failed']}")
+        for reason, n in counts["held_by_reason"].items():
+            click.echo(f"  held: {reason}: {n}")
+        if counts["failed"]:
+            raise click.exceptions.Exit(1)
+
+
+@sync_group.command("status")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
+def sync_status(as_json: bool):
+    """Show outbox state. Counts only: no titles, paths or project names.
+
+    Read-only: it creates nothing and starts no git process.
+
+    Examples:
+        reflect sync status
+        reflect sync status --json
+    """
+    report = outbox.status()
+    if as_json:
+        click.echo(json.dumps(report, indent=2, sort_keys=True))
+        return
+    click.echo(f"sync: {'on' if report['enabled'] else 'off'}; "
+               f"outbox: {'ready' if report['initialised'] else 'not initialised'}")
+    click.echo(f"shared: {report['shared']['notes']} notes, {report['shared']['sidecars']} sidecars")
+    click.echo(f"held back: {report['held']['total']} notes")
+    for reason, n in report["held"]["by_reason"].items():
+        click.echo(f"  held: {reason}: {n}")
+    click.echo(f"pending: {report['pending']}")
+    click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")
+
+
+@sync_group.command("commit", hidden=True)
+@click.argument("note", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None)
+def sync_commit(note: Path, kb: Path | None):
+    """Commit one written note to the outbox (called by writers outside the engine). Never fails the caller."""
+    click.echo(outbox.commit_on_write(_kb_root(kb), note))
 
 
 def _fail_on_gate_errors(errors: int) -> None:
