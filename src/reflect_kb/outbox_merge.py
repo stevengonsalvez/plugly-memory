@@ -484,7 +484,9 @@ def retake(repo: Path, ref: str, paths: list[str], policy: Any, scan: Any) -> in
         raise
 
 
-def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> MergeResult:
+def merge_ref(
+    repo: Path, ref: str, *, policy: Any = None, scan: Any = None, before_commit: Any = None,
+) -> MergeResult:
     """Merge ref into the checked-out branch with the driver. See the module docstring.
 
     The caller must hold the outbox lock (outbox._locked), so no commit on write is halfway while the work
@@ -498,7 +500,7 @@ def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> 
             return MergeResult(False, "cleanup", old_head=old, new_head=_safe_head(repo))
     _clear_spool(repo)
     try:
-        return _merge(repo, ref, old, policy, scan)
+        return _merge(repo, ref, old, policy, scan, before_commit)
     except Exception:  # noqa: BLE001  (whatever failed, the repo ends exactly as it was)
         return _fail(repo, old, "error")
     except BaseException:
@@ -519,7 +521,7 @@ def _fail(repo: Path, old: str, reason: str) -> MergeResult:
     return MergeResult(False, reason, old_head=old, new_head=old)
 
 
-def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any) -> MergeResult:
+def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any, before_commit: Any = None) -> MergeResult:
     started = git(repo, "merge", "--no-ff", "--no-commit", "-X", "no-renames", ref, check=False)
     if not _merging(repo):
         if started.returncode == 0:                            # already up to date
@@ -536,6 +538,8 @@ def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any) -> MergeResul
         return _fail(repo, old, "unresolved")
     conflicts, false, record_notes, blocked = _collect(repo, kept)
     dropped, dropped_paths = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
+    if before_commit is not None:
+        before_commit(dropped_paths, old)                      # bookkeeping first: a stop later must not lose it
     git(repo, "commit", "-q", "-m", "sync: merge")
     _clear_spool(repo)
     return MergeResult(True, conflicts=conflicts - len(kept), false_conflicts=false, kept_edit=len(kept),

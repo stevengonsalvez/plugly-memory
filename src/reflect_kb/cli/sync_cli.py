@@ -205,7 +205,9 @@ def sync_now(hub: str | None, kb: Path | None):
                f"edits kept against a removal: {result.kept_edit}; not taken here: {result.not_taken}; "
                f"retries: {result.retries}")
     if not result.ok:
-        click.echo(f"sync stopped: {'main kept moving (busy), try again' if result.reason == 'busy' else result.reason}", err=True)
+        said = {"busy": "main kept moving (busy), try again",
+                "held_list": "the held-back list is unreadable, nothing was published"}.get(result.reason, result.reason)
+        click.echo(f"sync stopped: {said}", err=True)
         raise click.exceptions.Exit(1)
 
 

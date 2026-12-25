@@ -725,6 +725,14 @@ def _current_policy() -> outbound.Policy | None:
         return None
 
 
+def _held_counts() -> tuple[int, int, bool]:
+    """(paths held back now, of those changed here since they were refused, whether the list is damaged)."""
+    from reflect_kb import outbox_sync
+
+    held, damaged = outbox_sync.held_list()
+    return len(held), sum(1 for e in held.values() if e.get("diverged")), damaged
+
+
 def _merge_stuck(repo: Path | None) -> bool:
     """Did a merge fail and then fail to clean up after itself (see outbox_merge)?"""
     return repo is not None and (sync_dir() / "merge-stuck").exists()
@@ -801,7 +809,8 @@ def status() -> dict[str, Any]:
         "sync": {
             "syncs": int(state.get("syncs", 0)), "conflicts": int(state.get("conflicts", 0)),
             "false_conflicts": int(state.get("false_conflicts", 0)), "kept_edit": int(state.get("kept_edit", 0)),
-            "dropped": len(_read_json(sync_dir() / "not-taken.json", {})), "last_sync": state.get("last_sync"),
+            "dropped": _held_counts()[0], "diverged": _held_counts()[1], "held_list_damaged": _held_counts()[2],
+            "last_sync": state.get("last_sync"),
             "hub": bool(_queue().read_config().get("hub")),
         },
     }

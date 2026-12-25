@@ -115,16 +115,56 @@ def _not_taken_path() -> Path:
     return outbox.sync_dir() / "not-taken.json"
 
 
+class HeldListDamaged(OutboxError):
+    """The list of held-back paths cannot be read: publishing without it could remove notes for everyone."""
+
+
+def held_list() -> tuple[dict[str, dict], bool]:
+    """(the held-back paths, whether the list is damaged). Each path maps to {reason, held (the blob this
+    machine kept when it refused, or None), diverged}. A list that exists but is not a mapping of mappings, or
+    that is missing although an earlier sync recorded one, is damaged: it is never read as "nothing held back"."""
+    path = _not_taken_path()
+    recorded = outbox._read_json(outbox.sync_dir() / "config.json", {}).get("not_taken_policy") is not None
+    if not path.exists():
+        return {}, recorded
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, True
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        return {}, True
+    return data, False
+
+
+def _load_held() -> dict[str, dict]:
+    data, damaged = held_list()
+    if damaged:
+        raise HeldListDamaged("the held-back list is unreadable: nothing was published (see sync status)")
+    return data
+
+
+def _blobs(repo: Path, rev: str, paths: list[str]) -> dict[str, str]:
+    if not paths:
+        return {}
+    out: dict[str, str] = {}
+    for line in filter(None, git(repo, "ls-tree", "-r", "-z", rev, "--", *paths).stdout.split("\0")):
+        meta, _, path = line.partition("\t")
+        out[path] = meta.split()[2]
+    return out
+
+
 def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
     """A merge only ever looks at what changed since the last one, so a path dropped under an old policy would
     stay dropped for good. When the stored policy differs from the one the held-back paths were judged under,
     look at them again."""
     config = outbox._read_json(outbox.sync_dir() / "config.json", {})
     current = outbox._queue().read_policy()["hash"]
-    held = outbox._read_json(_not_taken_path(), {})
+    held = _load_held()
     if held and config.get("not_taken_policy") not in (None, current):
         outbox_merge.retake(repo, "refs/sync/main", sorted(held), policy, scan)
     if config.get("not_taken_policy") != current:
+        if not _not_taken_path().exists():
+            outbox._write_state(_not_taken_path(), "{}")           # from now on a missing list means damage
         config["not_taken_policy"] = current
         outbox._write_state(outbox.sync_dir() / "config.json", json.dumps(config))
 
@@ -133,20 +173,26 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
     """What to push as main: "HEAD" (the host branch, which contains main) when this machine holds nothing back,
     else a commit of the host tree with every path this machine did not take put back as the hub's main has it
     (parents: the hub's main and the host branch), so a local "no" changes only this machine's view. None when
-    that tree is what main already is. Paths main no longer has (someone really removed them) or that the host
-    branch now holds are forgotten."""
-    held = outbox._read_json(_not_taken_path(), {})
+    that tree is what main already is. A path is held back for as long as the host copy differs from the hub's
+    (so a refused edit of a note this machine holds an older copy of keeps the hub's text on main); it is
+    forgotten when main no longer has it (someone really removed it) or the host copy is now the hub's. The list
+    must be readable: an unreadable one stops the sync (HeldListDamaged)."""
+    held = _load_held()
     if not has_main or not held:
         return "HEAD"
     paths = sorted(held)
-    entries: dict[str, tuple[str, str]] = {}
-    listing = git(repo, "ls-tree", "-r", "-z", "refs/sync/main", "--", *paths).stdout.split("\0")
-    for line in filter(None, listing):
+    entries = _blobs(repo, "refs/sync/main", paths)
+    modes: dict[str, str] = {}
+    for line in filter(None, git(repo, "ls-tree", "-r", "-z", "refs/sync/main", "--", *paths).stdout.split("\0")):
         meta, _, path = line.partition("\t")
-        mode, _kind, sha = meta.split()
-        entries[path] = (mode, sha)
-    on_host = set(git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *paths).stdout.split("\0")) - {""}
-    keep = {p: r for p, r in held.items() if p in entries and p not in on_host}
+        modes[path] = meta.split()[0]
+    on_host = _blobs(repo, "HEAD", paths)
+    keep: dict[str, dict] = {}
+    for path, entry in held.items():
+        if path not in entries or on_host.get(path) == entries[path]:
+            continue
+        # the copy this machine holds is not what it refused: someone here changed it since (both sides changed it)
+        keep[path] = {**entry, "diverged": on_host.get(path) != entry.get("held")}
     if keep != held:
         outbox._write_state(_not_taken_path(), json.dumps(keep, sort_keys=True))
     if not keep:
@@ -157,8 +203,7 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
     try:
         git(repo, "read-tree", "HEAD", env=env)
         for path in sorted(keep):
-            mode, sha = entries[path]
-            git(repo, "update-index", "--add", "--cacheinfo", mode, sha, path, env=env)
+            git(repo, "update-index", "--add", "--cacheinfo", modes[path], entries[path], path, env=env)
         tree = git(repo, "write-tree", env=env).stdout.strip()
     finally:
         index.unlink(missing_ok=True)
@@ -190,6 +235,10 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
         if policy is None:
             policy = outbound.load_stored_policy()         # read under the lock, like every commit path
         _prepare_hub(hub, kb, repo)
+        try:
+            _load_held()
+        except HeldListDamaged:
+            return _fail(result, "held_list")
         branch = f"{outbox.BRANCH_PREFIX}{outbox.host_id()}"
         result.old_head = outbox.git(repo, "rev-parse", "HEAD").stdout.strip()
         for attempt in range(RETRIES + 1):
@@ -197,17 +246,25 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 if _transfer(repo, "fetch", hub, "+refs/heads/main:refs/sync/main").returncode != 0:
                     return _fail(result, "fetch")
                 _retake_if_policy_changed(repo, policy, scan)
-                merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=scan)
+
+                def remember(dropped_paths, old, result=result):
+                    """Runs before the merge is committed: a stop after the commit must find the list written."""
+                    held = _load_held()
+                    new = sorted(p for p, r in dropped_paths.items() if r not in _NOT_PUT_BACK and p not in held)
+                    if new:
+                        kept = _blobs(repo, old, new)                 # the copy this machine holds when it refuses
+                        reasons = {p: dropped_paths[p] for p in new}
+                        outbox._write_state(_not_taken_path(), json.dumps(
+                            {**held, **{p: {"reason": reasons[p], "held": kept.get(p), "diverged": False} for p in new}},
+                            sort_keys=True))
+                    result.dropped += len(new)
+
+                merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=scan, before_commit=remember)
                 if not merged.ok:
                     return _fail(result, merged.reason or "error")
                 result.conflicts += merged.conflicts
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
-                held = outbox._read_json(_not_taken_path(), {})
-                fresh = {p: r for p, r in merged.dropped_paths.items() if r not in _NOT_PUT_BACK and p not in held}
-                result.dropped += len(fresh)
-                if fresh:
-                    outbox._write_state(_not_taken_path(), json.dumps({**held, **fresh}, sort_keys=True))
             publish = _publish_commit(repo, _hub_has_main(hub))
             if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
                 return _fail(result, "push")
@@ -222,7 +279,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
             raw = git(repo, "diff", "--name-status", "-z", "--no-renames", result.old_head, result.new_head).stdout.split("\0")
             it = iter(filter(None, raw))
             result.changes = [(s, next(it, "")) for s in it]
-        result.not_taken = len(outbox._read_json(_not_taken_path(), {}))
+        result.not_taken = len(held_list()[0])
         outbox._update_state(syncs=1, conflicts=result.conflicts, false_conflicts=result.false_conflicts,
                              kept_edit=result.kept_edit)
         config = outbox._read_json(outbox.sync_dir() / "config.json", {})
