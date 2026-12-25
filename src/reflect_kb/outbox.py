@@ -53,7 +53,9 @@ RETRY_BATCH = 20
 GIT_TIMEOUT_S = 30
 
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
-ALLOWED_GIT = frozenset({"init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit"})
+ALLOWED_GIT = frozenset({
+    "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "grep", "rev-parse",
+})
 
 _URLISH = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://|^[^/\\\s]+@[^/\\\s]+:|^[A-Za-z0-9.\-]{2,}:[^/\\]")
 
@@ -233,6 +235,11 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 # ---------------------------------------------------------------------------
 
 
+def outbox_ignore_text() -> str:
+    """The KB ignore list, plus the one extra folder the outbox keeps: conflicts/ (records of merge clashes)."""
+    return outbound.kb_gitignore_text() + "!/conflicts/\n/conflicts/**\n!/conflicts/*.yaml\n"
+
+
 def _inside(inner: Path, outer: Path) -> bool:
     return inner == outer or outer in inner.parents
 
@@ -272,7 +279,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         raise OutboxError("that folder is not empty and is not an outbox")
     _private_dir(repo)
     ignore = repo / ".gitignore"
-    wanted = outbound.kb_gitignore_text()
+    wanted = outbox_ignore_text()
     with _locked(repo if (repo / ".git").is_dir() else None):
         if not (repo / ".git").is_dir():
             git(repo, "init", "-q", f"--initial-branch={BRANCH_PREFIX}{host}", "--template=")
@@ -286,6 +293,9 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
             git(repo, "add", "--", ".gitignore")
             git(repo, "commit", "-q", "-m", "sync: update ignore rules", "--", ".gitignore")
             _update_state(commits=1)
+        from reflect_kb import outbox_merge
+
+        outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
         _write_state(sync_dir() / "config.json", json.dumps({"outbox": str(repo), "kb": str(kb_real)}))
         if resolved is not None:
             _store_policy(resolved)
