@@ -170,6 +170,23 @@ def _project_override_path() -> Path:
     return Path.cwd() / ".reflect.toml"
 
 
+def sync_enabled() -> bool:
+    """Is commit-on-write to the sync outbox switched on? Off unless a user-level layer or
+    REFLECT_SYNC_ENABLED turns it on. A ./.reflect.toml cannot (it belongs to whatever folder the
+    process runs in), and a config that cannot be read counts as off: nothing may start on a guess."""
+    try:
+        env = getenv("REFLECT_SYNC_ENABLED")
+        if env:
+            return env.strip().lower() in ("1", "true", "yes", "on")
+        on = False
+        for level, value in layer_values("sync", "enabled"):
+            if level != "project":
+                on = value is True
+        return on
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def split_exclude_names(raw: str) -> list[str]:
     """REFLECT_SYNC_EXCLUDE_PROJECTS: names separated by commas, semicolons or line breaks.
 
@@ -347,6 +364,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     },
     # Projects whose notes never leave this machine (outbound privacy gate).
     "sync": {
+        "enabled": False,
         "exclude_projects": [],
         "allow_without_gitleaks": False,
     },
