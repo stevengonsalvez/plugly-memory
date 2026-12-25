@@ -195,6 +195,12 @@ def tombstone(path: Path, status: str, superseded_by: Optional[str] = None) -> b
     if new == text:
         return False
     _write(path, new, expect=raw)
+    try:
+        import sync_queue
+
+        sync_queue.notify(path)    # an edit like any other: the outbox commit never blocks or undoes the write
+    except Exception:  # noqa: BLE001
+        pass
     return True
 
 

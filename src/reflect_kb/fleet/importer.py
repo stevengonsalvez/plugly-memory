@@ -34,7 +34,7 @@ from typing import Any, Iterable, Optional
 
 import yaml
 
-from reflect_kb import note_identity, okf
+from reflect_kb import note_identity, okf, outbox
 from reflect_kb.cli import learnings_cli
 from reflect_kb.cli.learnings_cli import (
     DOCUMENTS_DIR,
@@ -542,6 +542,7 @@ def _import_or_bump(
         if dest is not None:
             status, why = _bump_occurrences(dest, content_hash, ledger_file, must_carry_hash=indexed is not None)
             if status == "ok":
+                outbox.commit_on_write(docs_dir.parent, dest)
                 return None
             if status == "unreadable":
                 raise OSError(f"{dest.name} cannot be read ({why}); the text was not imported again; "
@@ -565,6 +566,7 @@ def _import_or_bump(
                 note_identity.create_note(target, content.encode("utf-8"))   # exclusive: never over another file
                 index.add(content_hash, target)
                 ledger_mod.record_occurrence(content_hash, doc_id, path=ledger_file)   # same lock as the create
+            outbox.commit_on_write(docs_dir.parent, target)
             return doc_id, content
         except FileExistsError:
             uid = okf.new_uid()

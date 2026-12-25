@@ -24,7 +24,7 @@ from rich.table import Table
 from rich.panel import Panel
 
 from reflect_kb import __version__
-from reflect_kb import note_identity, okf, outbound
+from reflect_kb import note_identity, okf, outbound, outbox
 from reflect_kb.cli import reindex_job
 from reflect_kb.metrics import write_metric
 from reflect_kb import errors as _err
@@ -778,6 +778,8 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool, por
                 console.print("[dim]No entities extracted (document too short or generic)[/dim]")
         except Exception as e:
             console.print(f"[yellow]Warning: Auto-extraction failed: {e}[/yellow]")
+
+    outbox.commit_on_write(repo, dest)     # never raises; a no-op unless sync.enabled
 
     # Insert into graph. The reindex lock keeps a concurrent reindex's final
     # swap from replacing the cache under us and dropping this doc; if a
