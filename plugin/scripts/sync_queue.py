@@ -25,6 +25,7 @@ refused has its marker suspended, so no other writer's retry commits it.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -129,6 +130,21 @@ def suspend(note: Path) -> None:
         known, _, _ = _read_marker(_marker(note))
         if known is not None:
             _write_marker(note, uuid.uuid4().hex, True)   # a new stamp: no commit that read the old one can delete it
+
+
+class Superseded(Exception):
+    """The note's marker changed after the commit was checked: publish nothing."""
+
+
+@contextlib.contextmanager
+def publishing(note: Path, stamp: str):
+    """Hold the queue lock while a commit is published, after checking the stamp under it. A refusal
+    (suspend) or a newer write (enqueue) waits for the commit to finish, so there is no gap between
+    "checked" and "committed" for it to land in. Raises Superseded when the stamp has changed."""
+    with _QueueLock():
+        if _read_marker(_marker(Path(os.path.abspath(note))))[1] != stamp:
+            raise Superseded
+        yield
 
 
 def claim(note: Path, require_armed: bool) -> str | None:

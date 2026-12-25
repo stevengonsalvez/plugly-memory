@@ -54,8 +54,17 @@ GIT_TIMEOUT_S = 30
 
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
-    "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "grep", "rev-parse",
+    "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
 })
+
+# Every outbox starts from this one commit (empty tree, fixed author, fixed date, fixed message), so it has
+# the same id on every machine and two independently initialised outboxes have a common ancestor to merge from.
+ROOT_MESSAGE = "sync: root"
+ROOT_ENV = {
+    "GIT_AUTHOR_NAME": "reflect-sync", "GIT_AUTHOR_EMAIL": "reflect-sync@localhost",
+    "GIT_COMMITTER_NAME": "reflect-sync", "GIT_COMMITTER_EMAIL": "reflect-sync@localhost",
+    "GIT_AUTHOR_DATE": "1970-01-01T00:00:00+0000", "GIT_COMMITTER_DATE": "1970-01-01T00:00:00+0000",
+}
 
 _URLISH = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://|^[^/\\\s]+@[^/\\\s]+:|^[A-Za-z0-9.\-]{2,}:[^/\\]")
 
@@ -188,6 +197,11 @@ def _locked(repo: Path | None = None, wait_s: float | None = None):
             with contextlib.suppress(OSError):
                 _lock_file(repo).unlink()
                 _update_state(stale_locks_cleared=1)
+        if repo is not None and (repo / ".git").is_dir():
+            from reflect_kb import outbox_merge
+
+            with contextlib.suppress(Exception):
+                outbox_merge.ensure_driver(repo)       # reinstalled when missing or built for another interpreter
         yield
     finally:
         try:
@@ -207,7 +221,9 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def git(
+    repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Run one allowed git subcommand in repo. Anything else raises before a process starts."""
     sub = next((a for a in args if not a.startswith("-")), "")
     if sub not in ALLOWED_GIT:
@@ -222,7 +238,7 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
            "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *args]
     try:
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
-                              check=False, env=_git_env())
+                              check=False, env={**_git_env(), **(env or {})})
     except (OSError, subprocess.SubprocessError) as exc:
         raise OutboxError(f"git {sub} could not run") from exc
     if check and done.returncode != 0:
@@ -284,6 +300,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         if not (repo / ".git").is_dir():
             git(repo, "init", "-q", f"--initial-branch={BRANCH_PREFIX}{host}", "--template=")
             git(repo, "config", "reflect.outbox", "true")
+            git(repo, "commit", "-q", "--allow-empty", "-m", ROOT_MESSAGE, env=ROOT_ENV)   # the same root everywhere
             ignore.write_text(wanted, encoding="utf-8")
             git(repo, "add", "--", ".gitignore")
             git(repo, "commit", "-q", "-m", "sync: init")
@@ -356,10 +373,24 @@ def _in_head(repo: Path, rels: list[str]) -> set[str]:
     return set(git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *rels).stdout.split("\0")) - {""}
 
 
+def _restore_paths(repo: Path, rels: list[str]) -> None:
+    """Undo whatever a commit that did not publish staged or wrote for these paths, so a refused or
+    failed edit never stays in the index or the work tree."""
+    with contextlib.suppress(Exception):
+        git(repo, "reset", "-q", "--", *rels, check=False)
+        tracked = _in_head(repo, rels)
+        for rel in rels:
+            if rel in tracked:
+                git(repo, "checkout", "-q", "HEAD", "--", rel, check=False)
+            else:
+                (repo / rel).unlink(missing_ok=True)
+
+
 def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, stamp: str = "") -> Outcome:
     rel_note = _rel(kb, note)
     sidecar = _sidecar_of(note)
     rel_side = _rel(kb, sidecar)
+    rels_all = [rel_note, rel_side]
     existed = os.path.lexists(note)
     digest = _digest(note)
     d_note = outbound.gate(note, kb, policy=policy, scan=scan)
@@ -368,31 +399,38 @@ def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, stamp
     else:
         d_side = outbound.Decision(False, ["absent"], "", "sidecar")
     items = [(rel_note, d_note), (rel_side, d_side)]
-    rels_all = [rel_note, rel_side]
     git(repo, "reset", "-q", "--", *rels_all)          # a failed earlier run may have left a staged change
     in_head = _in_head(repo, rels_all)
-    for rel, decision in items:
-        if decision.allowed:
-            _write_copy(repo, rel, decision.text)
-            git(repo, "add", "--", rel)
-        elif rel in in_head:
-            git(repo, "rm", "-q", "-f", "--", rel)
-        else:
-            (repo / rel).unlink(missing_ok=True)
-    rels = [rel for rel, decision in items if decision.allowed or rel in in_head]
-    committed = False
-    if rels:
-        changed = git(repo, "diff", "--cached", "--name-only", "-z", "--", *rels).stdout.split("\0")
-        changed = [c for c in changed if c]
-        if changed:
-            if _queue().stamp_for(note) != stamp:      # suspended or queued again since the check: publish nothing
-                raise _Superseded
-            first = rel_note if rel_note in changed else changed[0]
-            allowed = dict(items)[first].allowed
-            verb = "remove" if not allowed else ("edit" if first in in_head else "add")
-            git(repo, "commit", "-q", "-m", f"sync: {verb} {first}", "--", *rels)
-            _update_state(commits=1)
-            committed = True
+    published = False
+    try:
+        for rel, decision in items:
+            if decision.allowed:
+                _write_copy(repo, rel, decision.text)
+                git(repo, "add", "--", rel)
+            elif rel in in_head:
+                git(repo, "rm", "-q", "-f", "--", rel)
+            else:
+                (repo / rel).unlink(missing_ok=True)
+        rels = [rel for rel, decision in items if decision.allowed or rel in in_head]
+        committed = False
+        if rels:
+            changed = git(repo, "diff", "--cached", "--name-only", "-z", "--", *rels).stdout.split("\0")
+            changed = [c for c in changed if c]
+            if changed:
+                first = rel_note if rel_note in changed else changed[0]
+                allowed = dict(items)[first].allowed
+                verb = "remove" if not allowed else ("edit" if first in in_head else "add")
+                try:
+                    with _queue().publishing(note, stamp):     # checked and published under one hold of the queue lock
+                        git(repo, "commit", "-q", "-m", f"sync: {verb} {first}", "--", *rels)
+                except _queue().Superseded:
+                    raise _Superseded from None
+                published = True
+                _update_state(commits=1)
+                committed = True
+    finally:
+        if not published:
+            _restore_paths(repo, rels_all)
     gone = not existed                             # gone before the gate: its removal is done, no record stays
     _record_held(rel_note, d_note, gone)           # (deleted meanwhile: the record stays so status sees the lag)
     _record_synced(rel_note, None if gone else digest)
@@ -435,7 +473,9 @@ def _attempt(
     queue = _queue()
     try:
         stamp = queue.claim(note, require_armed)       # before the gate reads the note
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  (the claim failed: schedule a retry like any failed commit)
+        with contextlib.suppress(Exception):
+            queue.enqueue(note) if requeue else queue.rotate(note)
         return None
     if stamp is None:
         return Outcome(skipped=True)                   # suspended, or its marker is gone
