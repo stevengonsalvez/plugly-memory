@@ -356,7 +356,7 @@ def _stored_text(
     # A note's uid is permanent: never store a uid line that is not the selected uid. A note that has no
     # uid line and cannot take one is stored as it is, with the migrate-ids warning (no uid is reported).
     if _stored_uid(stored) != uid:
-        if _has_uid_line(stored):
+        if _has_uid_line(stored) or okf.is_uid(old.get("uid")):    # a uid that exists is never lost
             console.print(f"[red]Error: this edit cannot keep the uid of {dest.name} ({uid}); "
                           f"nothing was written. Fix the file's uid line by hand.[/red]")
             sys.exit(2)
