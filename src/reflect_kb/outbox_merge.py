@@ -217,12 +217,18 @@ def _keep_the_edit(repo: Path, stages: set[str], path: str) -> dict[str, Any] | 
     return {"uid": sync_merge._uid_of(text, path), "path": path, "entry": {"kind": "deleted"}}
 
 
-def _drop(repo: Path, old: str, path: str, in_old: bool) -> None:
-    """Do not take this path: this machine's copy stays, and a path it never had is removed again."""
+def _drop(repo: Path, old: str, path: str, in_old: bool, *, changed: set[str]) -> bool:
+    """Do not take this path: this machine's copy stays, and a path it never had is removed again.
+
+    Only a path this merge itself changed may be dropped: for any other path the "never had it" branch
+    would delete a note the merge did not touch. Returns whether it acted."""
+    if path not in changed:
+        return False
     if in_old:
         git(repo, "checkout", old, "--", path)
     else:
         git(repo, "rm", "-q", "-f", "--", path)
+    return True
 
 
 def _is_record(path: str) -> bool:
@@ -270,11 +276,12 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
     dropped: Counter[str] = Counter()
     gone: set[str] = set()
 
+    changed_paths = set(paths)
+
     def drop(path: str, reason: str) -> None:
-        if path not in gone:
+        if path not in gone and _drop(repo, old, path, path in in_old, changed=changed_paths):
             gone.add(path)
             dropped[reason] += 1
-            _drop(repo, old, path, path in in_old)
 
     def sidecars_of_dropped_notes() -> None:
         for _, _, path in changes:
@@ -289,21 +296,28 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
         elif reason := _why_not(repo, status, mode, path, policy, scan):
             drop(path, reason)
     sidecars_of_dropped_notes()
-    for status, mode, path in records:
+    changed_notes = {p for _, _, p in changes if outbound.classify(p) == "note"}
+    kept: list[tuple[str, list[str]]] = []
+    for status, mode, path in records:                        # first decide which records may be taken at all
         if status == "D" or path in gone:
             continue
         if mode not in _REGULAR:
             drop(path, "not_a_regular_file")
             continue
         text = (Path(repo) / path).read_text(encoding="utf-8", errors="replace")
-        notes = _record_notes(text)
-        if not any(n not in gone and (Path(repo) / n).exists() for n in notes):
-            drop(path, "note_dropped")                         # no note, no record
-        elif reason := _record_reason(text, policy, scan):
+        # a record is data from another machine: only paths that are notes of this repo mean anything
+        notes = [n for n in _record_notes(text) if outbound.classify(n) == "note"]
+        if reason := _record_reason(text, policy, scan):
             drop(path, reason)
             for n in notes:
-                drop(n, "record_dropped")                      # the losing edit must not vanish: keep this machine's note
+                if n in changed_notes:                         # only a note this merge changed can be put back
+                    drop(n, "record_dropped")                  # the losing edit must not vanish: keep this machine's note
+        else:
+            kept.append((path, notes))
     sidecars_of_dropped_notes()
+    for path, notes in kept:                                   # then, with every note decided: no note, no record
+        if path not in gone and not any(n not in gone and (Path(repo) / n).is_file() for n in notes):
+            drop(path, "note_dropped")
     return dropped
 
 
