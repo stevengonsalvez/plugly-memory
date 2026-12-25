@@ -8,6 +8,7 @@ using nano-graphrag for vector + graph-based retrieval.
 
 import json
 import os
+import re
 import hashlib
 import shutil
 import subprocess
@@ -135,8 +136,34 @@ def _existing_keys(note: Path, how: str) -> dict[str, str]:
 
 def _refuse_ambiguous(what: str, matches: list[Path]) -> None:
     console.print(
-        f"[red]Error: {len(matches)} notes already carry this {what}; the add is refused, --force does not "
-        f"change that. Give the file the exact uid of the note to edit.[/red]")
+        f"[red]Error: {len(matches)} notes already carry this {what} ({', '.join(p.name for p in matches)}); "
+        f"the add is refused, --force does not change that. Give the file the exact uid of the note to "
+        f"edit.[/red]")
+    sys.exit(2)
+
+
+def _check_in_place_copies(docs_dir: Path, source: Path, uid: str) -> None:
+    """An in-place add leaves two notes with one uid when another file carries it (cp, a sync-conflict
+    copy, a template, a hard link: a replace gives the edited file a new inode, so a link is a separate
+    carrier too). The note is the file named `<slug>-<uid8>.md`: adding it passes, with a warning naming
+    the other carriers; adding any other carrier is refused, naming the note."""
+    here = source.resolve()
+    carriers = note_identity.find_by_uid(docs_dir, uid)
+    others = [p for p in carriers if p.resolve() != here]
+    if not others:
+        return
+    owners = [p for p in carriers if p.stem.endswith("-" + okf.uid8(uid))]
+    if len(owners) == 1 and owners[0].resolve() == here:
+        console.print(
+            f"[yellow]Warning: {', '.join(p.name for p in others)} also carry this uid: copies of "
+            f"{source.name}. Remove the uid line from each copy.[/yellow]")
+        return
+    names = ", ".join(p.name for p in carriers)
+    which = (f"{owners[0].name} is the note" if len(owners) == 1
+             else "the note is the one named <slug>-<uid8>.md")
+    console.print(
+        f"[red]Error: {names} carry the same uid, so {source.name} may be a copy; nothing was written. "
+        f"{which}: remove the uid line from the copy, then add again.[/red]")
     sys.exit(2)
 
 
@@ -169,9 +196,7 @@ def _resolve_note_target_unchecked(
         if source.resolve().parent == docs_dir.resolve():
             existing, how = source, "self"
             if src_uid:      # an in-place add of a copy would leave two notes with one uid for good
-                carriers = note_identity.find_by_uid(docs_dir, src_uid)
-                if any(not os.path.samefile(p, source) for p in carriers):
-                    _refuse_ambiguous("uid", carriers)
+                _check_in_place_copies(docs_dir, source, src_uid)
     except OSError:
         pass
     if existing is None and src_uid:
@@ -328,17 +353,27 @@ def _stored_text(
         except (UnicodeDecodeError, ValueError) as e:
             console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
             sys.exit(2)
-    if how != "new":
-        # A note's uid is permanent: never store bytes that do not carry the selected uid.
-        try:
-            final = okf.read_keys(stored.decode("utf-8"), "uid").get("uid")
-        except (UnicodeDecodeError, ValueError):
-            final = None
-        if final != uid:
+    # A note's uid is permanent: never store a uid line that is not the selected uid. A note that has no
+    # uid line and cannot take one is stored as it is, with the migrate-ids warning (no uid is reported).
+    if _stored_uid(stored) != uid:
+        if _has_uid_line(stored):
             console.print(f"[red]Error: this edit cannot keep the uid of {dest.name} ({uid}); "
                           f"nothing was written. Fix the file's uid line by hand.[/red]")
             sys.exit(2)
+        console.print(f"[yellow]Warning: {dest.name} has no uid and none could be written, run "
+                      f"'reflect migrate-ids'.[/yellow]")
     return stored
+
+
+def _stored_uid(stored: bytes) -> Optional[str]:
+    try:
+        return okf.read_keys(stored.decode("utf-8"), "uid").get("uid")
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _has_uid_line(stored: bytes) -> bool:
+    return re.search(rb"(?m)^uid[ \t]*:", stored.split(b"\n---", 1)[0]) is not None
 
 
 def iter_documents(errors: Optional[List[str]] = None):
@@ -705,7 +740,10 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool, por
     finally:
         note_identity.release_kb_write_lock(lock)
     if porcelain:     # machine-readable, on stdout: the human report (stderr) wraps and colours
-        click.echo(json.dumps({"uid": uid, "path": str(dest)}), nl=True)
+        if _stored_uid(content.encode("utf-8")) == uid:     # only a uid the stored note carries
+            click.echo(json.dumps({"uid": uid, "path": str(dest)}), nl=True)
+        else:
+            console.print("[yellow]Warning: --porcelain reports nothing: the stored note has no such uid.[/yellow]")
 
     # Load or auto-generate entity sidecar
     entities_formatted = None
