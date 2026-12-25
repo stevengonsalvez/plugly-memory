@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,6 +37,9 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake git and en
 
 GIT_SHIM = """#!/bin/sh
 echo "$*" >> "$SHIM_LOG"
+if [ -s "$SHIM_FAIL_MATCH" ]; then
+  case "$*" in *"$(cat "$SHIM_FAIL_MATCH")"*) echo "fatal: simulated failure" >&2; exit 1;; esac
+fi
 if [ -e "$SHIM_FAIL_ALL" ]; then echo "fatal: simulated failure" >&2; exit 1; fi
 if [ -e "$SHIM_SLOW_COMMIT" ]; then
   case " $* " in *" commit "*) sleep 8;; esac
@@ -60,6 +64,7 @@ class Box:
         self.fail_flag = tmp_path / "fail-commit"
         self.fail_all_flag = tmp_path / "fail-all"
         self.slow_flag = tmp_path / "slow-commit"
+        self.fail_match = tmp_path / "fail-match"
         self.docs = self.kb / "documents"
         self.docs.mkdir(parents=True)
         self.state.mkdir()
@@ -79,6 +84,7 @@ class Box:
         monkeypatch.setenv("SHIM_FAIL_COMMIT", str(self.fail_flag))
         monkeypatch.setenv("SHIM_FAIL_ALL", str(self.fail_all_flag))
         monkeypatch.setenv("SHIM_SLOW_COMMIT", str(self.slow_flag))
+        monkeypatch.setenv("SHIM_FAIL_MATCH", str(self.fail_match))
         monkeypatch.setenv("REAL_GIT", REAL_GIT)
         for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR", "CLAUDE_CONFIG_DIR",
                      "REFLECT_SYNC_ENABLED", "REFLECT_CONFIG"):
@@ -502,26 +508,6 @@ def test_init_and_commit_existing_refuse_a_kb_the_outbox_is_not_bound_to(box, ot
     assert box.commits() == ["sync: init"]
 
 
-def test_a_retry_keeps_the_exclusions_of_the_folder_the_write_ran_in(box, monkeypatch):
-    box.enable()
-    box.init()
-    folder_a = box.tmp / "proj-a"
-    folder_a.mkdir()
-    (folder_a / ".reflect.toml").write_text('[sync]\nexclude_projects = ["secretproj"]\n')
-    box.fail_all_flag.write_text("")
-    monkeypatch.chdir(folder_a)
-    box.add("Excluded where written", project="secretproj")          # git is down: queued
-    assert status_json(box)["pending"] == 1
-    box.fail_all_flag.unlink()
-
-    monkeypatch.chdir(box.tmp)                                       # a folder with no exclusions
-    box.add("Plain note")                                            # its commit retries the queue
-
-    shared = [t for t in box.tracked() if t.endswith(".md")]
-    assert len(shared) == 1 and "plain-note" in shared[0]            # the excluded note was never committed
-    assert status_json(box)["pending"] == 0
-
-
 def test_a_stale_git_lock_does_not_queue_every_later_write(box):
     box.enable()
     box.init()
@@ -574,7 +560,7 @@ def test_a_half_written_queue_entry_is_counted_not_skipped(box):
     box.add("A note")
     report = status_json(box)
     assert report["pending"] == 1 and report["queue_corrupt"] == 1
-    assert not [p for p in pending.iterdir() if p.name.startswith(".")]   # no temp file left behind
+    assert not [p for p in pending.iterdir() if p.name.endswith(".tmp")]   # no temp file left behind
 
 
 def test_commit_existing_without_local_reuses_the_recorded_outbox(box):
@@ -621,3 +607,213 @@ def test_a_mixed_case_extension_is_committed_like_the_gate_accepts_it(box):
     assert outbox.commit_on_write(box.kb, path) == "committed"
     assert "documents/Mixed-Case.MD" in box.tracked()
     assert status_json(box)["pending"] == 0
+
+
+# ================================================================ round 3
+
+
+def within(seconds: float, fn):
+    """Run fn in a thread; (finished, result). A hang fails the test instead of the suite."""
+    box_: dict = {}
+    thread = threading.Thread(target=lambda: box_.setdefault("r", fn()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return not thread.is_alive(), box_.get("r")
+
+
+@pytest.mark.parametrize("key", ['exclude_projects = ["x"]', "enabled = true", "allow_without_gitleaks = true"])
+def test_a_project_level_sync_key_makes_every_sync_command_refuse(box, monkeypatch, key):
+    from reflect_kb import outbox
+
+    box.enable()
+    box.init()
+    box.add("Shared before")
+    calls = len(box.git_calls())
+    folder = box.tmp / "proj"
+    folder.mkdir()
+    (folder / ".reflect.toml").write_text(f"[sync]\n{key}\n")
+    monkeypatch.chdir(folder)
+    note = box.note_for("Shared before")
+    note.write_text(note.read_text().replace("Shared before", "Shared before, edited", 1))
+
+    assert outbox.commit_on_write(box.kb, note) == "refused"           # no commit, nothing queued
+    assert status_json_raw(box)["pending"] == 0
+    for args in (("init", "--local", str(box.outbox_dir)), ("init", "--commit-existing"), ("status",)):
+        result = box.sync(*args)
+        assert result.exit_code == 2, args
+        assert "project-level sync settings are not used; put them in the user config" in result.output
+    assert len(box.git_calls()) == calls and len(box.commits()) == 2
+
+
+def status_json_raw(box: Box) -> dict:
+    """status --json whatever its exit code (a refusing status still prints the report)."""
+    return json.loads(box.sync("status", "--json").output.split("project-level")[0])
+
+
+def test_sync_check_warns_about_a_project_level_sync_key_and_stays_read_only(box, monkeypatch):
+    folder = box.tmp / "proj"
+    folder.mkdir()
+    (folder / ".reflect.toml").write_text("[sync]\nexclude_projects = []\n")
+    monkeypatch.chdir(folder)
+    box.allow_no_scanner()
+    box.add("A note")
+    before = box.tree_digest()
+    result = box.sync("check")
+    assert result.exit_code == 0, result.output
+    assert "project-level sync settings are not used; put them in the user config" in result.output
+    assert box.tree_digest() == before and box.git_calls() == []
+
+
+def test_user_level_exclusions_apply_to_a_retry_from_any_folder(box, monkeypatch):
+    (box.state / "reflect.toml").write_text(
+        '[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = ["secretproj"]\n')
+    box.init()
+    box.fail_all_flag.write_text("")
+    box.add("Excluded everywhere", project="secretproj")             # git is down: queued
+    box.fail_all_flag.unlink()
+    elsewhere = box.tmp / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    box.add("Plain note")                                            # its commit retries the queue
+    shared = [t for t in box.tracked() if t.endswith(".md")]
+    assert len(shared) == 1 and "plain-note" in shared[0]
+    assert status_json(box)["pending"] == 0
+
+
+def test_a_write_from_a_folder_that_no_longer_exists_still_removes_a_held_note(box, monkeypatch):
+    from reflect_kb import outbox
+
+    box.enable()
+    box.init()
+    box.add("Shared then held")
+    note = box.note_for("Shared then held")
+    rel = f"documents/{note.name}"
+    assert rel in box.tracked()
+    gone = box.tmp / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()                                                     # the writer's folder is deleted
+    note.write_text(note.read_text().replace("category:", "visibility: local\ncategory:", 1))
+
+    assert outbox.commit_on_write(box.kb, note) == "committed"
+    assert rel not in box.tracked()
+
+
+def test_a_newer_queue_entry_survives_the_commit_of_an_older_one(box):
+    from reflect_kb import outbox
+    from reflect_kb.plugin_scripts import plugin_module
+
+    box.enable()
+    box.init()
+    box.add("Queued twice")
+    note = box.note_for("Queued twice")
+    queue = plugin_module("sync_queue")
+    queue.enqueue(note)
+    old = queue.stamp_for(note)
+    queue.enqueue(note)                                              # a newer write queued it again
+    queue.forget(note, old)                                          # the commit of the older version finishes
+    assert queue.pending() == [note]
+    queue.forget(note, queue.stamp_for(note))
+    assert queue.pending() == []
+
+    queue.enqueue(note)
+    box.slow_flag.write_text("")
+    done: dict = {}
+    thread = threading.Thread(target=lambda: done.setdefault("r", outbox.commit_on_write(box.kb, note)), daemon=True)
+    note.write_text(note.read_text() + "\nchanged so a commit is needed\n")
+    seen = len(box.git_calls())
+    thread.start()
+    assert wait_for(lambda: any(" commit " in f" {c} " for c in box.git_calls()[seen:]), 30)   # the commit is running
+    queue.enqueue(note)                                              # re-queued while it runs
+    thread.join(60)
+    assert done["r"] == "committed"
+    assert queue.pending() == [note]                                 # the newer entry was not deleted
+
+
+def test_a_pipe_or_oversized_note_cannot_hang_or_flood_status_and_commit_existing(box):
+    box.enable()
+    box.init()
+    box.add("A normal note")
+    os.mkfifo(box.docs / "pipe.md")
+    os.symlink(box.docs / "pipe.md", box.docs / "link-to-pipe.md")
+    (box.docs / "huge.md").write_bytes(b"---\ntitle: huge\n---\n" + b"x" * (2 * 1024 * 1024 + 10))
+
+    finished, result = within(30, lambda: box.sync("status", "--json"))
+    assert finished and result.exit_code == 0
+    finished, result = within(60, lambda: box.sync("init", "--commit-existing"))
+    assert finished, "commit-existing hung on a special file"
+    assert "too_large: 1" in result.output and "symlink: 1" in result.output
+    assert not [t for t in box.tracked() if "huge" in t or "pipe" in t]
+
+
+def test_one_bad_entry_does_not_starve_the_queue_behind_it(box):
+    box.enable()
+    box.init()
+    box.fail_all_flag.write_text("")
+    box.add("Poison note")                                           # oldest entry
+    box.add("Second note")
+    box.add("Third note")
+    assert status_json(box)["pending"] == 3
+    box.fail_all_flag.unlink()
+    poison = box.note_for("Poison note")
+    box.fail_match.write_text(poison.name)                           # git fails for that one note only
+
+    box.add("Trigger note")                                          # its commit retries the queue
+
+    shared = {t for t in box.tracked() if t.endswith(".md")}
+    assert len(shared) == 3 and not any("poison" in t for t in shared)   # trigger, second, third
+    assert status_json(box)["pending"] == 1                          # only the bad one is left
+    box.fail_match.write_text("")
+    box.add("Later note")                                            # the rotated entry is tried again
+    assert any("poison" in t for t in box.tracked()) and status_json(box)["pending"] == 0
+
+
+def test_a_user_config_error_stops_the_whole_run_and_touches_nothing(box):
+    box.enable()
+    box.init()
+    box.add("Fine note")
+    (box.state / "reflect.toml").write_text(
+        '[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = "not a list"\n')
+    commits = box.commits()
+    box.add("Written under a broken config")
+    assert box.commits() == commits                                  # nothing committed, nothing removed
+    assert status_json(box)["pending"] == 1                          # the new note waits for the config fix
+
+
+def test_commit_existing_removes_what_was_deleted_locally_after_a_complete_walk(box):
+    box.enable()
+    box.init()
+    box.add("Stays")
+    box.add("Goes away")
+    gone = box.note_for("Goes away")
+    rel = f"documents/{gone.name}"
+    assert rel in box.tracked()
+    gone.unlink()
+    gone.with_name(gone.stem + ".entities.yaml").unlink(missing_ok=True)
+    assert status_json(box)["stale"] == 1
+
+    result = box.sync("init", "--commit-existing")
+
+    assert result.exit_code == 0, result.output
+    assert "removed: 1" in result.output
+    assert rel not in box.tracked() and any("stays" in t for t in box.tracked())
+    assert status_json(box)["stale"] == 0 and status_json(box)["held"]["total"] == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_commit_existing_removes_nothing_after_a_partial_walk(box):
+    box.enable()
+    box.init()
+    box.add("Goes away")
+    gone = box.note_for("Goes away")
+    rel = f"documents/{gone.name}"
+    gone.unlink()
+    locked = box.docs / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        result = box.sync("init", "--commit-existing")
+    finally:
+        locked.chmod(0o755)
+    assert result.exit_code == 1 and "removed: 0" in result.output
+    assert rel in box.tracked()                                      # the walk was incomplete: nothing removed
