@@ -25,9 +25,32 @@ versioning.
   `exclude_projects` entry name it by position, never by value, and a bad config
   file is named by its layer, never by its path, so `sync check` output stays
   counts only. Refs #88.
+- `kb_import` now runs `reflect reindex`; it called a command that does not
+  exist.
 
 ### Added
 
+- Stable note ids and note lifecycle, in the notes (refs #80, fixes #19):
+  - `uid` (ULID) in frontmatter on every write path: `reflect add`, drain, the
+    mini and permission hooks, fleet import. `id` and `name` are kept. New notes
+    are named `<slug>-<uid8>.md` (uid8 = last 8 characters of the ULID,
+    lowercase); old names never change.
+  - Edits rewrite the same file. An edit never revives a retired note
+    (`reflect add --restore` is the explicit way).
+  - Retire and supersede are written into the note as tombstones
+    (`status: retired|superseded`, `superseded_by: <uid>`). No file is deleted.
+    Recall skips `retired` as well as `superseded`.
+  - `reflect.db` lifecycle is rebuilt from the notes (`note_lifecycle.py
+    rebuild`), forward only, so a retirement that exists only in the DB is never
+    undone. It runs after `kb_import` restores a DB, and on demand.
+  - `reflect migrate-ids --kb <dir> [--apply]`: one-time migration, dry run by
+    default. It adds a `uid` line to notes that lack one and changes nothing else:
+    it never folds, supersedes, retires, renames or deletes a note. Refuses the
+    live KB without `--i-have-a-backup`, dry run included.
+  - `reflect add --porcelain` also prints one JSON line (`uid`, `path`) on
+    stdout for the stored note, for scripts.
+  - Notes' text changes (uid line, tombstones), so the graph index keeps the old
+    text until `reflect reindex --force`.
 - `reflect sync check` and the outbound gate (`reflect_kb.outbound`): a read-only
   report of what would leave the machine and what is held back, with counts only.
   Nothing is synced yet. Hard holds: secrets, `<private>` spans, `visibility`
