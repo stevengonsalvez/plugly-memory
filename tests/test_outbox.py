@@ -1,0 +1,393 @@
+"""Outbox: shared copies of notes in a local git repo, committed on every write (slice 3a).
+
+Every test runs on a throwaway KB, state dir and HOME under tmp_path. A fake `git` first on PATH
+logs every call, so a test can prove which git commands ran (or that none did).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from reflect_kb import okf
+from reflect_kb.cli import learnings_cli
+from reflect_kb.cli.learnings_cli import cli
+from reflect_kb.fleet import importer as importer_mod
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO / "plugin" / "scripts"
+FIXTURES = Path(__file__).parent / "fixtures" / "fleet"
+REAL_GIT = shutil.which("git")
+NETWORK_GIT = {"push", "fetch", "pull", "clone", "remote", "ls-remote", "submodule", "fetch-pack"}
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake git and engine are sh scripts")
+
+GIT_SHIM = """#!/bin/sh
+echo "$*" >> "$SHIM_LOG"
+if [ -e "$SHIM_FAIL_COMMIT" ]; then
+  case " $* " in *" commit "*) echo "fatal: simulated failure" >&2; exit 1;; esac
+fi
+exec "$REAL_GIT" "$@"
+"""
+ENGINE_SHIM = """#!/bin/sh
+echo "reflect $*" >> "$SHIM_LOG"
+exec "{py}" -c "from reflect_kb.cli.learnings_cli import cli; cli()" "$@"
+"""
+
+
+class Box:
+    def __init__(self, tmp_path: Path, monkeypatch):
+        self.tmp = tmp_path
+        self.kb = tmp_path / "kb"
+        self.state = tmp_path / "state"
+        self.git_log = tmp_path / "git.log"
+        self.fail_flag = tmp_path / "fail-commit"
+        self.docs = self.kb / "documents"
+        self.docs.mkdir(parents=True)
+        self.state.mkdir()
+        home = tmp_path / "home"
+        home.mkdir()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name, text in (("git", GIT_SHIM), ("reflect", ENGINE_SHIM.format(py=sys.executable))):
+            (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")  # no gitleaks: built-in patterns only
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(REPO / "src"), str(SCRIPTS)]))
+        monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(self.kb))
+        monkeypatch.setenv("REFLECT_STATE_DIR", str(self.state))
+        monkeypatch.setenv("SHIM_LOG", str(self.git_log))
+        monkeypatch.setenv("SHIM_FAIL_COMMIT", str(self.fail_flag))
+        monkeypatch.setenv("REAL_GIT", REAL_GIT)
+        for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR", "CLAUDE_CONFIG_DIR",
+                     "REFLECT_SYNC_ENABLED", "REFLECT_CONFIG"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(learnings_cli, "DEFAULT_REPO_PATH", home / ".learnings")
+        monkeypatch.setattr(learnings_cli, "_sync_qmd", lambda: None)
+        monkeypatch.chdir(tmp_path)
+
+        class Engine:
+            def insert_document(self, content, entities_formatted=None):
+                pass
+
+        monkeypatch.setattr(learnings_cli, "_get_graph_engine", lambda: Engine())
+
+    # -- config and cli
+    def enable(self) -> None:
+        (self.state / "reflect.toml").write_text("[sync]\nenabled = true\nallow_without_gitleaks = true\n")
+
+    def allow_no_scanner(self) -> None:
+        (self.state / "reflect.toml").write_text("[sync]\nallow_without_gitleaks = true\n")
+
+    def sync(self, *args: str):
+        return CliRunner().invoke(cli, ["sync", *args])
+
+    def init(self, *extra: str):
+        result = self.sync("init", "--local", str(self.outbox_dir), *extra)
+        assert result.exit_code == 0, result.output
+        return result
+
+    @property
+    def outbox_dir(self) -> Path:
+        return self.state / "sync" / "outbox"
+
+    @property
+    def host_id(self) -> str:
+        return (self.state / "sync" / "host-id").read_text().strip()
+
+    # -- notes
+    def add(self, title: str, body: str = "body", name: str | None = None, **extra) -> Path:
+        fm = {"title": title, "category": "patterns", "key_insight": "k", **extra}
+        src = self.tmp / (name or f"src-{len(list(self.tmp.glob('src-*.md')))}.md")
+        src.write_text("---\n" + yaml.safe_dump(fm, sort_keys=False) + "---\n\n" + body + "\n")
+        result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+        assert result.exit_code == 0, result.output
+        return src
+
+    def notes(self) -> list[Path]:
+        return sorted(self.docs.glob("*.md"))
+
+    def note_for(self, title: str) -> Path:
+        (found,) = [p for p in self.notes() if okf.parse_note(p.read_text())[0].get("title") == title]
+        return found
+
+    # -- git facts
+    def git(self, *args: str) -> str:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        return subprocess.run([REAL_GIT, "-C", str(self.outbox_dir), *args], capture_output=True, text=True,
+                              check=True, env=env).stdout
+
+    def commits(self) -> list[str]:
+        return self.git("log", "--format=%s", self.branch).splitlines()[::-1]
+
+    @property
+    def branch(self) -> str:
+        return f"host/{self.host_id}"
+
+    def tracked(self) -> list[str]:
+        return self.git("ls-tree", "-r", "--name-only", self.branch).splitlines()
+
+    def shown(self, rel: str) -> str:
+        return self.git("show", f"{self.branch}:{rel}")
+
+    def git_calls(self) -> list[str]:
+        return self.git_log.read_text().splitlines() if self.git_log.exists() else []
+
+    def tree_digest(self) -> dict[str, str]:
+        return {str(p.relative_to(self.kb)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(self.kb.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch) -> Box:
+    return Box(tmp_path, monkeypatch)
+
+
+def only_local_git(calls: list[str]) -> None:
+    for call in calls:
+        assert not (set(call.split()) & NETWORK_GIT), call
+
+
+# ---------------------------------------------------------------- sync off
+
+
+def test_sync_off_starts_no_git_on_any_write_path(box, monkeypatch):
+    box.add("First note")
+    src = box.add("Second note")
+    importer_mod.ingest(FIXTURES, ["patterns", "discoveries", "corrections"])
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import note_lifecycle
+
+    note_lifecycle.tombstone(box.note_for("First note"), "retired")
+    box.add("Second note", body="edited", uid=okf.parse_note(box.note_for("Second note").read_text())[0]["uid"])
+    assert box.sync("status").exit_code == 0
+    assert box.sync("commit", str(box.note_for("Second note"))).exit_code == 0
+    assert src.exists() and len(box.notes()) > 2
+    assert box.git_calls() == []                      # no git, and no engine process either
+    assert not (box.state / "sync").exists()          # and no state written for sync
+
+
+def test_a_project_config_file_cannot_switch_sync_on(box):
+    box.allow_no_scanner()
+    box.init()                                         # an explicit command may run with sync off
+    calls = len(box.git_calls())
+    (box.tmp / ".reflect.toml").write_text("[sync]\nenabled = true\n")
+    box.add("A note")
+    assert len(box.git_calls()) == calls and box.commits() == ["sync: init"]
+
+
+def test_enabled_but_not_initialised_starts_no_git(box):
+    box.enable()
+    box.add("A note")
+    assert box.git_calls() == []
+
+
+# ---------------------------------------------------------------- init and the outbox repo
+
+
+def test_outbox_and_state_folders_are_private_0700(box):
+    box.enable()
+    box.init()
+    for folder in (box.outbox_dir, box.state / "sync"):
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700, folder
+    assert stat.S_IMODE((box.state / "sync" / "host-id").stat().st_mode) == 0o600
+
+
+def test_outbox_refuses_to_live_inside_the_kb_and_never_is_the_kb(box):
+    box.enable()
+    for target in (box.kb, box.kb / "inside", box.docs):
+        result = box.sync("init", "--local", str(target))
+        assert result.exit_code == 2, target
+    assert not (box.kb / "inside").exists() and not (box.kb / ".git").exists()
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/kb.git", "ssh://git@example.com/kb.git", "git@example.com:kb.git",
+    "file:///tmp/somewhere", "git://example.com/kb.git",
+])
+def test_init_refuses_any_remote_url_and_starts_no_git(box, url):
+    box.enable()
+    result = box.sync("init", "--local", url)
+    assert result.exit_code == 2
+    assert "slice 4" in result.output
+    assert box.git_calls() == [] and not (box.state / "sync").exists()
+
+
+def test_host_id_is_generated_once_and_stays_across_runs(box):
+    box.enable()
+    box.init()
+    first = box.host_id
+    assert re.fullmatch(r"[0-9a-f]{16}", first)
+    box.init()                                         # a second run
+    box.add("A note")
+    assert box.host_id == first
+    assert box.commits()[0] == "sync: init" and box.branch == f"host/{first}"
+    out = subprocess.run([sys.executable, "-c",
+                          "from reflect_kb import outbox; print(outbox.host_id())"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == first                                # a new process reads the same id
+
+
+# ---------------------------------------------------------------- commit on write
+
+
+def test_allowed_note_is_committed_with_the_shared_text_only(box, tmp_path):
+    box.enable()
+    box.init()
+    home = Path(os.environ["HOME"])
+    box.add("Shared note", body="Public part. <private>hidden-words</private> Tail.",
+            source_path=str(home / "work" / "app" / "x.py"), session_id="sess-123", project="app")
+    local = box.note_for("Shared note")
+    rel = f"documents/{local.name}"
+
+    shared = box.shown(rel)
+    assert "hidden-words" not in shared and "Public part." in shared
+    assert str(home) not in shared and "sess-123" not in shared
+    assert "hidden-words" in local.read_text()         # the local note keeps its own text
+    assert box.tracked() == [".gitignore", rel]
+    assert box.commits() == ["sync: init", f"sync: add {rel}"]
+    assert (box.outbox_dir / rel).read_text() == shared
+
+
+def test_note_and_its_sidecar_go_in_one_commit(box, tmp_path):
+    box.enable()
+    box.init()
+    sidecar = tmp_path / "s.entities.yaml"
+    sidecar.write_text(yaml.safe_dump({"entities": [{"name": "Redis", "type": "tool", "description": "cache"}]}))
+    src = tmp_path / "n.md"
+    src.write_text("---\ntitle: With sidecar\ncategory: patterns\nkey_insight: k\n---\n\nbody\n")
+    assert CliRunner().invoke(cli, ["add", str(src), "--force", "--entities", str(sidecar)]).exit_code == 0
+
+    note = box.note_for("With sidecar")
+    assert sorted(box.tracked()) == sorted([".gitignore", f"documents/{note.name}", f"documents/{note.stem}.entities.yaml"])
+    assert len(box.commits()) == 2
+
+
+def test_held_note_is_never_in_the_outbox(box):
+    box.enable()
+    box.init()
+    box.add("Keep local", visibility="local")
+    box.add("Has a key", body="token ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8")
+
+    assert box.tracked() == [".gitignore"]
+    assert box.commits() == ["sync: init"]
+    assert not list((box.outbox_dir / "documents").glob("*")) if (box.outbox_dir / "documents").exists() else True
+    status = json.loads(box.sync("status", "--json").output)
+    assert status["held"]["total"] == 2 and status["held"]["by_reason"]["visibility_local"] == 1
+
+
+def test_a_note_held_after_it_was_shared_is_removed_in_a_commit_and_the_reason_stays_local(box):
+    box.enable()
+    box.init()
+    box.add("Was shared", body="v1")
+    note = box.note_for("Was shared")
+    uid = okf.parse_note(note.read_text())[0]["uid"]
+    rel = f"documents/{note.name}"
+    assert rel in box.tracked()
+
+    box.add("Was shared", body="v2", uid=uid, visibility="local")
+
+    assert box.tracked() == [".gitignore"] and not (box.outbox_dir / rel).exists()
+    assert box.commits() == ["sync: init", f"sync: add {rel}", f"sync: remove {rel}"]
+    messages = box.git("log", "--format=%B", box.branch)
+    assert "visibility" not in messages and "local" not in messages
+    assert json.loads(box.sync("status", "--json").output)["held"]["by_reason"] == {"visibility_local": 1}
+
+
+def test_a_tombstone_commits_as_an_ordinary_edit(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Soon retired")
+    note = box.note_for("Soon retired")
+    rel = f"documents/{note.name}"
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import note_lifecycle
+
+    assert note_lifecycle.tombstone(note, "retired") is True
+
+    assert box.commits() == ["sync: init", f"sync: add {rel}", f"sync: edit {rel}"]
+    assert "status: retired" in box.shown(rel)
+    assert only_local_git(box.git_calls()) is None
+
+
+def test_fleet_import_commits_every_imported_note(box):
+    box.enable()
+    box.init()
+    result = importer_mod.ingest(FIXTURES, ["patterns", "discoveries", "corrections"])
+    assert result.imported > 0
+    assert len(box.tracked()) == 1 + result.imported
+    assert len(box.commits()) == 1 + result.imported   # one commit per write
+
+
+def test_a_failed_commit_never_blocks_the_write_and_is_retried(box):
+    box.enable()
+    box.init()
+    box.fail_flag.write_text("")
+    box.add("Written while git fails")                 # exit 0 is asserted inside add()
+    first = box.note_for("Written while git fails")
+    assert first.exists()
+    assert box.commits() == ["sync: init"]
+    assert json.loads(box.sync("status", "--json").output)["pending"] == 1
+
+    box.fail_flag.unlink()
+    box.add("Written once git works")
+
+    rels = {f"documents/{first.name}", f"documents/{box.note_for('Written once git works').name}"}
+    assert {t for t in box.tracked() if t.endswith(".md")} == rels
+    assert len(box.commits()) == 3                     # init plus one commit per note (with its sidecar)
+    assert json.loads(box.sync("status", "--json").output)["pending"] == 0
+
+
+def test_local_note_bytes_are_unchanged_by_every_sync_step(box):
+    box.add("Old one", body="Has <private>p</private> text", visibility="local")
+    box.add("Old two", body="Has <private>q</private> text")
+    before = box.tree_digest()
+    box.enable()
+    box.init("--commit-existing")
+    box.add("New three", body="Has <private>r</private> text")
+    box.sync("status")
+    after = box.tree_digest()
+    assert {k: v for k, v in after.items() if k in before} == before
+    assert all(k.startswith("documents/new-three-") for k in set(after) - set(before))   # only the new note's files
+
+
+def test_commit_existing_reports_counts_only_and_commits_each_allowed_note(box):
+    box.add("Secret title one", visibility="local")
+    box.add("Shared title two")
+    box.add("Shared title three")
+    box.enable()
+    result = box.init("--commit-existing")
+    assert "committed: 2" in result.output and "visibility_local: 1" in result.output
+    assert "Secret title" not in result.output and "Shared title" not in result.output
+    assert len(box.commits()) == 3
+    shown = box.sync("status").output
+    assert "Secret title" not in shown and "documents/" not in shown
+
+
+def test_git_is_only_ever_asked_for_local_work(box):
+    box.enable()
+    box.init("--commit-existing")
+    box.add("One")
+    box.add("Two", visibility="local")
+    assert box.git_calls() and only_local_git(box.git_calls()) is None
+
+
+def test_the_git_runner_refuses_network_commands(box):
+    from reflect_kb import outbox
+
+    for sub in sorted(NETWORK_GIT):
+        with pytest.raises(outbox.OutboxError):
+            outbox.git(box.tmp, sub)
+    assert box.git_calls() == []
