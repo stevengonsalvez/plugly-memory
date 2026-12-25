@@ -128,12 +128,53 @@ def test_codex3_1_an_engine_without_porcelain_stops_the_run_and_leaves_the_queue
     log = _run(state, claude, _big_transcript(tmp_path / "w.jsonl"),
                REFLECT_DRAIN_REFLECT_BIN=_engine(tmp_path, porcelain=False))
 
-    assert "ENGINE TOO OLD" in log and "uv tool upgrade plugly-memory" in log
+    assert "INSTALL FAULT" in log and "engine too old" in log and "uv tool upgrade plugly-memory" in log
     assert not called.exists()                                        # no model call
     assert (state / "pending_reflections.jsonl").read_text().strip()   # still queued
     assert not (state / "retry-count.jsonl").exists() or not (state / "retry-count.jsonl").read_text().strip()
     poison = state / "poison-reflections.jsonl"
     assert not poison.exists() or not poison.read_text().strip()       # nothing quarantined
+
+
+
+def _replay_env(tmp_path: Path) -> dict:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    return {"HOME": str(home), "REFLECT_DRAIN_CASCADE": "1", "REFLECT_DRAIN_CWD": str(tmp_path)}
+
+
+def test_codex4_1_a_transcript_queued_on_an_old_engine_is_captured_after_the_upgrade(tmp_path):
+    state = tmp_path / "state"
+    called = tmp_path / "claude-called"
+    claude = _stub_claude(tmp_path)
+    claude.write_text(claude.read_text().replace("cat <<", f"touch {called}\ncat <<", 1))
+    transcript = _big_transcript(tmp_path / "w.jsonl")
+    env = _replay_env(tmp_path)
+
+    _run(state, claude, transcript, REFLECT_DRAIN_REFLECT_BIN=_engine(tmp_path, porcelain=False), **env)
+    assert not called.exists()
+    assert (state / "pending_reflections.jsonl").read_text().strip()      # still queued after the old engine
+
+    log = _run(state, claude, transcript, **env)                          # upgraded engine, same queue
+
+    assert called.exists(), "the replay after the upgrade never reached the model:\n" + log
+    assert "dup-chunk-hash" not in log
+
+
+def test_codex4_3_a_kb_folder_mismatch_stops_the_run_with_the_queue_intact(tmp_path):
+    state = tmp_path / "state"
+    called = tmp_path / "claude-called"
+    claude = _stub_claude(tmp_path)
+    claude.write_text(claude.read_text().replace("cat <<", f"touch {called}\ncat <<", 1))
+    env = _replay_env(tmp_path)
+
+    log = _run(state, claude, _big_transcript(tmp_path / "w.jsonl"),
+               GLOBAL_LEARNINGS_PATH=tmp_path / "engine-kb", REFLECT_LEARNINGS_DIR=tmp_path / "plugin-kb" / "documents",
+               **env)
+
+    assert "INSTALL FAULT" in log and str(tmp_path / "plugin-kb" / "documents") in log
+    assert not called.exists()
+    assert (state / "pending_reflections.jsonl").read_text().strip()
 
 
 if __name__ == "__main__":

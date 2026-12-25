@@ -1804,3 +1804,50 @@ def test_codex3_6_porcelain_never_reports_a_uid_the_stored_note_does_not_carry(k
         stored = _fm(by_title[title]).get("uid")
         assert all(r["uid"] == stored for r in reported), (title, reported, stored)
     assert [line for line in fine.stdout.splitlines() if line.startswith("{")]      # a good note is reported
+
+
+# ── codex round 4 ───────────────────────────────────────────────────────────
+
+
+def test_codex4_2_an_overwrite_that_would_erase_the_notes_uid_is_refused(kb, tmp_path):
+    docs = kb / "documents"
+    dest = docs / "kept-note.md"
+    dest.write_text(okf.normalize_note(_note("Kept", "old body", uid=_UID_A, id="lrn-kept-1"),
+                                       actor="t/1", now="2026-01-01T00:00:00Z"))
+    before = dest.read_bytes()
+    src = tmp_path / "incoming.md"
+    src.write_text("---\nid: lrn-kept-1\ntitle: Kept\ncategory: patterns\nkey_insight: >\n  long\n  text\n---\n\nnew body\n")
+
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+
+    assert result.exit_code == 2, result.output
+    assert dest.read_bytes() == before                  # the permanent uid is still there
+    assert _UID_A in dest.read_text()
+
+
+def test_codex4_4_a_note_that_lost_its_content_hash_is_not_bumped_for_other_text(kb, tmp_path, monkeypatch):
+    src = _one_doc_source(tmp_path)
+    importer_mod.ingest(src, ["discoveries"])
+    (note,) = _files(kb)
+    other = tmp_path / "other.md"
+    other.write_text(_note("Another note", "another body"))          # no content_hash at all
+    before = other.read_bytes()
+    real_lock = note_identity.kb_write_lock
+    swapped = {"done": False}
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def lock_after_someone_swaps_the_note(folder, wait):
+        if not swapped["done"]:
+            swapped["done"] = True
+            os.replace(other, note)           # between the index lookup and the bump's read
+        with real_lock(folder, wait):
+            yield
+
+    monkeypatch.setattr(note_identity, "kb_write_lock", lock_after_someone_swaps_the_note)
+    again = importer_mod.ingest(src, ["discoveries"])
+    monkeypatch.setattr(note_identity, "kb_write_lock", real_lock)
+
+    assert note.read_bytes() == before                                  # not bumped for our text
+    assert again.errors == 0 and again.imported == 1 and len(_files(kb)) == 2

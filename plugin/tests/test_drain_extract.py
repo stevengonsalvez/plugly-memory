@@ -363,3 +363,54 @@ def test_codex3_7_a_reported_path_outside_the_kb_is_not_accepted(tmp_path):
     outside.write_text(f"---\nuid: {_U1}\n---\n\nb\n")
 
     assert drain_extract._reported_note(json.dumps({"uid": _U1, "path": str(outside)}) + "\n") == ("", "")
+
+
+# ---- codex round 4 ---------------------------------------------------------
+
+
+def test_codex4_3_a_kb_folder_the_drain_and_the_engine_disagree_on_stops_the_run_before_any_model_call(
+        tmp_path, monkeypatch):
+    called = tmp_path / "claude-called"
+    claude = _stub(tmp_path / "claude", f"touch {called}\nexit 1\n")
+    elsewhere = tmp_path / "elsewhere" / "documents"
+    monkeypatch.setenv("REFLECT_LEARNINGS_DIR", str(elsewhere))      # the plugin looks here, the engine writes under tmp_path
+    slice_f = tmp_path / "slice.txt"
+    slice_f.write_text("# slice\nuser: x\n")
+
+    with pytest.raises(drain_extract.KbMismatch) as err:
+        drain_extract.run(slice_path=str(slice_f), transcript="/t.jsonl", session_id="s1", model="sonnet",
+                          timeout=30, claude_bin=claude, reflect_bin=_reflect_stub(tmp_path, tmp_path / "l"),
+                          cwd=str(tmp_path))
+
+    assert str(elsewhere) in str(err.value) and str(tmp_path / "documents") in str(err.value)
+    assert not called.exists()
+
+
+def test_codex4_5_a_probe_that_times_out_is_retryable_and_a_missing_binary_says_so(tmp_path, monkeypatch, capsys):
+    slow = _stub(tmp_path / "slow", "sleep 5\n")
+
+    with pytest.raises(drain_extract.EngineProbeTimeout) as slow_err:
+        drain_extract.check_engine(slow, timeout=0.3)
+    with pytest.raises(drain_extract.EngineMissing) as gone_err:
+        drain_extract.check_engine(str(tmp_path / "no-such-engine"))
+
+    assert not isinstance(slow_err.value, drain_extract.InstallFault)           # retried, not an install fault
+    assert isinstance(gone_err.value, drain_extract.InstallFault) and "not found" in str(gone_err.value)
+    assert not isinstance(slow_err.value, drain_extract.EngineTooOld)
+    assert not isinstance(gone_err.value, drain_extract.EngineTooOld)
+
+    slice_f = tmp_path / "slice.txt"
+    slice_f.write_text("# slice\n")
+    monkeypatch.setattr(drain_extract, "_PROBE_TIMEOUT", 0.3)
+    monkeypatch.setattr(sys, "argv", ["drain_extract.py", "--slice", str(slice_f), "--reflect-bin", slow,
+                                      "--claude-bin", "claude", "--cwd", str(tmp_path)])
+    assert drain_extract.main() == 1
+    assert json.loads(capsys.readouterr().out).get("install_fault") is False
+
+
+def test_codex4_6_the_reported_note_is_the_resolved_file_not_a_link_to_it(tmp_path):
+    real = _stored(tmp_path, "real.md", _U1)
+    link = real.parent / "link.md"
+    link.symlink_to(real)
+
+    assert drain_extract._reported_note(json.dumps({"uid": _U1, "path": str(link)}) + "\n") == (_U1, str(real.resolve()))
