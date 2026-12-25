@@ -10,6 +10,10 @@ versioning.
 
 - Sync slice 3a (#79): an outbox of shared copies and commit on write. `reflect sync init --local <dir>` makes a private (0700) local git repo, outside the KB, with one stable host id per machine; `reflect sync status` shows counts only. With `sync.enabled = true` (off by default, user-level config only) every note write (`reflect add`, drain, fleet import, retire and supersede) gates the note and commits its shared copy to `host/<id>`; a held note's earlier copy is removed in a commit; a failed commit is queued and retried and never blocks the write. No network code path: a URL is refused. The outbox is bound to its KB, a failed removal is finished by the retry, the sync policy is stored with the outbox when it is created and read by every commit path (`sync policy --refresh` updates it and reconciles; a project-level `sync.*` key or a set `REFLECT_SYNC_EXCLUDE_PROJECTS` makes the commit paths refuse, and `sync status` shows the refusal), a refused edit suspends its queue entry, a queue entry is cleared only if nobody queued the note again, status and commit-existing never open a pipe, a link or an oversized file, one bad queue entry does not starve the rest, `--commit-existing` removes notes deleted locally, retire and supersede never run git under the notes lock, and `sync status` reports stale notes (`migrate-ids`, hand edits). Merge driver, `sync now` and reindex are slice 3b.
 
+### Added
+
+- Sync slice 3b part 1 (#79, fixes #93): the three writer races of #93 are closed (a refusal that needs no lock is decided before it; eligibility and the stamp are read together and checked again before anything is published; a refresh resolves the user config under the lock it stores under), and the outbox gets a frontmatter-aware git merge driver (per-key frontmatter merge, later `updated` wins and the loser goes to `conflicts/<uid>.yaml`, git text merge for bodies, the same result on every machine, never a conflict marker). `sync now`, reindex and recall labels follow in part 2.
+
 ## [6.2.0] - 2026-12-25
 
 ### Upgrade notes
