@@ -313,7 +313,7 @@ Notes for each:
 
 ## What leaves the machine
 
-Nothing is synced yet. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note. A sync step must commit the gate's text only, never the local file.
+Nothing is synced yet: nothing leaves the machine. The one consumer of the gate so far is the local **outbox** (`plugly-memory sync init`): a private git repo outside the KB that holds the gate's shared copies and commits them on every note write when `sync.enabled` is on. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note. A sync step must commit the gate's text only, never the local file.
 
 The KB remote is meant to be your own private repository, so the gate separates what it guarantees from what it only tries:
 

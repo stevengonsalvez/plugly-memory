@@ -4,6 +4,12 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
+## [Unreleased]
+
+### Added
+
+- Sync slice 3a (#79): an outbox of shared copies and commit on write. `reflect sync init --local <dir>` makes a private (0700) local git repo, outside the KB, with one stable host id per machine; `reflect sync status` shows counts only. With `sync.enabled = true` (off by default, user-level config only) every note write (`reflect add`, drain, fleet import, retire and supersede) gates the note and commits its shared copy to `host/<id>`; a held note's earlier copy is removed in a commit; a failed commit is queued and retried and never blocks the write. No network code path: a URL is refused. Merge driver, `sync now` and reindex are slice 3b.
+
 ## [6.2.0] - 2026-12-25
 
 ### Upgrade notes

@@ -21,7 +21,7 @@ There is exactly one console script, `plugly-memory` (`plugly-memory = "reflect_
 | [Read](#read-commands) | `search`, `stats`, `critical-patterns` | `search` only |
 | [Recall helpers](#recall-helpers) | `rerank`, `embed` | `embed` (hard), `rerank` (degrades) |
 | [Observe](#observe-commands) | `metrics stats`, `errors count/ack/append`, `timeline` | no |
-| [Sharing](#sync-commands) | `sync check` | no |
+| [Sharing](#sync-commands) | `sync check`, `sync init`, `sync status` | no |
 | [Integrations](#integration-commands) | `serve`, `fleet ingest/status`, `issues run/ledger/queue` | no |
 
 :::note[Slim build vs `[graph]`]
@@ -358,6 +358,27 @@ Exit codes: **0** done, **1** done but at least one file hit an unexpected error
 
 ```bash
 plugly-memory sync check --kb ./copy-of-kb --json
+```
+
+### `plugly-memory sync init`
+
+Creates this machine's **outbox**: a private (mode 0700) local git repo of *shared copies* of notes, in its own folder (default `<state dir>/sync/outbox`), never the KB. The first branch is `host/<id>`, where `<id>` is one random id per machine, generated once and kept in the state dir (`<state dir>/sync/host-id`). A shared copy is the outbound gate's text (private spans removed, ids hashed, paths relative); it is never written back over a local note. **No network**: a URL (`https://`, `ssh://`, `git@host:path`, `file://`) exits 2 with "remote sync arrives in slice 4". The folder may not be the KB, inside it, or hold it, and an existing folder must be empty or already this machine's outbox.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--local DIR` | `<state dir>/sync/outbox` | Folder for the outbox repo. |
+| `--kb DIR` | the live KB | KB home, the directory that holds `documents/`. |
+| `--commit-existing` | off | Gate every note already in the KB and commit each shared copy (one commit per note). Prints counts only: notes, committed, held back, and held by reason. Run it again to catch up notes written while sync was off. |
+
+Init works with `sync.enabled` off. Commit on write needs `sync.enabled = true` in a user-level `reflect.toml` (see [`[sync]`](/plugly-memory/reference/configuration/#sync)). Then, after each note write (`reflect add`, the drain, fleet import, retire and supersede), the note is gated; an allowed note and its sidecar are committed together as `sync: add|edit <path>`; a held note whose earlier copy is in the outbox is removed in a commit `sync: remove <path>`, and the reason stays local. A tombstone is an ordinary edit. Git history keeps what was already committed: removal stops sharing, it does not scrub. A failed commit never blocks or undoes the write: the note is queued and the next successful commit retries it. `migrate-ids` edits are not committed on write: run `sync init --commit-existing` after it. With sync off, no write path starts a git process.
+
+### `plugly-memory sync status`
+
+Counts only, no titles, paths or project names. Read-only: it creates nothing and starts no git process. `--json` prints `enabled`, `initialised`, `shared` (`notes`, `sidecars`), `held` (`total`, `by_reason`), `pending` (writes still queued for a commit), `commits` and `last_commit`.
+
+```bash
+plugly-memory sync init --local ~/.reflect/sync/outbox --commit-existing
+plugly-memory sync status --json
 ```
 
 ## Environment variables

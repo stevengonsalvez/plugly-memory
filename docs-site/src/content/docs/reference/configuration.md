@@ -163,6 +163,7 @@ Calibrated per-arm out-of-domain floors (`plugly-memory calibrate-thresholds`). 
 
 | Key | Type | Default | Status | Effect |
 |---|---|---|---|---|
+| `enabled` | bool | `false` | live | Commit every note write to the local sync outbox (`reflect sync init` first). Off by default: with it off no write path starts git or writes sync state. **Read from user-level layers and `REFLECT_SYNC_ENABLED` only**: a `./.reflect.toml` value is ignored, and a config that cannot be read counts as off. Nothing leaves the machine: there is no network code path. |
 | `exclude_projects` | list of string | `[]` | live | Projects whose notes the outbound gate holds back (`plugly-memory sync check`). Matches, case-insensitively, a note's `project` or `project_id` (string, list or path), or any folder under `documents/` on its path. The union of every layer: a project layer cannot remove a user entry. A non-list value or an unparseable layer stops `sync check`. Env `REFLECT_SYNC_EXCLUDE_PROJECTS` adds to it. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine). |
 | `allow_without_gitleaks` | bool | `false` | live | Without `gitleaks` on `PATH` the gate holds every note (`no_scanner`). `true` accepts the built-in secret patterns alone. **Read from user-level layers only** (`$REFLECT_CONFIG`, `$REFLECT_STATE_DIR/reflect.toml`, `~/.reflect/reflect.toml`; the highest one that sets it wins). A `./.reflect.toml` value is ignored and `sync check` prints a warning, because that file belongs to whatever folder the command runs in. |
 
@@ -201,6 +202,7 @@ Plugin-side only. These overwrite the matching `reflect.toml` key after all file
 | `REFLECT_PROVIDERS` | comma list | `discovery.enabled_providers` |
 | `REFLECT_STALENESS_DAYS` | int | `discovery.staleness_days` (reserved) |
 | `REFLECT_LOG_LEVEL` | string | `telemetry.log_level` (reserved) |
+| `REFLECT_SYNC_ENABLED` | truthy | overrides `sync.enabled` (`1`, `true`, `yes`, `on` turn it on; any other non-empty value turns it off) |
 | `REFLECT_SYNC_EXCLUDE_PROJECTS` | list | adds to `sync.exclude_projects`; split on commas, semicolons and line breaks, by one rule shared by the plugin cascade and the outbound gate (every other list variable splits on commas only) |
 | `REFLECT_RETENTION_DAYS` | int | `policies.retention_days` (reserved) |
 | `REFLECT_AUTO_APPROVE` | float | `policies.auto_approve_threshold` (reserved) |
