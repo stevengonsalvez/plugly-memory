@@ -115,10 +115,13 @@ def _write_marker(note: Path, stamp: str, suspended: bool) -> None:
             os.unlink(tmp)
 
 
-def enqueue(note: Path) -> None:
-    """Remember that this note still has to be committed (idempotent; a new stamp each time, armed)."""
+def enqueue(note: Path, keep_suspended: bool = False) -> None:
+    """Remember that this note still has to be committed (idempotent; a new stamp each time, armed).
+    keep_suspended: a retry of a failed step must not arm a marker a refusal has suspended."""
     note = Path(os.path.abspath(note))
     with _QueueLock():
+        if keep_suspended and _read_marker(_marker(note))[2]:
+            return
         _write_marker(note, uuid.uuid4().hex, False)
 
 

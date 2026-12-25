@@ -213,6 +213,8 @@ def sync_status(as_json: bool):
     if report["stale"]:
         click.echo(f"stale: {report['stale']} notes changed since they were last committed "
                    "(run sync init --commit-existing)")
+    if report["merge_stuck"]:
+        click.echo("merge_stuck: a failed merge could not be cleaned up (a git lock?); no merge runs until it is")
     if report["stale_lock"]:
         click.echo("stale_lock: a git lock older than the git timeout is waiting to be cleared by the next write")
     click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")

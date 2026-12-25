@@ -64,8 +64,19 @@ def _dump(data: Any) -> str:
                      default_flow_style=False, width=1_000_000)
 
 
+def _typed(value: Any) -> Any:
+    """A plain timestamp and a quoted string with the same text are different values."""
+    if isinstance(value, _Timestamp):
+        return ["\0timestamp", str(value)]
+    if isinstance(value, dict):
+        return {k: _typed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    return value
+
+
 def _canon(value: Any) -> str:
-    return "\0missing" if value is _MISSING else json.dumps(value, sort_keys=True, default=str)
+    return "\0missing" if value is _MISSING else json.dumps(_typed(value), sort_keys=True, default=str)
 
 
 _MARKER_LINE = re.compile(r"^(<{7}|>{7})( |$)", re.MULTILINE)

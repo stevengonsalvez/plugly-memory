@@ -217,7 +217,9 @@ def _locked(repo: Path | None = None, wait_s: float | None = None):
 
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    # GIT_LITERAL_PATHSPECS: a note called [ab].md or a*.md is that file, never a pattern that matches others
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+               GIT_LITERAL_PATHSPECS="1")
     return env
 
 
@@ -475,7 +477,7 @@ def _attempt(
         stamp = queue.claim(note, require_armed)       # before the gate reads the note
     except Exception:  # noqa: BLE001  (the claim failed: schedule a retry like any failed commit)
         with contextlib.suppress(Exception):
-            queue.enqueue(note) if requeue else queue.rotate(note)
+            queue.enqueue(note, keep_suspended=True) if requeue else queue.rotate(note)
         return None
     if stamp is None:
         return Outcome(skipped=True)                   # suspended, or its marker is gone
@@ -485,7 +487,7 @@ def _attempt(
         return Outcome(skipped=True)
     except Exception:  # noqa: BLE001  (a failed commit must never block the write)
         with contextlib.suppress(Exception):
-            queue.enqueue(note) if requeue else queue.rotate(note)
+            queue.enqueue(note, keep_suspended=True) if requeue else queue.rotate(note)
         return None
     with contextlib.suppress(Exception):
         queue.forget(note, stamp)                      # only if nobody queued it again meanwhile
@@ -703,6 +705,11 @@ def _current_policy() -> outbound.Policy | None:
         return None
 
 
+def _merge_stuck(repo: Path | None) -> bool:
+    """Did a merge fail and then fail to clean up after itself (see outbox_merge)?"""
+    return repo is not None and (sync_dir() / "merge-stuck").exists()
+
+
 def policy_status() -> dict[str, Any]:
     """The stored policy's state without anything that reads the notes (sync check and sync policy use this)."""
     return _policy_status(outbox_repo())
@@ -767,6 +774,7 @@ def status() -> dict[str, Any]:
         "policy": _policy_status(repo),
         "stale": _stale(bound_kb()) if repo else None,
         "stale_lock": repo is not None and _stale_git_lock(repo),
+        "merge_stuck": _merge_stuck(repo),
         "stale_locks_cleared": int(state.get("stale_locks_cleared", 0)),
         "commits": int(state.get("commits", 0)),
         "last_commit": state.get("last_commit"),

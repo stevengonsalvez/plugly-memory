@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from reflect_kb import outbound, sync_merge
-from reflect_kb.outbox import OutboxError, git
+from reflect_kb.outbox import OutboxError, git, sync_dir
 
 DRIVER_MODULE = "reflect_kb.sync_merge"
 _CONFLICTS_DIR = "conflicts"
@@ -130,12 +130,42 @@ def _merging(repo: Path) -> bool:
     return git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
 
 
-def _restore(repo: Path, old: str) -> None:
-    """Put the index, the work tree, HEAD and the spool exactly as they were before the merge."""
+def stuck(repo: Path | None = None) -> bool:
+    """Did a merge fail and then fail to clean up? Until it is cleaned up no merge runs (sync status shows it)."""
+    return (sync_dir() / "merge-stuck").exists()
+
+
+def _set_stuck(on: bool) -> None:
+    flag = sync_dir() / "merge-stuck"
+    if on:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text("cleanup failed\n", encoding="utf-8")
+    else:
+        flag.unlink(missing_ok=True)
+
+
+def _is_clean(repo: Path, old: str) -> bool:
+    """Is the repo exactly as it was before the merge: no MERGE_HEAD, HEAD at old, no unmerged path, and
+    the index and the work tree equal to HEAD?"""
+    try:
+        return (not _merging(repo) and _head(repo) == old and not _unmerged(repo)
+                and git(repo, "diff", "--quiet", "HEAD", check=False).returncode == 0)
+    except OutboxError:
+        return False
+
+
+def _restore(repo: Path, old: str) -> bool:
+    """Put the index, the work tree, HEAD and the spool exactly as they were before the merge. A cleanup
+    git refused (a stale lock) is not hidden: it returns False, keeps the spool and marks the outbox stuck."""
     if _merging(repo):
         git(repo, "merge", "--abort", check=False)
     git(repo, "reset", "-q", "--hard", old, check=False)
+    if not _is_clean(repo, old):
+        _set_stuck(True)
+        return False
     _clear_spool(repo)
+    _set_stuck(False)
+    return True
 
 
 def _unmerged(repo: Path) -> dict[str, set[str]]:
@@ -195,8 +225,39 @@ def _drop(repo: Path, old: str, path: str, in_old: bool) -> None:
         git(repo, "rm", "-q", "-f", "--", path)
 
 
+def _is_record(path: str) -> bool:
+    parts = Path(path).parts
+    return len(parts) == 2 and parts[0] == _CONFLICTS_DIR and path.endswith(".yaml")
+
+
+def _record_notes(text: str) -> list[str]:
+    """The note paths a conflict record speaks about."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return [str(e["path"]) for e in entries or [] if isinstance(e, dict) and e.get("path")]
+
+
+def _record_reason(text: str, policy: Any, scan: Any) -> str | None:
+    """Why a conflict record may not be taken: it is held to the same rules as the notes it quotes."""
+    scalars: list[str] = []
+    if shape := outbound._yaml_shape_reason(text, scalars):
+        return shape
+    if outbound._names_excluded(scalars, policy.exclude_projects):
+        return "excluded_project"
+    hits = outbound.secret_reasons([text], scan, allow_without_scanner=policy.allow_without_gitleaks)
+    return hits[0] if hits else None
+
+
 def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[str]:
-    """Judge every path the merge changed against this machine's policy; drop what it would not take."""
+    """Judge every path the merge changed against this machine's policy; drop what it would not take.
+
+    A conflict record follows its note: no note, no record; and a record that cannot be kept takes its
+    note with it (this machine's copy stays), so a losing edit is never silently lost."""
     raw = git(repo, "diff", "--cached", "--raw", "-z", "--no-renames", old).stdout.split("\0")
     changes: list[tuple[str, str, str]] = []                  # (status, mode after, path)
     it = iter(filter(None, raw))
@@ -207,30 +268,54 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
     paths = [p for _, _, p in changes]
     in_old = set(git(repo, "ls-tree", "-r", "-z", "--name-only", old, "--", *paths).stdout.split("\0")) - {""} if paths else set()
     dropped: Counter[str] = Counter()
-    for status, mode, path in changes:
-        reason = _why_not(repo, status, mode, path, policy, scan)
-        if reason:
+    gone: set[str] = set()
+
+    def drop(path: str, reason: str) -> None:
+        if path not in gone:
+            gone.add(path)
             dropped[reason] += 1
             _drop(repo, old, path, path in in_old)
+
+    def sidecars_of_dropped_notes() -> None:
+        for _, _, path in changes:
+            if path not in gone and outbound.classify(path) == "sidecar":
+                if path[: -len(outbound.SIDECAR_SUFFIX)] + ".md" in gone:
+                    drop(path, "note_dropped")
+
+    records = []
+    for status, mode, path in changes:
+        if _is_record(path):
+            records.append((status, mode, path))
+        elif reason := _why_not(repo, status, mode, path, policy, scan):
+            drop(path, reason)
+    sidecars_of_dropped_notes()
+    for status, mode, path in records:
+        if status == "D" or path in gone:
+            continue
+        if mode not in _REGULAR:
+            drop(path, "not_a_regular_file")
+            continue
+        text = (Path(repo) / path).read_text(encoding="utf-8", errors="replace")
+        notes = _record_notes(text)
+        if not any(n not in gone and (Path(repo) / n).exists() for n in notes):
+            drop(path, "note_dropped")                         # no note, no record
+        elif reason := _record_reason(text, policy, scan):
+            drop(path, reason)
+            for n in notes:
+                drop(n, "record_dropped")                      # the losing edit must not vanish: keep this machine's note
+    sidecars_of_dropped_notes()
     return dropped
 
 
 def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: Any) -> str | None:
     if path == ".gitignore":
         return "ignore_file"                                   # never taken: each machine keeps its own
-    parts = Path(path).parts
-    is_record = len(parts) == 2 and parts[0] == _CONFLICTS_DIR and path.endswith(".yaml")
-    kind = outbound.classify(path)
-    if not is_record and kind not in ("note", "sidecar"):
+    if outbound.classify(path) not in ("note", "sidecar"):
         return "path"
     if status == "D":
         return None                                            # a removal is always safe to take
     if mode not in _REGULAR:
         return "not_a_regular_file"
-    if is_record:
-        text = (Path(repo) / path).read_text(encoding="utf-8", errors="replace")
-        hits = outbound.secret_reasons([text], scan, allow_without_scanner=policy.allow_without_gitleaks)
-        return hits[0] if hits else None
     decision = outbound.gate(Path(repo) / path, Path(repo), policy=policy, scan=scan)
     return None if decision.allowed else (decision.reasons[0] if decision.reasons else "held")
 
@@ -240,23 +325,30 @@ def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> 
     repo = Path(repo)
     if policy is None:
         policy = outbound.load_stored_policy()
-    if _merging(repo):                                         # a crashed run left a half merge: drop it
-        git(repo, "merge", "--abort", check=False)
-        git(repo, "reset", "-q", "--hard", "HEAD", check=False)
-    old = _head(repo)
+    old = _head(repo)                                          # during a merge HEAD is still the pre-merge head
+    if _merging(repo) or stuck(repo):                          # a crashed run left a half merge: drop it
+        if not _restore(repo, old):
+            return MergeResult(False, "cleanup", old_head=old, new_head=_safe_head(repo))
     _clear_spool(repo)
     try:
         return _merge(repo, ref, old, policy, scan)
     except Exception:  # noqa: BLE001  (whatever failed, the repo ends exactly as it was)
-        _restore(repo, old)
-        return MergeResult(False, "error", old_head=old, new_head=old)
+        return _fail(repo, old, "error")
     except BaseException:
         _restore(repo, old)
         raise
 
 
+def _safe_head(repo: Path) -> str:
+    try:
+        return _head(repo)
+    except OutboxError:
+        return ""
+
+
 def _fail(repo: Path, old: str, reason: str) -> MergeResult:
-    _restore(repo, old)
+    if not _restore(repo, old):
+        return MergeResult(False, "cleanup", old_head=old, new_head=_safe_head(repo))
     return MergeResult(False, reason, old_head=old, new_head=old)
 
 
