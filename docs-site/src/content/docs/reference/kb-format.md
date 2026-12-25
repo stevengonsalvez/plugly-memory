@@ -341,12 +341,12 @@ visibility: local
 ```
 
 ```toml
-# ~/.reflect/reflect.toml and/or ./.reflect.toml: no note of these projects is shared
+# ~/.reflect/reflect.toml (the user config): no note of these projects is shared
 [sync]
 exclude_projects = ["acme"]
 ```
 
-Exclusions are the union of every layer (the plugin default, `~/.reflect/reflect.toml`, `$REFLECT_STATE_DIR/reflect.toml`, `$REFLECT_CONFIG`, `./.reflect.toml`, `REFLECT_SYNC_EXCLUDE_PROJECTS`, comma-separated): a layer can add, never remove. If any layer cannot be read or parsed (bad UTF-8, a folder or a dangling link where the file should be, a missing `$REFLECT_CONFIG`), or `exclude_projects` is not a list of strings, `sync check` exits 2 and the gate refuses to run.
+`sync check` reads the union of every layer (the plugin default, `~/.reflect/reflect.toml`, `$REFLECT_STATE_DIR/reflect.toml`, `$REFLECT_CONFIG`, `./.reflect.toml`, `REFLECT_SYNC_EXCLUDE_PROJECTS`, comma-separated): a layer can add, never remove; it warns when `./.reflect.toml` sets any `sync.*` key. The commit paths (the outbox, see `sync init`) do not read `./.reflect.toml` at all: they use the user-level layers and `REFLECT_SYNC_EXCLUDE_PROJECTS`, the same for every writer, and refuse (exit 2) while a project-level `sync.*` key exists, so put exclusions in the user config. If any layer cannot be read or parsed (bad UTF-8, a folder or a dangling link where the file should be, a missing `$REFLECT_CONFIG`), or `exclude_projects` is not a list of strings, `sync check` exits 2 and the gate refuses to run.
 
 The KB `.gitignore` that `plugly-memory init` writes for a new KB is allow-first: it ignores everything except `.gitignore`, notes and sidecars (and keeps `documents/memories/`, hidden entries, `archived/` and `review-queue/` ignored). It is a second net, not the gate.
 
