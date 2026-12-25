@@ -17,8 +17,10 @@ A marker is a record of the note path plus a stamp that changes on every enqueue
 reads the stamp before it gates a note and clears the marker only if the stamp is unchanged, so a
 note queued again while an older version was being committed stays queued. Enqueue and clear
 take the same small lock. The sync policy does not live in the marker: it is the same for every
-writer (the user-level config files; a project-level setting or REFLECT_SYNC_EXCLUDE_PROJECTS
-makes the commit paths refuse, and the refusal is recorded here so `sync status` shows it).
+writer: it is resolved once, when the outbox is initialised, and stored in policy.json beside the
+queue; commit paths read only that file. A project-level setting or REFLECT_SYNC_EXCLUDE_PROJECTS
+makes them refuse, and the refusal is recorded here so `sync status` shows it. A note whose edit was
+refused has its marker suspended, so no other writer's retry commits it.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 import _filelock
 from identity_env import find_cli, getenv
@@ -88,30 +91,56 @@ class _QueueLock:
             self.handle.close()
 
 
-def _read_marker(marker: Path) -> tuple[Path | None, str]:
-    """(note, stamp) of a marker; (None, "") when it is torn or not ours."""
+def _read_marker(marker: Path) -> tuple[Path | None, str, bool]:
+    """(note, stamp, suspended) of a marker; (None, "", False) when it is torn or not ours."""
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
         note, stamp = data["note"], data["stamp"]
         if isinstance(note, str) and note and isinstance(stamp, str) and stamp:
-            return Path(note), stamp
-    except (OSError, ValueError, KeyError, TypeError):
+            return Path(note), stamp, data.get("suspended") is True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    return None, ""
+    return None, "", False
+
+
+def _write_marker(note: Path, stamp: str, suspended: bool) -> None:
+    fd, tmp = tempfile.mkstemp(dir=pending_dir(), prefix=".", suffix=".tmp")   # a marker is whole or absent
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"note": str(note), "stamp": stamp, "suspended": suspended}, fh)
+        os.replace(tmp, _marker(note))
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 def enqueue(note: Path) -> None:
-    """Remember that this note still has to be committed (idempotent; a new stamp each time)."""
+    """Remember that this note still has to be committed (idempotent; a new stamp each time, armed)."""
     note = Path(os.path.abspath(note))
     with _QueueLock():
-        fd, tmp = tempfile.mkstemp(dir=pending_dir(), prefix=".", suffix=".tmp")   # a marker is whole or absent
+        _write_marker(note, uuid.uuid4().hex, False)
+
+
+def suspend(note: Path) -> None:
+    """A refused edit of an already queued note: keep its marker but stop every retry from committing it.
+    Only a reconcile under a valid policy (rearm_all) arms it again."""
+    note = Path(os.path.abspath(note))
+    with _QueueLock():
+        known, stamp, _ = _read_marker(_marker(note))
+        if known is not None:
+            _write_marker(note, stamp, True)
+
+
+def rearm_all() -> None:
+    with _QueueLock():
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"note": str(note), "stamp": uuid.uuid4().hex}, fh)
-            os.replace(tmp, _marker(note))
-        finally:
-            if os.path.lexists(tmp):
-                os.unlink(tmp)
+            markers = [p for p in pending_dir().iterdir() if not p.name.startswith(".")]
+        except OSError:
+            return
+        for marker in markers:
+            note, stamp, suspended = _read_marker(marker)
+            if note is not None and suspended:
+                _write_marker(note, stamp, False)
 
 
 def stamp_for(note: Path) -> str:
@@ -161,6 +190,7 @@ def record_refusal(kind: str) -> None:
         except (OSError, ValueError):
             data = {}
         data = {"reason": kind, "count": int(data.get("count", 0)) + 1 if isinstance(data, dict) else 1,
+                "gen": uuid.uuid4().hex,
                 "last": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")}
         fd, tmp = tempfile.mkstemp(dir=sync_dir(), prefix=".refusal.", suffix=".tmp")
         try:
@@ -180,11 +210,20 @@ def read_refusal() -> dict | None:
     return data if isinstance(data, dict) and data.get("reason") else None
 
 
-def clear_refusal() -> None:
-    try:
-        (sync_dir() / "refusal.json").unlink()
-    except FileNotFoundError:
-        pass
+def refusal_gen() -> str:
+    """A token that changes with every recorded refusal ("" when there is none)."""
+    return str((read_refusal() or {}).get("gen", ""))
+
+
+def clear_refusal(expected_gen: str | None = None) -> None:
+    """Forget the recorded refusal; with a generation, only if no refusal arrived since it was read."""
+    with _QueueLock():
+        if expected_gen is not None and refusal_gen() != expected_gen:
+            return
+        try:
+            (sync_dir() / "refusal.json").unlink()
+        except FileNotFoundError:
+            pass
 
 
 def tell_once(kind: str) -> None:
@@ -194,19 +233,67 @@ def tell_once(kind: str) -> None:
         print(notice(kind), file=sys.stderr)
 
 
-def entries() -> list[Path | None]:
-    """Every queue marker, oldest first, as its note; None for a torn marker."""
+class Entry(NamedTuple):
+    note: Path | None          # None: a torn marker
+    suspended: bool
+
+
+def entries() -> list[Entry]:
+    """Every queue marker, oldest first."""
     try:
         markers = sorted((p for p in pending_dir().iterdir() if not p.name.startswith(".")),
                          key=lambda p: p.stat().st_mtime)
     except OSError:
         return []
-    return [_read_marker(m)[0] for m in markers]
+    return [Entry(r[0], r[2]) for r in map(_read_marker, markers)]
 
 
 def pending() -> list[Path]:
-    """The queued notes, oldest first (torn markers are not listed; entries() counts them)."""
-    return [note for note in entries() if note is not None]
+    """The notes a retry may commit, oldest first (no torn or suspended marker; entries() counts those)."""
+    return [e.note for e in entries() if e.note is not None and not e.suspended]
+
+
+# ---------------------------------------------------------------------------
+# The stored sync policy: resolved once at init, read by every commit path
+# ---------------------------------------------------------------------------
+
+
+def policy_path() -> Path:
+    return sync_dir() / "policy.json"
+
+
+def policy_hash(exclude_projects: list[str], allow_without_gitleaks: bool) -> str:
+    body = json.dumps({"allow_without_gitleaks": bool(allow_without_gitleaks),
+                       "exclude_projects": sorted(exclude_projects)}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def write_policy(exclude_projects: list[str], allow_without_gitleaks: bool, sources: list[str]) -> dict:
+    data = {"exclude_projects": sorted(exclude_projects), "allow_without_gitleaks": bool(allow_without_gitleaks),
+            "sources": sources, "hash": policy_hash(exclude_projects, allow_without_gitleaks)}
+    sync_dir().mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=sync_dir(), prefix=".policy.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, policy_path())
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    return data
+
+
+def read_policy() -> dict:
+    """The stored policy; ValueError when it is missing, damaged or its hash does not match."""
+    try:
+        data = json.loads(policy_path().read_text(encoding="utf-8"))
+        names, allow = data["exclude_projects"], data["allow_without_gitleaks"]
+        if (isinstance(names, list) and all(isinstance(n, str) for n in names) and isinstance(allow, bool)
+                and data["hash"] == policy_hash(names, allow)):
+            return data
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    raise ValueError("the stored sync policy is missing or damaged")
 
 
 def notify(note: Path) -> None:
@@ -221,8 +308,14 @@ def notify(note: Path) -> None:
         if kb is None or not same_kb(kb):
             return
         refusal = reflect_config.sync_refusal()
+        if refusal is None:
+            try:
+                read_policy()
+            except ValueError:
+                refusal = ("config", "")
         if refusal is not None:
             record_refusal(refusal[0])
+            suspend(note)                   # an already queued copy must not be committed by a later retry
             tell_once(refusal[0])
             return
     except Exception:  # noqa: BLE001  (a broken config reads as off)

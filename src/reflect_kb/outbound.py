@@ -280,6 +280,25 @@ def load_policy(*, user_only: bool = False) -> Policy:
     return Policy(frozenset(names), allow, tuple(warnings))
 
 
+def load_stored_policy() -> Policy:
+    """The policy every commit path uses: the one stored with the outbox at init (or the last
+    policy --refresh). It reads no config file, no environment variable and no working folder, so
+    two writers can never decide differently. Refuses (SyncSettingsRefused) while a project-level
+    sync.* key or REFLECT_SYNC_EXCLUDE_PROJECTS exists; OutboundConfigError when the file is damaged."""
+    cfg = _plugin_module("reflect_config")
+    if refusal := cfg.sync_refusal():
+        raise (ProjectSyncSettings if refusal[0] == "project" else EnvSyncSettings)(refusal[1])
+    try:
+        data = _plugin_module("sync_queue").read_policy()
+    except ValueError as exc:
+        raise OutboundConfigError(str(exc)) from exc
+    return Policy(frozenset(data["exclude_projects"]), data["allow_without_gitleaks"])
+
+
+def policy_digest(policy: Policy) -> str:
+    return _plugin_module("sync_queue").policy_hash(sorted(policy.exclude_projects), policy.allow_without_gitleaks)
+
+
 # ---------------------------------------------------------------------------
 # Secrets
 # ---------------------------------------------------------------------------
