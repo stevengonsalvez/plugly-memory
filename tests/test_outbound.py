@@ -638,7 +638,7 @@ def test_private_span_is_removed_and_local_note_is_untouched(kb, home):
 def test_unclosed_private_span_fails_closed(kb, home):
     note = make_note(kb, body="visible <private>never closed\nmore\n")
     d = run_gate(note, kb, home=home)
-    assert "never closed" not in d.text
+    assert not d.allowed and "never closed" not in d.text
 
 
 def test_private_span_that_eats_the_frontmatter_holds_the_note(kb, home):
@@ -843,7 +843,7 @@ def test_sync_check_json_shape(kb, home, monkeypatch, tmp_path):
     _populate(kb, home)
     _cli_env(tmp_path, monkeypatch, home)
     report = json.loads(_sync_check(kb, "--json").output)
-    assert set(report) == {"notes", "sidecars", "never_shared", "gitleaks", "excluded_projects"}
+    assert set(report) == {"notes", "sidecars", "never_shared", "gitleaks", "excluded_projects", "scan_errors"}
     assert set(report["notes"]) == {"total", "share", "held", "held_by_reason",
                                     "private_spans_stripped", "paths_rewritten"}
     assert report["notes"]["total"] == 6 and report["notes"]["share"] + report["notes"]["held"] == 6
@@ -1819,3 +1819,147 @@ def test_dot_git_is_compared_per_folder_in_both_forms(kb, name, value, held):
 
     assert (d.reasons == ["excluded_project"]) == held
     assert held or d.allowed
+
+
+# ---------------------------------------------------------------- codex-9
+
+
+def test_a_private_span_opened_in_a_rewritten_field_is_held(kb):
+    raw = '---\ntitle: T\nsession_id: "<private>"\n---\n\nSECRETBODY</private> and more\n'
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert d.reasons == ["frontmatter_broken_by_strip"] and d.private_stripped and d.text == ""
+
+
+def test_a_private_span_opened_in_a_dropped_source_path_is_held(kb):
+    raw = '---\ntitle: T\nsource_path: "/srv/x/<private>"\n---\n\nSECRETBODY</private> and more\n'
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert d.reasons == ["frontmatter_broken_by_strip"]
+
+
+def test_an_unclosed_private_span_in_the_body_is_held_not_truncated(kb):
+    d = run_gate(make_note(kb, body="visible <private>never closed\nmore\n"), kb)
+
+    assert d.reasons == ["private_span_unclosed"] and d.private_stripped and d.text == ""
+
+
+def test_an_unclosed_private_span_in_a_sidecar_is_held(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: <private>oops\n")
+
+    assert run_gate(side, kb).reasons == ["private_span_unclosed"]
+
+
+def test_a_stray_closing_private_tag_is_not_a_span(kb):
+    d = run_gate(make_note(kb, body="a </private> b\n"), kb)
+
+    assert d.allowed and "a </private> b" in d.text
+
+
+def test_a_key_that_stripping_turns_into_visibility_local_is_held(kb):
+    raw = _raw('"vis<system-reminder>x</system-reminder>ibility": local\n')
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert d.reasons == ["visibility_local"]
+
+
+def test_a_key_that_stripping_turns_into_a_duplicate_is_held(kb):
+    raw = _raw("ti<system-reminder>x</system-reminder>tle: A\n")
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert d.reasons == ["duplicate_key"]
+
+
+def test_stripping_cannot_create_an_anchor(kb):
+    raw = _raw("x: <system-reminder>y</system-reminder>&a 1\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb).reasons == ["yaml_alias"]
+
+
+def test_an_ordinary_note_is_shared_byte_for_byte_after_the_second_check(kb):
+    raw = _raw("project: app\ntags: [a, b]\n", body="Plain body with a/b and C:\\x.\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb).text == raw
+
+
+def test_a_note_with_a_private_span_in_the_body_does_not_count_as_a_path_rewrite(kb):
+    d = run_gate(make_note(kb, body="a <private>x</private> b\n"), kb)
+
+    assert d.allowed and d.private_stripped and not d.paths_rewritten
+
+
+@pytest.mark.parametrize("lines", [
+    "files: >\n  a.py\n  secret/b.py\n",
+    "files: a.py\n  secret/b.py\n",
+    "files: \"alpha\\Lsecret\"\n",
+    "files: \"alpha\\Nsecret\"\n",
+    "files: \"alpha\\vsecret\"\n",
+    "files: \"alpha\\fsecret\"\n",
+    'files: "see src\\\\secret\\\\x.py now"\n',
+])
+def test_folded_multi_line_and_unicode_breaks_are_split(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=EXCLUDE_SECRET)
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("lines", [
+    "summary: >\n  notes about secret things\n  and more\n",
+    "files: >\n  a.py\n  b/c.py\n",
+    'files: "see src/main.py and the README"\n',
+])
+def test_folded_prose_and_other_paths_stay_shared(kb, lines):
+    assert run_gate(make_note(kb, raw=_raw(lines)), kb, policy=EXCLUDE_SECRET).allowed
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_an_unreadable_folder_is_a_scan_error_not_a_clean_scan(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    make_note(kb, "b.md", sub="locked")
+    locked = kb / "documents" / "locked"
+    locked.chmod(0)
+    try:
+        report = outbound.scan_kb(kb, policy=Policy(), home=home, scan=NO_GITLEAKS)
+        _cli_env(tmp_path, monkeypatch, home)
+        result = _sync_check(kb)
+    finally:
+        locked.chmod(0o755)
+
+    assert report["scan_errors"] == 1 and report["notes"]["total"] == 1
+    assert result.exit_code == 1 and "scan errors: 1" in result.output
+
+
+def test_a_readable_kb_reports_no_scan_errors(kb, home):
+    make_note(kb, "a.md")
+
+    assert outbound.scan_kb(kb, policy=Policy(), home=home, scan=NO_GITLEAKS)["scan_errors"] == 0
+
+
+@pytest.mark.parametrize("name", ["/", "\u200b", "%2F", " ; "])
+def test_a_policy_with_an_empty_name_cannot_be_built(name):
+    with pytest.raises(outbound.OutboundConfigError):
+        Policy(exclude_projects=frozenset({name}))
+
+
+def test_the_environment_list_splits_on_commas_semicolons_and_newlines(tmp_path, monkeypatch):
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "one; two,three\nfour")
+
+    assert outbound.load_policy().exclude_projects == {"one", "two", "three", "four"}
+
+
+@pytest.mark.parametrize("name", ["a,b", "a;b", "a\nb"])
+def test_a_name_that_looks_like_two_names_is_a_config_error(name):
+    with pytest.raises(outbound.OutboundConfigError):
+        Policy(exclude_projects=frozenset({name}))
+
+
+def test_percent_encoding_is_decoded_until_stable(kb):
+    from urllib.parse import quote
+
+    value = "/x/bob/secret/a"
+    for _ in range(6):
+        value = quote(value, safe="")
+    d = run_gate(make_note(kb, raw=_raw("source_path: " + json.dumps(value) + "\n")), kb, policy=EXCLUDE_SECRET)
+
+    assert d.reasons == ["excluded_project"]

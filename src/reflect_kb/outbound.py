@@ -190,6 +190,16 @@ class Policy:
     allow_without_gitleaks: bool = False
     warnings: tuple[str, ...] = field(default=(), compare=False)
 
+    def __post_init__(self) -> None:
+        for name in self.exclude_projects:
+            if re.search(r"[,;\r\n]", name):
+                raise OutboundConfigError(
+                    f"sync.exclude_projects entry {name!r} looks like two names: list each name on its own")
+            if not _folders(name):
+                raise OutboundConfigError(
+                    f"sync.exclude_projects entry {name!r} is empty once normalised (a bare separator or "
+                    "zero-width text): it would match nothing")
+
 
 def load_policy() -> Policy:
     """Read the sync policy from every reflect.toml layer plus the environment.
@@ -210,14 +220,11 @@ def load_policy() -> Policy:
     values = [v for _level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
-        values.append(env.split(","))
+        values.append(re.split(r"[,;\r\n]", env))
     names: set[str] = set()
     for value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise OutboundConfigError("sync.exclude_projects must be a list of strings")
-        for v in value:
-            if v.strip() and not _folders(v):
-                raise OutboundConfigError("sync.exclude_projects has an entry that is empty once normalised (a bare separator, zero-width text): it would match nothing")
         names |= {v.strip().casefold() for v in value if v.strip()}
     allow = False
     warnings: list[str] = []
@@ -527,7 +534,7 @@ def _in_a_row(want: Sequence[_Alts], have: Sequence[_Alts]) -> bool:
 def _normalised(raw: str) -> str:
     """The text a person would read: percent-decoded, NFKC, no zero-width or other format characters."""
     text = raw
-    for _ in range(3):  # a doubly encoded %252F still decodes
+    for _ in range(10):  # an encoded %252F decodes until it is stable
         decoded = unquote(text)
         if decoded == text:
             break
@@ -536,7 +543,7 @@ def _normalised(raw: str) -> str:
     return "".join(c for c in text if unicodedata.category(c) != "Cf").casefold()
 
 
-_FOLDER_SEPARATORS = re.compile(r"[\\/,:;=?&#\r\n]+")
+_FOLDER_SEPARATORS = re.compile(r"[\\/,:;=?&#\r\n\x0b\x0c\x85\u2028\u2029]+")
 
 
 def _folders(raw: str) -> list[str]:
@@ -556,16 +563,26 @@ def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
     """
     wanted = [([_alts(f) for f in _folders(name)], _tokens(_normalised(name))) for name in excluded]
     for raw in strings:
-        folders = _folders(raw)
-        have = [_alts(f) for f in folders]
-        for want, words in wanted:
-            if want and _in_a_row(want, have):
-                return True
-            if words and any(
-                "-" in f and not re.search(r"\s", f) and _in_a_row_words(words, _tokens(f)) for f in folders
-            ):
-                return True
+        for folders in _folder_lists(raw):
+            have = [_alts(f) for f in folders]
+            for want, words in wanted:
+                if want and _in_a_row(want, have):
+                    return True
+                if words and any(
+                    "-" in f and not re.search(r"\s", f) and _in_a_row_words(words, _tokens(f)) for f in folders
+                ):
+                    return True
     return False
+
+
+def _folder_lists(raw: str) -> list[list[str]]:
+    """The value's folders, and for prose (a value with spaces) also those of each piece that is a path."""
+    folders = _folders(raw)
+    lists = [folders]
+    if any(re.search(r"\s", f) for f in folders):
+        pieces = [p for p in re.split(r"\s+", _normalised(raw)) if "/" in p or "\\" in p]
+        lists.extend(_folders(p) for p in pieces)
+    return lists
 
 
 def _in_a_row_words(want: Sequence[str], have: Sequence[str]) -> bool:
@@ -822,33 +839,39 @@ def _gate(
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
     reasons = _visibility_reasons(fm)
-    if _in_excluded_project(scalars, PurePosixPath(rel).parts, policy.exclude_projects):
+    rel_parts = PurePosixPath(rel).parts
+    if _in_excluded_project(scalars, rel_parts, policy.exclude_projects):
         reasons.append("excluded_project")
     if reasons:
         return _held(kind, *reasons)
 
+    # Private spans go first, so the rewrite and every later check see the text that may be shared.
+    strip = _plugin_module("privacy_filter").strip_private
+    cut = strip(raw)
+    stripped = cut != raw
+    if stripped and _private_crosses_frontmatter(raw, strip):
+        return _held(kind, "frontmatter_broken_by_strip", private_stripped=True)
+    if stripped and _private_unclosed(raw):
+        return _held(kind, "private_span_unclosed", private_stripped=True)
     try:
-        rewritten = _rewrite_provenance(raw, fm, home, _project_labels(fm))
-    except _UnsupportedIdentifier:
-        return _held(kind, "provenance_unsupported")
-    except _RewriteUnverified:
-        return _held(kind, "rewrite_unverified")
-    except ValueError:
-        return _held(kind, "frontmatter_unparseable")
-    text, stripped, home_changed = _shared_text(rewritten, home_re, _munged_home_pattern(home))
-    try:
-        if not okf.has_closing_fence(text):
-            raise ValueError("frontmatter lost")
-        out_fm, _ = okf.parse_note(text)
+        cut_fm, _ = okf.parse_note(cut)
     except ValueError:
         return _held(kind, "frontmatter_broken_by_strip", private_stripped=stripped)
-    shared_scalars: list[str] = []
-    if not _output_is_clean(text, out_fm, home, _project_labels(fm), shared_scalars):
+    labels = _project_labels(cut_fm)
+    try:
+        rewritten = _rewrite_provenance(cut, cut_fm, home, labels)
+    except _UnsupportedIdentifier:
+        return _held(kind, "provenance_unsupported", private_stripped=stripped)
+    except _RewriteUnverified:
         return _held(kind, "rewrite_unverified", private_stripped=stripped)
-    # stripping a private span can leave exactly an excluded name behind, so judge the shared text too
-    if text != raw and _names_excluded(shared_scalars, policy.exclude_projects):
-        return _held(kind, "excluded_project", private_stripped=stripped)
-    paths = rewritten != raw or home_changed
+    except ValueError:
+        return _held(kind, "frontmatter_unparseable", private_stripped=stripped)
+    text, _, home_changed = _shared_text(rewritten, home_re, _munged_home_pattern(home))
+    # The final text is judged again, as if it were a local note: the transforms above can create what the
+    # first checks never saw (a key that becomes `visibility`, a repeated key, an anchor, an excluded name).
+    if final := _final_holds(text, rel_parts, policy, home, labels, strip):
+        return _held(kind, *final, private_stripped=stripped)
+    paths = rewritten != cut or home_changed
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=allow):
         return _held(kind, *secrets, private_stripped=stripped, paths_rewritten=paths)
@@ -869,17 +892,11 @@ def _mappings(value: Any) -> Iterable[dict[Any, Any]]:
             stack.extend(node)
 
 
-def _output_is_clean(
-    text: str, out_fm: dict[str, Any], home: Path | None, labels: frozenset[str], scalars: list[str] | None = None,
-) -> bool:
-    """Re-check the shared frontmatter: plain YAML, and no private field holds anything but its rewritten form.
+def _private_fields_clean(out_fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> bool:
+    """No private field holds anything but its rewritten form, at any level and in any letter case.
 
     The body is not checked: ids and paths in it are best effort (home paths become ~).
     """
-    lines = text.split("\n")
-    end = okf._closing_delimiter(lines)
-    if end is None or _yaml_shape_reason("\n".join(lines[1:end]), scalars) is not None:
-        return False
     for m in _mappings(out_fm):
         for key, value in m.items():
             name = str(key).strip().casefold()
@@ -896,6 +913,51 @@ def _output_is_clean(
                 elif shared_path(value, home, labels) != value:
                     return False
     return True
+
+
+def _final_holds(
+    text: str, rel_parts: tuple[str, ...], policy: Policy, home: Path | None, labels: frozenset[str],
+    strip: Callable[[str], str],
+) -> list[str]:
+    """Every hard hold, run on the text that would be shared. An empty list means it may go."""
+    if not okf.has_frontmatter(text) or not okf.has_closing_fence(text):
+        return ["frontmatter_broken_by_strip"]
+    lines = text.split("\n")
+    scalars: list[str] = []
+    if shape := _yaml_shape_reason("\n".join(lines[1:okf._closing_delimiter(lines)]), scalars):
+        return [shape]
+    try:
+        out_fm, _ = okf.parse_note(text)
+    except ValueError:
+        return ["frontmatter_broken_by_strip"]
+    reasons = _visibility_reasons(out_fm)
+    if _in_excluded_project(scalars, rel_parts, policy.exclude_projects):
+        reasons.append("excluded_project")
+    if reasons:
+        return reasons
+    if not _private_fields_clean(out_fm, home, labels) or strip(text) != text:
+        return ["rewrite_unverified"]
+    return []
+
+
+def _private_crosses_frontmatter(raw: str, strip: Callable[[str], str]) -> bool:
+    """A private span that starts in the frontmatter and ends outside it (or never ends there)."""
+    lines = raw.split("\n")
+    end = okf._closing_delimiter(lines)
+    if end is None:
+        return True
+    head, rest = "\n".join(lines[:end]), "\n".join(lines[end:])
+    return strip(head) + "\n" + strip(rest) != strip(raw)
+
+
+def _private_unclosed(text: str) -> bool:
+    """A <private> that is never closed: the filter would cut everything after it, so the note is held."""
+    open_re, close_re = _plugin_module("privacy_filter")._tag_res("private")
+    events = sorted([(m.start(), 1) for m in open_re.finditer(text)] + [(m.start(), -1) for m in close_re.finditer(text)])
+    depth = 0
+    for _, step in events:
+        depth = max(0, depth + step)
+    return depth > 0
 
 
 # The writer (entity_store) emits exactly these keys; anything else could carry a path or an id.
@@ -955,9 +1017,11 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
     scalars: list[str] = []
     if bad := _sidecar_reason(raw, scalars):
         return _held("sidecar", bad)
+    if _private_unclosed(raw):
+        return _held("sidecar", "private_span_unclosed", private_stripped=True)
     text, stripped, home_changed = _shared_text(raw, home_re, _munged_home_pattern(home))
     shared_scalars: list[str] = []
-    if _sidecar_reason(text, shared_scalars) is not None:
+    if _sidecar_reason(text, shared_scalars) is not None or _plugin_module("privacy_filter").strip_private(text) != text:
         return _held("sidecar", "rewrite_unverified")
     if _names_excluded(scalars, policy.exclude_projects) or (
         text != raw and _names_excluded(shared_scalars, policy.exclude_projects)
@@ -1003,7 +1067,8 @@ def scan_kb(
     policy = load_policy() if policy is None else policy
     candidates: dict[str, list[Path]] = {"note": [], "sidecar": []}
     never: dict[str, int] = {}
-    for root, dirs, files in os.walk(kb, followlinks=False):
+    unreadable: list[OSError] = []  # a folder that cannot be listed hides its notes: never report a clean scan
+    for root, dirs, files in os.walk(kb, followlinks=False, onerror=unreadable.append):
         dirs.sort()
         for d in dirs:
             if (Path(root) / d).is_symlink():
@@ -1025,4 +1090,5 @@ def scan_kb(
         "never_shared": dict(sorted(never.items())),
         "gitleaks": "used" if (scan is not None or gitleaks_available()) else "absent",
         "excluded_projects": len(policy.exclude_projects),
+        "scan_errors": len(unreadable),
     }
