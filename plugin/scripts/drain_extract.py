@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -304,22 +305,57 @@ def render_sidecar(learning: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-class EngineTooOld(RuntimeError):
+class InstallFault(RuntimeError):
+    """The install cannot be drained into, whatever the transcript: stop the run, keep the queue."""
+
+
+class EngineTooOld(InstallFault):
     """The installed engine has no `reflect add --porcelain` (engine 0.5.0 and older)."""
 
 
-def check_engine(reflect_bin: str) -> None:
-    """Stop before any model call or write when the engine cannot report the note it stored.
-    A plugin that updates before its engine would otherwise fail every CREATE and write nothing."""
+class EngineMissing(InstallFault):
+    """The engine binary cannot be run at all."""
+
+
+class KbMismatch(InstallFault):
+    """The drain checks notes in one folder and `reflect add` writes into another."""
+
+
+class EngineProbeTimeout(RuntimeError):
+    """`reflect add --help` did not answer in time: transient, so the entry is retried, not stopped."""
+
+
+_PROBE_TIMEOUT = 30
+
+
+def _engine_documents_dir() -> Path:
+    """Where `reflect add` writes: the engine reads GLOBAL_LEARNINGS_PATH only (see get_repo_path)."""
+    home = os.environ.get("GLOBAL_LEARNINGS_PATH")
+    return ((Path(home) if home else Path.home() / ".learnings") / "documents").resolve()
+
+
+def check_engine(reflect_bin: str, timeout: float = 0) -> None:
+    """Stop before any model call or write when the engine cannot report the note it stored, or writes
+    where the drain does not look. A plugin that updates before its engine would otherwise fail every
+    CREATE and write nothing; a folder mismatch would land every note and then reject it."""
     try:
         proc = subprocess.run([reflect_bin, "add", "--help"], capture_output=True, text=True,
-                              timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise EngineTooOld(f"cannot run {reflect_bin} add --help ({exc}); is the engine installed? "
-                           f"run: uv tool upgrade plugly-memory") from exc
+                              timeout=timeout or _PROBE_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise EngineProbeTimeout(f"{reflect_bin} add --help did not answer in time; retry later") from exc
+    except OSError as exc:
+        raise EngineMissing(f"engine not found or not runnable: {reflect_bin} ({exc}); is it installed? "
+                            f"run: uv tool install plugly-memory") from exc
     if "--porcelain" not in (proc.stdout or ""):
         raise EngineTooOld("engine too old: `reflect add` has no --porcelain, so the drain cannot tell which "
                            "note it stored. Nothing was drained or written; run: uv tool upgrade plugly-memory")
+    import note_lifecycle
+
+    seen, written = note_lifecycle.documents_dir(), _engine_documents_dir()
+    if seen != written:
+        raise KbMismatch(f"the drain looks for notes in {seen} (REFLECT_LEARNINGS_DIR) but reflect add writes "
+                         f"into {written} (GLOBAL_LEARNINGS_PATH); point both at the same folder. "
+                         f"Nothing was drained or written.")
 
 
 def _reported_note(stdout: str) -> tuple[str, str]:
@@ -345,7 +381,7 @@ def _reported_note(stdout: str) -> tuple[str, str]:
             stored = note_lifecycle.read_keys(note.read_text(encoding="utf-8"), "uid").get("uid")
         except Exception:
             return "", ""
-        return (uid, path) if stored == uid else ("", "")
+        return (uid, str(note)) if stored == uid else ("", "")
     return "", ""
 
 
@@ -514,7 +550,9 @@ def _default_reflect_bin() -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="single-shot extraction drain writer")
-    ap.add_argument("--slice", required=True, help="prepared slice path")
+    ap.add_argument("--slice", default="", help="prepared slice path")
+    ap.add_argument("--check", action="store_true",
+                    help="only check the engine and the KB folder (exit 0 ok, 3 install fault, 4 try again later)")
     ap.add_argument("--transcript", default="", help="source transcript path")
     ap.add_argument("--session-id", default="")
     ap.add_argument("--model", default=_DEFAULT_MODEL)
@@ -526,7 +564,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    args = _build_parser().parse_args()
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.check:
+        try:
+            check_engine(args.reflect_bin)
+        except InstallFault as exc:
+            print(json.dumps({"error": str(exc), "install_fault": True}), flush=True)
+            return 3
+        except EngineProbeTimeout as exc:
+            print(json.dumps({"error": str(exc), "install_fault": False}), flush=True)
+            return 4
+        return 0
+    if not args.slice:
+        parser.error("--slice is required")
     try:
         summary = run(slice_path=args.slice, transcript=args.transcript,
                       session_id=args.session_id, model=args.model,
@@ -534,7 +585,7 @@ def main() -> int:
                       reflect_bin=args.reflect_bin, cwd=args.cwd)
     except Exception as exc:
         print(json.dumps({"error": str(exc), "created": 0, "updated": 0, "deleted": 0,
-                          "engine_too_old": isinstance(exc, EngineTooOld)}), flush=True)
+                          "install_fault": isinstance(exc, InstallFault)}), flush=True)
         return 1
     print(json.dumps(summary), flush=True)
     return 0
