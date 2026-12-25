@@ -2242,3 +2242,163 @@ def test_the_forms_tried_for_one_piece_are_bounded():
     value = "see " + "(" * 200 + "other/a.py" + ")" * 200 + " now"
 
     assert len(outbound._folder_lists(value)) < 60
+
+
+# ---------------------------------------------------------------- #88 follow-ups
+
+
+# A <private> tag in code is held like any other unclosed tag (fail closed): none of these may be shared.
+_FENCE_LEAKS = {
+    "inline": "Use `<private>` tags to hide text.\n",
+    "fence": "Example:\n\n```\n<private>\nnot a span\n```\n\nafter.\n",
+    "tilde_fence": "Example:\n\n~~~xml\n<private>\nnot a span\n~~~\n\nafter.\n",
+    "indented_fence": "   ```\n<private>\n   ```\nafter.\n",
+    "double_ticks": "Double ticks ``<private>`` work too.\n",
+    "escaped_backtick": "Use \\`<private>LEAKESC\\` here.\n",
+    "four_tilde_fence": "~~~~\n~~~\n<private>LEAK4T\n~~~~\n",
+    "four_tilde_then_prose": "~~~~\ncode\n~~~~\n<private>LEAKAFTER4T\n~~~~\n",
+    "tick_inside_a_matched_span": "<private>S `</private> <private>LEAKCS `\n",
+    "crlf_fence": "```\r\n<private>LEAKCRLF\r\n```\r\n",
+    "crlf_fence_pair": "```\r\nx\r\n```\r\n<private>LEAKCRLF2\r\n```\r\nx\r\n```\r\n",
+    "sentinel_character": "Use `<private>` here \ue000 and \ue0000\ue001 more.\n",
+    "code_then_real_opener": "Use `<private>` tags. Then <private>secret oops\n",
+    "open_fence": "```\n<private>secret\nnever closed fence\n",
+    "open_tick": "an open tick `<private>secret\n",
+    "code_pair_then_opener": "`<private>` `</private>` <private>secret\n",
+    "real_span_next_to_a_code_mention": "Use `<private>` tags: <private>TOPSECRET</private> done.\n",
+}
+
+
+@pytest.mark.parametrize("body", list(_FENCE_LEAKS.values()), ids=list(_FENCE_LEAKS))
+def test_a_private_tag_in_code_is_held_like_any_other_unclosed_tag(kb, body):
+    d = run_gate(make_note(kb, body=body), kb)
+
+    assert d.reasons == ["private_span_unclosed"] and d.text == ""
+
+
+def test_a_code_fence_line_in_frontmatter_does_not_make_a_body_tag_code(kb):
+    # a fence line in a YAML block scalar once paired with a body fence and hid an unclosed tag
+    raw = "---\nsummary: |\n  ```\nvisibility: shared\n---\n<private>LEAKB\nmore text\n```\n"
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert not d.allowed and "LEAKB" not in d.text
+
+
+def test_a_tag_in_frontmatter_between_a_scalar_fence_and_a_body_fence_is_held(kb):
+    raw = "---\nsummary: |\n  ```\n  <private>LEAKFM\nvisibility: shared\n---\nbody\n```\n"
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert not d.allowed and "LEAKFM" not in d.text
+
+
+def test_a_private_tag_in_code_in_frontmatter_and_in_a_sidecar_is_held(kb):
+    note = run_gate(make_note(kb, raw=_raw('summary: "Use `<private>` tags"\n')), kb)
+    side = run_gate(_sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: 'the `<private>` tag'\n"), kb)
+
+    assert not note.allowed and note.text == ""
+    assert not side.allowed and side.text == ""
+
+
+@pytest.mark.parametrize("body", [
+    "Use `&lt;private&gt;` tags to hide text.\n",
+    "Use `< private >` tags to hide text.\n",
+    "Use `<priv\u200bate>` tags to hide text.\n",
+])
+def test_a_quoted_tag_that_the_filter_does_not_read_is_shared(kb, body):
+    d = run_gate(make_note(kb, body=body), kb)
+
+    assert d.allowed and not d.private_stripped and body in d.text
+
+
+def test_a_code_quoted_opener_closed_later_is_a_real_span_and_is_removed(kb):
+    d = run_gate(make_note(kb, body="x `<private>` TOPSECRET </private> tail\n"), kb)
+
+    assert d.allowed and d.private_stripped and "TOPSECRET" not in d.text and "tail" in d.text
+
+
+@pytest.fixture(autouse=False)
+def _fresh_plugin_cfg():
+    yield
+    outbound._plugin_module("reflect_config").load_config(force_reload=True)
+
+
+def _plugin_cfg():
+    return outbound._plugin_module("reflect_config")
+
+
+def test_both_loaders_split_the_exclusion_env_var_the_same_way(tmp_path, monkeypatch, _fresh_plugin_cfg):
+    _config_env(tmp_path, monkeypatch)
+    for raw in ("one; two,three\nfour", "a,b", "a;b;c", "  x ,, ;y\r\nz  ", "only"):
+        monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", raw)
+        plugin_side = {n.casefold() for n in _plugin_cfg().load_config(force_reload=True)["sync"]["exclude_projects"]}
+
+        assert plugin_side == set(outbound.load_policy().exclude_projects), raw
+
+
+def test_other_list_variables_still_split_on_commas_only(tmp_path, monkeypatch, _fresh_plugin_cfg):
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_PROVIDERS", "a;b,c")
+
+    assert _plugin_cfg().load_config(force_reload=True)["discovery"]["enabled_providers"] == ["a;b", "c"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_sync_check_json_also_prints_the_scan_error_message_on_stderr(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    make_note(kb, "b.md", sub="locked")
+    locked = kb / "documents" / "locked"
+    locked.chmod(0)
+    try:
+        _cli_env(tmp_path, monkeypatch, home)
+        result = _sync_check(kb, "--json")
+    finally:
+        locked.chmod(0o755)
+
+    assert result.exit_code == 1 and json.loads(result.stdout)["scan_errors"] == 1
+    assert "scan errors: 1" in result.stderr and "scan errors" not in result.stdout
+
+
+def _quoted(value, times):
+    from urllib.parse import quote
+
+    for _ in range(times):
+        value = quote(value, safe="")
+    return value
+
+
+def test_text_still_changing_after_the_decode_cap_is_held(kb):
+    raw = _raw("source_path: " + json.dumps(_quoted("/x/bob/secret/a", 11)) + "\n")
+    d = run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET)
+
+    assert d.reasons == ["undecodable_value"] and d.text == ""
+
+
+def test_text_that_settles_at_the_decode_cap_is_still_matched(kb):
+    raw = _raw("source_path: " + json.dumps(_quoted("/x/bob/secret/a", 10)) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+def test_a_sidecar_value_still_changing_after_the_cap_is_held(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: " + json.dumps(_quoted("a/b", 12)) + "\n")
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["undecodable_value"]
+
+
+def test_percent_text_that_settles_early_is_not_held(kb):
+    raw = _raw("summary: " + json.dumps("100% sure, 50%25 off, a%2Fb") + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_an_exclusion_name_that_never_settles_is_a_config_error():
+    with pytest.raises(outbound.OutboundConfigError):
+        Policy(exclude_projects=frozenset({_quoted("a/b", 12)}))
+
+
+def test_the_form_cap_holds_on_every_insertion():
+    deep = "(" * 300 + "x/a" + ")" * 300
+    assert len(outbound._unwrapped(deep)) == outbound._MAX_FORMS
+    for piece in ("x/a", "(x/a)", "\"'(x/a)'\".", "(" * 46 + "x/a" + ")" * 46, "(" * 8 + "x/a" + ")" * 9,
+                  "[" * 24 + "q" + "]" * 24):
+        assert len(outbound._unwrapped(piece)) <= outbound._MAX_FORMS

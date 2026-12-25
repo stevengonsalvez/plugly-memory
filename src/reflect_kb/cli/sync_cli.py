@@ -50,6 +50,9 @@ def sync_check(kb: Path | None, as_json: bool):
         raise click.exceptions.Exit(2) from exc
     errors = report["scan_errors"] + sum(
         report[key]["held_by_reason"].get("gate_error", 0) for key in ("notes", "sidecars"))
+    if report["scan_errors"]:  # stderr in both modes, so a JSON consumer's stdout stays clean
+        click.echo(f"scan errors: {report['scan_errors']} folder(s) could not be read, so their files are missing "
+                   "from this report", err=True)
     if as_json:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
         _fail_on_gate_errors(errors)
@@ -65,9 +68,6 @@ def sync_check(kb: Path | None, as_json: bool):
     click.echo("never shared (files by class): " + (
         ", ".join(f"{k}={n}" for k, n in report["never_shared"].items()) or "none"))
     click.echo(f"gitleaks: {report['gitleaks']}; excluded projects: {report['excluded_projects']}")
-    if report["scan_errors"]:
-        click.echo(f"scan errors: {report['scan_errors']} folder(s) could not be read, so their files are missing "
-                   "from this report", err=True)
     _fail_on_gate_errors(errors)
 
 

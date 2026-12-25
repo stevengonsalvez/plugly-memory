@@ -201,8 +201,11 @@ def _bad_exclusion(name: str) -> str | None:
     """Why a name cannot be an exclusion. The text never repeats the name: reports are counts only."""
     if re.search(r"[,;\r\n]", name):
         return "looks like two names: list each name on its own"
-    if not _folders(name):
-        return "is empty once normalised (a bare separator or zero-width text): it would match nothing"
+    try:
+        if not _folders(name):
+            return "is empty once normalised (a bare separator or zero-width text): it would match nothing"
+    except _UndecodableValue:
+        return "does not settle under percent-decoding, so it could not be matched"
     return None
 
 
@@ -226,7 +229,7 @@ def load_policy() -> Policy:
     values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
-        values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", re.split(r"[,;\r\n]", env)))
+        values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", cfg.split_exclude_names(env)))
     names: set[str] = set()
     for where, value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
@@ -541,14 +544,24 @@ def _in_a_row(want: Sequence[_Alts], have: Sequence[_Alts]) -> bool:
     return any(all(_same_folder(w, have[i + j]) for j, w in enumerate(want)) for i in range(len(have) - n + 1))
 
 
+class _UndecodableValue(ValueError):
+    """Text that is still changing after the percent-decode cap: it cannot be judged, so it is held."""
+
+
+_DECODE_PASSES = 10
+
+
 def _normalised(raw: str) -> str:
     """The text a person would read: percent-decoded, NFKC, no zero-width or other format characters."""
     text = raw
-    for _ in range(10):  # an encoded %252F decodes until it is stable
+    for _ in range(_DECODE_PASSES):  # an encoded %252F decodes until it is stable
         decoded = unquote(text)
         if decoded == text:
             break
         text = decoded
+    else:
+        if unquote(text) != text:
+            raise _UndecodableValue("still changing after the percent-decode cap")
     text = unicodedata.normalize("NFKC", text)
     return "".join(c for c in text if unicodedata.category(c) != "Cf").casefold()
 
@@ -602,16 +615,17 @@ def _unwrapped(piece: str) -> set[str]:
     the one-at-a-time forms (the original is never replaced: .secret, [x]) are cut off at _MAX_FORMS.
     """
     left = piece.lstrip(_WRAP_OPEN)
-    forms = {piece, left, piece.rstrip(_WRAP_CLOSE), left.rstrip(_WRAP_CLOSE)}
+    forms = {f for f in (piece, left, piece.rstrip(_WRAP_CLOSE), left.rstrip(_WRAP_CLOSE)) if f}
     queue = deque([piece])
-    while queue and len(forms) < _MAX_FORMS:
+    while queue:
         p = queue.popleft()
         for q in ((p[1:] if p[:1] and p[0] in _WRAP_OPEN else None),
                   (p[:-1] if p[-1:] and p[-1] in _WRAP_CLOSE else None)):
             if q and q not in forms:
+                if len(forms) >= _MAX_FORMS:  # checked at every insertion, so the bound is exact
+                    return forms
                 forms.add(q)
                 queue.append(q)
-    forms.discard("")
     return forms
 
 
@@ -840,6 +854,8 @@ def gate(
         return _gate(Path(path), Path(kb), policy, home, scan, _notes)
     except (OutboundConfigError, ImportError):
         raise  # a broken install or config is not a per-file hold: the scan must not look clean
+    except _UndecodableValue:
+        return _held(_kind_or_other(Path(path), Path(kb)), "undecodable_value")
     except Exception:  # noqa: BLE001  (fail closed: one bad file must never stop a scan)
         return _held(_kind_or_other(Path(path), Path(kb)), "gate_error")
 

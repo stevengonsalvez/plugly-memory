@@ -18,6 +18,10 @@ versioning.
 
 ### Fixed
 
+- Outbound gate follow-ups (Closes #88): text that still changes after the
+  percent-decode cap is held (`undecodable_value`) instead of allowed; the per-piece form cap is exact; `sync check --json` also prints
+  `scan errors: N` on stderr; `REFLECT_SYNC_EXCLUDE_PROJECTS` is split by one rule
+  (commas, semicolons, line breaks) in the plugin cascade and the outbound gate.
 - `sync.exclude_projects` now also holds a note whose excluded project path sits
   inside quotes, backticks, brackets or markdown marks in prose, also after a
   closing quote and a comma, in a markdown link or an `href`; a name that starts
