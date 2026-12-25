@@ -20,6 +20,13 @@ sys.path.insert(0, str(_SCRIPTS))
 import drain_extract  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _kb_next_to_the_stubs(tmp_path, monkeypatch):
+    # the stubs store notes under <tmp>/documents; that is the KB the drain must find them in
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", str(tmp_path))
+    monkeypatch.delenv("REFLECT_LEARNINGS_DIR", raising=False)
+
+
 # ---- pure units: parse + render -------------------------------------------
 
 def test_parse_strips_fence_and_reads_actions():
@@ -101,11 +108,15 @@ def _claude_stub(tmp: Path, envelope: dict) -> str:
     return _stub(tmp / "claude", f"cat <<'EOF'\n{json.dumps(envelope)}\nEOF\n")
 
 
-def _reflect_stub(tmp: Path, log: Path, rc: int = 0) -> str:
-    # reflect add --force <md> --entities <yaml> : append the md path, exit rc
-    # a successful add reports the stored note on stdout like `reflect add --porcelain`
+def _reflect_stub(tmp: Path, log: Path, rc: int = 0, porcelain: bool = True) -> str:
+    # reflect add --force --porcelain <md> --entities <yaml> : append the args, exit rc
+    # a successful add reports the stored note on stdout like `reflect add --porcelain`;
+    # `add --help` lists the flag only when the engine has it (porcelain=False is engine 0.5.0)
+    flag = "  --porcelain  Also print one JSON line" if porcelain else ""
+    old = "" if porcelain else '[ "$3" = "--porcelain" ] && { echo "No such option: --porcelain" >&2; exit 2; }\n'
     return _stub(tmp / "reflect",
-                 f'echo "$@" >> {log}\n[ {rc} -ne 0 ] && exit {rc}\n'
+                 f'if [ "$2" = "--help" ]; then echo "Usage: reflect add [OPTIONS] FILE_PATH"; echo "{flag}"; exit 0; fi\n'
+                 f'{old}echo "$@" >> {log}\n[ {rc} -ne 0 ] && exit {rc}\n'
                  f'md="$4"\nmkdir -p "{tmp}/documents" && cp "$md" "{tmp}/documents/stub.md"\n'
                  f'uid=$(sed -n "s/^uid: //p" "$md" | head -1)\n'
                  f'printf \'{{"uid": "%s", "path": "%s"}}\\n\' "$uid" "{tmp}/documents/stub.md"\nexit 0\n')
@@ -301,3 +312,54 @@ def test_default_reflect_bin_finds_a_legacy_install_off_path(tmp_path, monkeypat
     assert args.reflect_bin == str(legacy)
     explicit = drain_extract._build_parser().parse_args(["--slice", "s.json", "--reflect-bin", "/opt/custom"])
     assert explicit.reflect_bin == "/opt/custom"      # the override still wins
+
+
+# ---- codex round 3 ---------------------------------------------------------
+
+_U1, _U2 = "01ARZ3NDEKTSV4RRFFQ69G5FAV", "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+
+
+def _stored(tmp: Path, name: str, uid: str) -> Path:
+    path = tmp / "documents" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"---\nuid: {uid}\ntitle: t\n---\n\nb\n")
+    return path
+
+
+def test_codex3_1_an_engine_without_porcelain_stops_the_drain_before_any_model_call(tmp_path, monkeypatch, capsys):
+    called = tmp_path / "claude-called"
+    claude = _stub(tmp_path / "claude", f"touch {called}\nexit 1\n")
+    add_log = tmp_path / "add.log"
+    old_engine = _reflect_stub(tmp_path, add_log, porcelain=False)
+    slice_f = tmp_path / "slice.txt"
+    slice_f.write_text("# slice\nuser: x\n")
+
+    with pytest.raises(drain_extract.EngineTooOld) as err:
+        drain_extract.run(slice_path=str(slice_f), transcript="/t.jsonl", session_id="s1", model="sonnet",
+                          timeout=30, claude_bin=claude, reflect_bin=old_engine, cwd=str(tmp_path))
+
+    assert "uv tool upgrade plugly-memory" in str(err.value)
+    assert not called.exists()                      # no quota spent
+    assert not add_log.exists()                     # nothing written, no rows
+
+    monkeypatch.setattr(sys, "argv", ["drain_extract.py", "--slice", str(slice_f), "--claude-bin", claude,
+                                      "--reflect-bin", old_engine, "--cwd", str(tmp_path)])
+    assert drain_extract.main() == 1
+    assert "uv tool upgrade plugly-memory" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_codex3_7_the_first_porcelain_line_is_the_stored_note_whatever_follows(tmp_path):
+    first = _stored(tmp_path, "first.md", _U1)
+    second = _stored(tmp_path, "second.md", _U2)
+    out = (json.dumps({"uid": _U1, "path": str(first)}) + "\n"
+           + json.dumps({"uid": _U2, "path": str(second)}) + "\n")       # later output of an indexer
+
+    assert drain_extract._reported_note(out) == (_U1, str(first))
+
+
+def test_codex3_7_a_reported_path_outside_the_kb_is_not_accepted(tmp_path):
+    outside = tmp_path / "elsewhere" / "n.md"
+    outside.parent.mkdir()
+    outside.write_text(f"---\nuid: {_U1}\n---\n\nb\n")
+
+    assert drain_extract._reported_note(json.dumps({"uid": _U1, "path": str(outside)}) + "\n") == ("", "")

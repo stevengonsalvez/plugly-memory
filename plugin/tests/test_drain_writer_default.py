@@ -66,6 +66,16 @@ def _big_transcript(path: Path) -> Path:
     return path
 
 
+def _engine(tmp_path: Path, porcelain: bool = True) -> Path:
+    """A stub `reflect`: `add --help` lists --porcelain only for an engine that has it."""
+    flag = "  --porcelain  Also print one JSON line" if porcelain else ""
+    stub = tmp_path / "bin" / "reflect"
+    stub.parent.mkdir(parents=True, exist_ok=True)
+    stub.write_text(f'#!/usr/bin/env bash\nif [ "$2" = "--help" ]; then echo "{flag}"; fi\nexit 0\n')
+    stub.chmod(0o755)
+    return stub
+
+
 def _run(state: Path, stub: Path, transcript: Path, **env_overrides):
     state.mkdir(parents=True, exist_ok=True)
     (state / "pending_reflections.jsonl").write_text(json.dumps({
@@ -84,6 +94,8 @@ def _run(state: Path, stub: Path, transcript: Path, **env_overrides):
         "REFLECT_QUIET_INSTALL_WARNING": "1",
         "REFLECT_DRAIN_MAX": "1",
     })
+    if "REFLECT_DRAIN_REFLECT_BIN" not in env_overrides:
+        env["REFLECT_DRAIN_REFLECT_BIN"] = str(_engine(state.parent))
     env.pop("REFLECT_DRAIN_WRITER", None)
     env.update({k: str(v) for k, v in env_overrides.items()})
     procgroup.run(["bash", str(_DRAIN)], env=env, capture_output=True,
@@ -106,6 +118,22 @@ def test_agentic_is_still_reachable(tmp_path):
     assert "extract:" not in log, (
         "REFLECT_DRAIN_WRITER=agentic no longer selects the legacy loop:\n" + log
     )
+
+
+def test_codex3_1_an_engine_without_porcelain_stops_the_run_and_leaves_the_queue_alone(tmp_path):
+    state = tmp_path / "state"
+    claude = _stub_claude(tmp_path)
+    called = tmp_path / "claude-called"
+    claude.write_text(claude.read_text().replace("cat <<", f"touch {called}\ncat <<", 1))
+    log = _run(state, claude, _big_transcript(tmp_path / "w.jsonl"),
+               REFLECT_DRAIN_REFLECT_BIN=_engine(tmp_path, porcelain=False))
+
+    assert "ENGINE TOO OLD" in log and "uv tool upgrade plugly-memory" in log
+    assert not called.exists()                                        # no model call
+    assert (state / "pending_reflections.jsonl").read_text().strip()   # still queued
+    assert not (state / "retry-count.jsonl").exists() or not (state / "retry-count.jsonl").read_text().strip()
+    poison = state / "poison-reflections.jsonl"
+    assert not poison.exists() or not poison.read_text().strip()       # nothing quarantined
 
 
 if __name__ == "__main__":

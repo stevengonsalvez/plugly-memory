@@ -1466,27 +1466,29 @@ def test_codex2_3_the_index_sees_a_same_size_replace_that_keeps_the_timestamps(k
     assert index.get("bbbbbbbb") == first and index.get("aaaaaaaa") is None
 
 
-def test_codex2_3_lookups_by_hash_do_not_scan_the_whole_index(kb):
+def test_codex2_3_lookups_by_hash_follow_creates_replaces_and_removals(kb):
     docs_dir = kb / "documents"
     for i in range(30):
         (docs_dir / f"n{i}.md").write_text(f"---\ncontent_hash: h{i}\n---\nx\n")
     index = importer_mod._HashIndex(docs_dir)
+    assert [index.get(f"h{i}") for i in range(30)] == [docs_dir / f"n{i}.md" for i in range(30)]
 
-    assert hasattr(index, "_by_hash") and index.get("h7") == docs_dir / "n7.md"
+    (docs_dir / "n7.md").unlink()                                        # removed
+    (docs_dir / "n8.md.tmp").write_text("---\ncontent_hash: h8x\n---\nx\n")
+    os.replace(docs_dir / "n8.md.tmp", docs_dir / "n8.md")               # replaced by another note
+    (docs_dir / "n99.md").write_text("---\ncontent_hash: h99\n---\nx\n")   # added by someone else
+    index.refresh()
+
+    assert index.get("h7") is None and index.get("h8") is None
+    assert index.get("h8x") == docs_dir / "n8.md" and index.get("h99") == docs_dir / "n99.md"
+    assert index.get("h9") == docs_dir / "n9.md"
 
 
-def test_codex2_4_the_expected_bytes_are_recomputed_after_a_name_clash_retry(kb, tmp_path, monkeypatch):
+def test_codex2_4_a_retry_that_lands_on_an_existing_note_never_overwrites_an_edit_made_meanwhile(
+        kb, tmp_path, monkeypatch):
     docs = kb / "documents"
     existing = docs / "existing.md"
     existing.write_text(_note("Clash", "v1", uid=_UID_A))
-    expects = []
-    real_write = note_identity.write_note
-
-    def spy(path, data, **kw):
-        expects.append(kw.get("expect"))
-        return real_write(path, data, **kw)
-
-    monkeypatch.setattr(note_identity, "write_note", spy)
     real_resolve = learnings_cli._resolve_note_target
     calls = {"n": 0}
 
@@ -1497,15 +1499,22 @@ def test_codex2_4_the_expected_bytes_are_recomputed_after_a_name_clash_retry(kb,
         return (_UID_A, existing, "uid")
 
     monkeypatch.setattr(learnings_cli, "_resolve_note_target", racing)
+    real_stored = learnings_cli._stored_text
+
+    def editor_saves_first(*args, **kw):
+        out = real_stored(*args, **kw)
+        existing.write_text(existing.read_text() + "\nan editor's line\n")     # after the target was read
+        return out
+
+    monkeypatch.setattr(learnings_cli, "_stored_text", editor_saves_first)
     (docs / "taken-name.md").write_text("someone else's")
     src = tmp_path / "src.md"
     src.write_text(_note("Clash", "v2", uid=_UID_A))
 
     result = CliRunner().invoke(cli, ["add", str(src), "--force"])
 
-    assert result.exit_code == 0, result.output
-    assert expects == [existing.read_bytes() if False else expects[0]] and expects[0] is not None
-    assert expects[0].decode().count("v1") == 1                        # compared with what was on disk
+    assert result.exit_code == 2, result.output
+    assert "an editor's line" in existing.read_text() and "v2" not in existing.read_text()
 
 
 def test_codex2_4_a_destination_that_cannot_be_read_is_never_overwritten(kb, tmp_path, monkeypatch):
@@ -1580,13 +1589,218 @@ def test_codex2_7_a_note_deleted_mid_batch_is_recreated_not_counted_as_a_duplica
     assert len(_files(kb)) == 1
 
 
-def test_codex2_7_the_occurrences_bump_compares_the_bytes_before_replacing(kb, monkeypatch):
-    first = importer_mod.ingest(FIXTURES, ["patterns"])
-    (note,) = _files(kb)[:1]
-    seen = []
-    real = note_identity.write_note
-    monkeypatch.setattr(note_identity, "write_note", lambda p, d, **kw: (seen.append(kw.get("expect")), real(p, d, **kw))[1])
+def _one_doc_source(tmp_path, text="The one problem", name="one-doc"):
+    src = tmp_path / name
+    src.mkdir()
+    row = {"id": "s0", "agent": "bot", "ts": "2026-06-01T12:00:00+00:00", "problem": text,
+           "solution": "The one solution, long enough to count", "tags": ["x"], "confidence": 0.8}
+    (src / "discoveries.jsonl").write_text(json.dumps(row) + "\n")
+    return src
 
-    importer_mod._bump_occurrences(note, 5)
 
-    assert seen and seen[0] is not None
+def test_codex2_7_an_edit_made_while_the_bump_is_building_its_text_is_kept(kb, tmp_path, monkeypatch):
+    src = _one_doc_source(tmp_path)
+    importer_mod.ingest(src, ["discoveries"])
+    (note,) = _files(kb)
+    real_dump = importer_mod.yaml.safe_dump
+    fired = {"n": 0}
+
+    def editor_saves_during_the_bump(*args, **kw):
+        fired["n"] += 1
+        if fired["n"] == 1:
+            note.write_text(note.read_text() + "\nan editor's line\n")
+        return real_dump(*args, **kw)
+
+    monkeypatch.setattr(importer_mod.yaml, "safe_dump", editor_saves_during_the_bump)
+    again = importer_mod.ingest(src, ["discoveries"])
+
+    assert again.errors == 0 and again.deduped == 1
+    assert "an editor's line" in note.read_text()
+    assert _fm(note)["occurrences"] == 2
+
+
+# ── codex round 3 ───────────────────────────────────────────────────────────
+
+
+def _flat(output: str) -> str:
+    return " ".join(output.split())
+
+
+_MULTILINE_KI = "---\ntitle: {title}\ncategory: patterns\nkey_insight: >\n  long\n  text\n---\n\nbody\n"
+
+
+def _uid_named_note(docs: Path, title: str, uid: str) -> Path:
+    path = docs / f"{okf.note_stem(title, uid)}.md"
+    path.write_text(okf.normalize_note(_note(title, "x", uid=uid), actor="t/1", now="2026-01-01T00:00:00Z"))
+    return path
+
+
+def test_codex3_2_a_note_replaced_by_another_mid_bump_is_never_bumped_for_the_wrong_text(kb, tmp_path, monkeypatch):
+    src = _one_doc_source(tmp_path)
+    importer_mod.ingest(src, ["discoveries"])
+    (note,) = _files(kb)
+    other = tmp_path / "other.md"
+    other.write_text(_note("Another note", "another body", content_hash="deadbeef", occurrences=1))
+    real_dump = importer_mod.yaml.safe_dump
+    fired = {"n": 0}
+
+    def editor_swaps_the_note(*args, **kw):
+        fired["n"] += 1
+        if fired["n"] == 1:
+            os.replace(other, note)           # a different note now has this name
+        return real_dump(*args, **kw)
+
+    monkeypatch.setattr(importer_mod.yaml, "safe_dump", editor_swaps_the_note)
+    again = importer_mod.ingest(src, ["discoveries"])
+    monkeypatch.setattr(importer_mod.yaml, "safe_dump", real_dump)
+
+    swapped = note.read_text()
+    assert "content_hash: deadbeef" in swapped and "occurrences: 1" in swapped      # not bumped for our text
+    assert again.errors == 0 and again.imported == 1 and len(_files(kb)) == 2     # our text imported again
+
+
+def test_codex3_2_two_concurrent_imports_of_one_note_leave_the_note_and_the_ledger_equal(kb, tmp_path, monkeypatch):
+    import threading
+    from reflect_kb.fleet import ledger as ledger_mod
+
+    src = _one_doc_source(tmp_path)
+    ledger = tmp_path / "ledger.json"
+    importer_mod.ingest(src, ["discoveries"], ledger_file=ledger)
+    (note,) = _files(kb)
+    barrier = threading.Barrier(2, timeout=1.5)
+    seen = threading.local()
+    real_load = ledger_mod.load_ledger
+
+    def load_after_meeting_the_other_importer(path=None):
+        if not getattr(seen, "done", False):
+            seen.done = True
+            try:
+                barrier.wait()           # both read the count together, unless the lock keeps them apart
+            except threading.BrokenBarrierError:
+                pass
+        return real_load(path)
+
+    monkeypatch.setattr(ledger_mod, "load_ledger", load_after_meeting_the_other_importer)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        importer_mod.ingest(src, ["discoveries"], ledger_file=ledger))) for _ in range(2)]
+    [th.start() for th in threads]
+    [th.join(30) for th in threads]
+    monkeypatch.setattr(ledger_mod, "load_ledger", real_load)
+
+    assert len(results) == 2 and all(r.errors == 0 and r.deduped == 1 for r in results)
+    (entry,) = real_load(ledger)["entries"].values()
+    assert entry["count"] == 3 and _fm(note)["occurrences"] == 3
+    assert len(_files(kb)) == 1
+
+
+@pytest.mark.parametrize("breaker", [
+    lambda text: "---\ntitle: [broken\n" + text[len("---\n"):],                 # a flow value in a title
+    lambda text: re.sub(r"(?m)^uid: .*$", "uid: [oops", text, count=1),           # the uid line mid-edit
+], ids=["broken title", "broken uid line"])
+def test_codex3_3_a_note_with_broken_yaml_is_not_duplicated_and_the_reason_is_reported(kb, tmp_path, breaker):
+    src = _one_doc_source(tmp_path)
+    importer_mod.ingest(src, ["discoveries"])
+    (note,) = _files(kb)
+    note.write_text(breaker(note.read_text()))                                      # mid-edit, unreadable
+    before = note.read_bytes()
+
+    again = importer_mod.ingest(src, ["discoveries"])
+
+    assert len(_files(kb)) == 1 and note.read_bytes() == before
+    assert again.imported == 0 and again.errors == 1
+    detail = again.error_details[0]
+    assert note.name in detail and "vanished" not in detail and "cannot be read" in detail
+
+
+def test_codex3_3_a_note_that_keeps_changing_is_reported_as_changing_not_as_vanished(kb, tmp_path, monkeypatch):
+    src = _one_doc_source(tmp_path)
+    importer_mod.ingest(src, ["discoveries"])
+    (note,) = _files(kb)
+    real_dump = importer_mod.yaml.safe_dump
+
+    def editor_saves_every_time(*args, **kw):
+        note.write_text(note.read_text() + "\n.\n")
+        return real_dump(*args, **kw)
+
+    monkeypatch.setattr(importer_mod.yaml, "safe_dump", editor_saves_every_time)
+    again = importer_mod.ingest(src, ["discoveries"])
+    monkeypatch.setattr(importer_mod.yaml, "safe_dump", real_dump)
+
+    assert len(_files(kb)) == 1                                   # never a second note for the same text
+    assert again.imported == 0 and again.errors == 1
+    assert "vanished" not in again.error_details[0] and "changed" in again.error_details[0]
+
+
+def test_codex3_8_a_note_renamed_to_a_dot_name_is_not_imported_again(kb, tmp_path):
+    src = _one_doc_source(tmp_path)
+    importer_mod.ingest(src, ["discoveries"])
+    (note,) = _files(kb)
+    hidden = note.with_name(".archived.md")
+    note.rename(hidden)
+    assert note_identity.note_files(kb / "documents") == [hidden]       # identity and lifecycle see it
+
+    again = importer_mod.ingest(src, ["discoveries"])
+
+    assert again.imported == 0 and again.deduped == 1
+    assert note_identity.note_files(kb / "documents") == [hidden]
+
+
+def test_codex3_4_adding_the_original_passes_and_only_the_copy_is_refused(kb):
+    docs = kb / "documents"
+    original = _uid_named_note(docs, "Orig", _UID_A)
+    copy_ = docs / "orig-copy.md"
+    copy_.write_bytes(original.read_bytes())               # cp, a sync-conflict copy, a template
+    before = original.read_bytes()
+
+    ok = CliRunner().invoke(cli, ["add", str(original)])
+    bad = CliRunner().invoke(cli, ["add", str(copy_)])
+
+    assert ok.exit_code == 0, ok.output
+    assert "orig-copy.md" in _flat(ok.output)               # the other carrier is named
+    assert bad.exit_code == 2, bad.output
+    assert original.name in _flat(bad.output) and "remove the uid" in _flat(bad.output).lower()
+    assert original.read_bytes() == before and copy_.read_bytes() == before
+
+
+def test_codex3_4_a_hard_link_is_a_separate_carrier(kb):
+    docs = kb / "documents"
+    original = _uid_named_note(docs, "Linked", _UID_A)
+    link = docs / "link.md"
+    os.link(original, link)
+
+    result = CliRunner().invoke(cli, ["add", str(link)])
+
+    assert result.exit_code == 2, result.output
+    assert os.path.samefile(original, link)                 # nothing was replaced
+
+
+def test_codex3_5_an_in_place_add_of_a_note_without_a_uid_line_warns_and_keeps_it(kb):
+    docs = kb / "documents"
+    note = docs / "legacy.md"
+    note.write_text(_MULTILINE_KI.format(title="Legacy"))   # no uid line, and keys that cannot be rewritten
+    before = note.read_bytes()
+
+    result = CliRunner().invoke(cli, ["add", str(note)])
+
+    assert result.exit_code == 0, result.output
+    assert "migrate-ids" in _flat(result.output)
+    assert note.read_bytes() == before
+
+
+def test_codex3_6_porcelain_never_reports_a_uid_the_stored_note_does_not_carry(kb, tmp_path):
+    src = tmp_path / "fresh.md"
+    src.write_text(_MULTILINE_KI.format(title="Fresh"))      # keys cannot be added: stored as it is
+    plain = tmp_path / "plain.md"
+    plain.write_text(_note("Plain", "x"))
+
+    odd = CliRunner().invoke(cli, ["add", str(src), "--porcelain"])
+    fine = CliRunner().invoke(cli, ["add", str(plain), "--porcelain"])
+
+    assert odd.exit_code == 0 and fine.exit_code == 0, odd.output + fine.output
+    by_title = {_fm(n)["title"]: n for n in _files(kb)}
+    for out, title in ((odd, "Fresh"), (fine, "Plain")):
+        reported = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+        stored = _fm(by_title[title]).get("uid")
+        assert all(r["uid"] == stored for r in reported), (title, reported, stored)
+    assert [line for line in fine.stdout.splitlines() if line.startswith("{")]      # a good note is reported
