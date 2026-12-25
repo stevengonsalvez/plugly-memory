@@ -210,6 +210,21 @@ def project_sync_settings() -> bool:
     return isinstance(table, dict) and "sync" in table and (not isinstance(table["sync"], dict) or bool(table["sync"]))
 
 
+ENV_SYNC_REFUSAL = ("REFLECT_SYNC_EXCLUDE_PROJECTS is per process and is not used for commits; "
+                    "put sync exclusions in the user config")
+
+
+def sync_refusal() -> tuple[str, str] | None:
+    """(kind, message) when a commit path must refuse, else None. The policy of a commit must be the
+    same for every writer, so nothing that depends on the writer's folder (./.reflect.toml) or on its
+    process (REFLECT_SYNC_EXCLUDE_PROJECTS) may shape it: the presence of either is a refusal."""
+    if project_sync_settings():
+        return "project", PROJECT_SYNC_REFUSAL
+    if (getenv("REFLECT_SYNC_EXCLUDE_PROJECTS") or "").strip():
+        return "env", ENV_SYNC_REFUSAL
+    return None
+
+
 def split_exclude_names(raw: str) -> list[str]:
     """REFLECT_SYNC_EXCLUDE_PROJECTS: names separated by commas, semicolons or line breaks.
 

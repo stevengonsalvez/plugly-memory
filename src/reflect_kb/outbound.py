@@ -69,8 +69,22 @@ class OutboundConfigError(ValueError):
     """The sync config cannot be read or is malformed; the gate refuses to run."""
 
 
-class ProjectSyncSettings(OutboundConfigError):
-    """./.reflect.toml sets a sync.* key: sync commands refuse rather than guess which folder's rules apply."""
+class SyncSettingsRefused(OutboundConfigError):
+    """A setting that differs per writer is present: commit paths refuse rather than guess whose rules apply."""
+
+    kind = ""
+
+
+class ProjectSyncSettings(SyncSettingsRefused):
+    """./.reflect.toml sets a sync.* key (it belongs to the folder a write ran from)."""
+
+    kind = "project"
+
+
+class EnvSyncSettings(SyncSettingsRefused):
+    """REFLECT_SYNC_EXCLUDE_PROJECTS is set (it belongs to one process)."""
+
+    kind = "env"
 
 
 # ---------------------------------------------------------------------------
@@ -217,8 +231,9 @@ def load_policy(*, user_only: bool = False) -> Policy:
     """Read the sync policy from every reflect.toml layer plus the environment.
 
     user_only is what every commit path uses (commit on write, retries, --commit-existing): the
-    policy then comes from the user-level layers and the environment only, the same for every
-    writer, and a ./.reflect.toml that sets any sync.* key raises ProjectSyncSettings.
+    policy then comes from the user-level config files only, the same for every writer. A
+    ./.reflect.toml that sets any sync.* key raises ProjectSyncSettings, and a set
+    REFLECT_SYNC_EXCLUDE_PROJECTS raises EnvSyncSettings: neither is the same for every writer.
 
     Exclusions are the union of all layers (a layer can only add). The opt-out
     sync.allow_without_gitleaks is read from user-level layers only: a
@@ -229,8 +244,8 @@ def load_policy(*, user_only: bool = False) -> Policy:
     """
     cfg = _plugin_module("reflect_config")
     try:
-        if user_only and cfg.project_sync_settings():
-            raise ProjectSyncSettings(cfg.PROJECT_SYNC_REFUSAL)
+        if user_only and (refusal := cfg.sync_refusal()):
+            raise (ProjectSyncSettings if refusal[0] == "project" else EnvSyncSettings)(refusal[1])
         lists = cfg.layer_values("sync", "exclude_projects")
         flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
@@ -240,7 +255,7 @@ def load_policy(*, user_only: bool = False) -> Policy:
         lists = [(level, v) for level, v in lists if level != "project"]
         flags = [(level, v) for level, v in flags if level != "project"]
     values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
-    env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+    env = None if user_only else cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
         values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", cfg.split_exclude_names(env)))
     names: set[str] = set()

@@ -17,15 +17,18 @@ A marker is a record of the note path plus a stamp that changes on every enqueue
 reads the stamp before it gates a note and clears the marker only if the stamp is unchanged, so a
 note queued again while an older version was being committed stays queued. Enqueue and clear
 take the same small lock. The sync policy does not live in the marker: it is the same for every
-writer (user-level config and environment).
+writer (the user-level config files; a project-level setting or REFLECT_SYNC_EXCLUDE_PROJECTS
+makes the commit paths refuse, and the refusal is recorded here so `sync status` shows it).
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -136,6 +139,61 @@ def rotate(note: Path) -> None:
         pass
 
 
+NOTICES = {
+    "project": "project-level sync settings are not used; put them in the user config",
+    "env": "REFLECT_SYNC_EXCLUDE_PROJECTS is per process and is not used for commits; "
+           "put sync exclusions in the user config",
+    "config": "the sync config cannot be read",
+}
+_told: set[str] = set()
+
+
+def notice(kind: str) -> str:
+    return f"sync: note not committed to the outbox: {NOTICES.get(kind, kind)} (see sync status)"
+
+
+def record_refusal(kind: str) -> None:
+    """Remember that a write was not committed and why (a reason class and a count, nothing else)."""
+    path = sync_dir() / "refusal.json"
+    with _QueueLock():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data = {"reason": kind, "count": int(data.get("count", 0)) + 1 if isinstance(data, dict) else 1,
+                "last": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")}
+        fd, tmp = tempfile.mkstemp(dir=sync_dir(), prefix=".refusal.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+
+
+def read_refusal() -> dict | None:
+    try:
+        data = json.loads((sync_dir() / "refusal.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("reason") else None
+
+
+def clear_refusal() -> None:
+    try:
+        (sync_dir() / "refusal.json").unlink()
+    except FileNotFoundError:
+        pass
+
+
+def tell_once(kind: str) -> None:
+    """Say on stderr, once per process, that a note was not committed."""
+    if kind not in _told:
+        _told.add(kind)
+        print(notice(kind), file=sys.stderr)
+
+
 def entries() -> list[Path | None]:
     """Every queue marker, oldest first, as its note; None for a torn marker."""
     try:
@@ -156,11 +214,16 @@ def notify(note: Path) -> None:
     try:
         import reflect_config
 
-        if not reflect_config.sync_enabled() or reflect_config.project_sync_settings():
+        if not reflect_config.sync_enabled():
             return
         note = Path(os.path.abspath(note))
         kb = next((p.parent for p in note.parents if p.name == "documents"), None)
         if kb is None or not same_kb(kb):
+            return
+        refusal = reflect_config.sync_refusal()
+        if refusal is not None:
+            record_refusal(refusal[0])
+            tell_once(refusal[0])
             return
     except Exception:  # noqa: BLE001  (a broken config reads as off)
         return
