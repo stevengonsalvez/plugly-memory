@@ -87,7 +87,7 @@ class Box:
         monkeypatch.setenv("SHIM_FAIL_MATCH", str(self.fail_match))
         monkeypatch.setenv("REAL_GIT", REAL_GIT)
         for name in ("REFLECT_LEARNINGS_DIR", "PLUGLY_MEMORY_LEARNINGS_DIR", "CLAUDE_CONFIG_DIR",
-                     "REFLECT_SYNC_ENABLED", "REFLECT_CONFIG"):
+                     "REFLECT_SYNC_ENABLED", "REFLECT_CONFIG", "REFLECT_SYNC_EXCLUDE_PROJECTS"):
             monkeypatch.delenv(name, raising=False)
         monkeypatch.setattr(learnings_cli, "DEFAULT_REPO_PATH", home / ".learnings")
         monkeypatch.setattr(learnings_cli, "_sync_qmd", lambda: None)
@@ -647,7 +647,8 @@ def test_a_project_level_sync_key_makes_every_sync_command_refuse(box, monkeypat
 
 def status_json_raw(box: Box) -> dict:
     """status --json whatever its exit code (a refusing status still prints the report)."""
-    return json.loads(box.sync("status", "--json").output.split("project-level")[0])
+    out = box.sync("status", "--json").output
+    return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
 
 
 def test_sync_check_warns_about_a_project_level_sync_key_and_stays_read_only(box, monkeypatch):
@@ -777,7 +778,9 @@ def test_a_user_config_error_stops_the_whole_run_and_touches_nothing(box):
     commits = box.commits()
     box.add("Written under a broken config")
     assert box.commits() == commits                                  # nothing committed, nothing removed
-    assert status_json(box)["pending"] == 1                          # the new note waits for the config fix
+    report = status_json(box)
+    assert report["pending"] == 0                                    # a broken config leaves no queue marker
+    assert report["refused"]["reason"] == "config" and report["stale"] == 1   # but it is visible
 
 
 def test_commit_existing_removes_what_was_deleted_locally_after_a_complete_walk(box):
@@ -817,3 +820,128 @@ def test_commit_existing_removes_nothing_after_a_partial_walk(box):
         locked.chmod(0o755)
     assert result.exit_code == 1 and "removed: 0" in result.output
     assert rel in box.tracked()                                      # the walk was incomplete: nothing removed
+
+
+# ================================================================ round 4
+
+ENV_REFUSAL = "put sync exclusions in the user config"
+
+
+def test_an_env_exclusion_of_one_writer_cannot_leak_to_another(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.fail_all_flag.write_text("")
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "secretproj")
+    box.add("Secret note", project="secretproj")                     # writer X: the commit path refuses
+    assert status_json_raw(box)["pending"] == 0                      # and queues nothing
+    monkeypatch.delenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+    box.fail_all_flag.unlink()
+
+    box.add("Other note")                                            # writer Y: no env var
+
+    shared = [t for t in box.tracked() if t.endswith(".md")]
+    assert len(shared) == 1 and "other-note" in shared[0]            # HEAD never holds the excluded note
+    report = status_json(box)
+    assert report["refused"]["reason"] == "env" and report["refused"]["count"] == 1   # visible from a clean env
+    assert report["stale"] == 1                                      # the note that was not committed
+
+
+def test_every_sync_command_refuses_while_the_exclusion_env_var_is_set(box, monkeypatch):
+    box.enable()
+    box.init()
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "secretproj")
+    for args in (("init", "--local", str(box.outbox_dir)), ("init", "--commit-existing"), ("status",)):
+        result = box.sync(*args)
+        assert result.exit_code == 2, args
+        assert ENV_REFUSAL in result.output
+    assert len(box.commits()) == 1
+
+
+def test_sync_check_still_reads_the_exclusion_env_var_and_warns(box, monkeypatch):
+    box.allow_no_scanner()
+    box.add("Excluded by env", project="secretproj")
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "secretproj")
+    result = box.sync("check", "--json")
+    assert result.exit_code == 0, result.output
+    assert ENV_REFUSAL in result.output
+    assert json.loads(result.output[result.output.index("{"):])["notes"]["held_by_reason"] == {"excluded_project": 1}
+
+
+def test_a_refusal_is_visible_in_status_from_any_folder_and_cleared_by_commit_existing(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Shared before")
+    folder = box.tmp / "proj"
+    folder.mkdir()
+    (folder / ".reflect.toml").write_text("[sync]\nexclude_projects = []\n")
+    monkeypatch.chdir(folder)
+    box.add("Written while refused")                                 # project-level setting
+    monkeypatch.chdir(box.tmp)                                       # another folder, clean
+    report = status_json(box)
+    assert report["refused"]["reason"] == "project" and report["refused"]["count"] == 1
+    assert report["stale"] == 1 and "documents/" not in json.dumps(report)   # counts and a reason class only
+
+    assert box.sync("init", "--commit-existing").exit_code == 0
+    assert status_json(box)["refused"] is None
+
+
+def test_the_writer_is_told_once_that_its_note_was_not_committed(box, monkeypatch):
+    box.enable()
+    box.init()
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "secretproj")
+    src = box.tmp / "w.md"
+    src.write_text("---\ntitle: Warned\ncategory: patterns\nkey_insight: k\n---\n\nbody\n")
+    result = CliRunner().invoke(cli, ["add", str(src), "--force"])
+    assert result.exit_code == 0 and result.output.count(ENV_REFUSAL) == 1
+
+
+def test_fleet_import_warns_once_for_the_whole_run(box, monkeypatch, capsys):
+    box.enable()
+    box.init()
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "secretproj")
+    result = importer_mod.ingest(FIXTURES, ["patterns", "discoveries", "corrections"])
+    assert result.imported > 1
+    assert capsys.readouterr().err.count(ENV_REFUSAL) == 1
+
+
+def test_commit_existing_clears_the_records_of_deleted_notes_that_were_held(box):
+    box.enable()
+    box.init()
+    box.add("Held and gone", visibility="local")
+    note = box.note_for("Held and gone")
+    assert status_json(box)["held"]["total"] == 1
+    note.unlink()
+    note.with_name(note.stem + ".entities.yaml").unlink(missing_ok=True)
+    assert status_json(box)["stale"] == 1
+
+    assert box.sync("init", "--commit-existing").exit_code == 0
+
+    report = status_json(box)
+    assert report["held"]["total"] == 0 and report["stale"] == 0
+
+
+def test_a_note_deleted_while_its_commit_runs_is_reconciled_not_forgotten(box, monkeypatch):
+    from reflect_kb import outbox
+
+    box.enable()
+    box.init()
+    box.add("Deleted mid commit")
+    note = box.note_for("Deleted mid commit")
+    note.write_text(note.read_text() + "\nedited so a commit is needed\n")
+    rel = f"documents/{note.name}"
+    real_git = outbox.git
+
+    def git_that_loses_the_note(repo, *args, **kw):
+        if args and args[0] == "commit":
+            note.unlink()                                            # the user deletes it while git commits
+        return real_git(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "git", git_that_loses_the_note)
+        assert outbox.commit_on_write(box.kb, note) == "committed"
+
+    assert rel in box.tracked()                                      # the edit was committed before the delete
+    assert status_json(box)["stale"] == 1                            # and the outbox knows it is behind
+    result = box.sync("init", "--commit-existing")
+    assert "removed: 1" in result.output and rel not in box.tracked()
+    assert status_json(box)["stale"] == 0
