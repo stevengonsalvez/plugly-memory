@@ -14,9 +14,10 @@ reason stays in the local held.json and only counts are shown. Git history keeps
 shared version: removal stops sharing, it does not scrub what was already committed.
 
 Never block a write: the note is saved before anything here runs. A failed commit queues the
-note (sync_queue), and a retry gates it again under the same policy as every other write:
-user-level config and environment only, never the folder a write ran from (a ./.reflect.toml
-that sets any sync.* key makes sync refuse). A queue entry is cleared only when HEAD matches
+note (sync_queue), and a retry gates it again under the same policy as every other write: the
+one stored with the outbox (policy.json, resolved from the user-level config at init and by
+policy --refresh), never a config file, variable or folder of the writer (a ./.reflect.toml
+that sets any sync.* key, or a set REFLECT_SYNC_EXCLUDE_PROJECTS, makes sync refuse). A queue entry is cleared only when HEAD matches
 the gate's decision and nobody queued the note again meanwhile. With sync.enabled off (the default) nothing here starts a
 process, writes state or touches git.
 
@@ -244,6 +245,12 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         raise RemoteRefused("remote sync arrives in slice 4: only a local folder is accepted")
     host = host_id()
     kb_real = _real(Path(kb))
+    resolved = None
+    if not (sync_dir() / "policy.json").is_file():     # resolved once, here; policy --refresh updates it
+        try:
+            resolved = outbound.load_policy(user_only=True)
+        except outbound.OutboundConfigError as exc:
+            raise OutboxError(f"the sync policy cannot be resolved: {exc}") from exc
     bound = bound_kb()
     if bound is not None and bound != kb_real:
         raise OutboxError("this machine's outbox is bound to another KB")
@@ -276,6 +283,8 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
             git(repo, "commit", "-q", "-m", "sync: update ignore rules", "--", ".gitignore")
             _update_state(commits=1)
         _write_state(sync_dir() / "config.json", json.dumps({"outbox": str(repo), "kb": str(kb_real)}))
+        if resolved is not None:
+            _store_policy(resolved)
     return repo
 
 
@@ -415,12 +424,15 @@ def _attempt(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, *, requeu
 _last_refusal = ""
 
 
-def _refuse(kind: str) -> str:
-    """Record that a write was not committed and why; the caller says so once."""
+def _refuse(kind: str, note: Path | None = None) -> str:
+    """Record that a write was not committed and why; the caller says so once. An already queued copy
+    of the note is suspended, so no other writer's retry commits what this one was refused."""
     global _last_refusal
     _last_refusal = kind
     with contextlib.suppress(Exception):
         _queue().record_refusal(kind)
+        if note is not None:
+            _queue().suspend(note)
     return "refused"
 
 
@@ -450,11 +462,11 @@ def commit_on_write(kb: Path, note: Path, *, policy: Any = None, scan: Any = Non
             return "outside"
         try:
             if policy is None:
-                policy = outbound.load_policy(user_only=True)
+                policy = outbound.load_stored_policy()
         except outbound.SyncSettingsRefused as exc:
-            return _refuse(exc.kind)                   # fail closed, and queue nothing new
+            return _refuse(exc.kind, note)             # fail closed, and queue nothing new
         except (outbound.OutboundConfigError, ImportError):
-            return _refuse("config")                   # a broken config leaves no marker either
+            return _refuse("config", note)             # a damaged policy leaves no marker either
         ours = True
         with _locked(repo):
             outcome = _attempt(repo, kb, note, policy, scan)
@@ -506,7 +518,10 @@ def commit_existing(kb: Path, *, policy: Any = None, scan: Any = None) -> dict[s
     if _real(kb) != bound_kb():
         raise OutboxError("this machine's outbox is bound to another KB")
     if policy is None:
-        policy = outbound.load_policy(user_only=True)
+        policy = outbound.load_stored_policy()
+    queue = _queue()
+    gen = queue.refusal_gen()                          # a refusal that arrives during the run must survive it
+    queue.rearm_all()                                  # a valid policy is in force: suspended entries may commit again
     notes, unreadable = _walk_notes(kb)
     committed = failed = held_notes = removed = 0
     held: Counter[str] = Counter()
@@ -521,23 +536,25 @@ def commit_existing(kb: Path, *, policy: Any = None, scan: Any = None) -> dict[s
             held.update(outcome.held)
         if not unreadable and not failed:              # only a complete walk proves a note is gone
             seen = {n.relative_to(kb).as_posix() for n in notes}
+            failed_rels: set[str] = set()
             for rel in sorted(_head_notes(repo) - seen):
                 if os.path.lexists(kb / rel):
                     continue
                 outcome = _attempt(repo, kb, kb / rel, policy, scan)
                 if outcome is None:
                     failed += 1
+                    failed_rels.add(rel)               # its record must stay: the lag is still real
                 else:
                     removed += outcome.committed
             held_rec = _read_json(sync_dir() / "held.json", {})
             synced_rec = _read_json(sync_dir() / "synced.json", {})
-            for rel in sorted((set(held_rec) | set(synced_rec)) - seen):   # records of notes that are gone
+            for rel in sorted((set(held_rec) | set(synced_rec)) - seen - failed_rels):   # records of gone notes
                 if not os.path.lexists(kb / rel):
                     _record_held(rel, outbound.Decision(False), True)
                     _record_synced(rel, None)
             if not failed:
                 with contextlib.suppress(Exception):
-                    _queue().clear_refusal()           # a full reconcile under a valid policy catches up
+                    queue.clear_refusal(gen)           # a full reconcile under a valid policy catches up
     return {"notes": len(notes), "committed": committed, "held_notes": held_notes, "removed": removed,
             "held_by_reason": dict(sorted(held.items())), "failed": failed + unreadable}
 
@@ -575,6 +592,48 @@ def _stale(kb: Path | None) -> int | None:
     return sum(1 for n in notes if synced.get(n.relative_to(kb).as_posix()) != _digest(n)) + len(set(synced) - seen)
 
 
+def _current_policy() -> outbound.Policy | None:
+    """What the user config says now, or None when it cannot be read (status never raises)."""
+    try:
+        return outbound.load_policy(user_only=True)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _policy_status(repo: Path | None) -> dict[str, Any]:
+    """Counts only: is a policy stored, how many exclusions, and does the user config say something else."""
+    if repo is None:
+        return {"stored": False, "valid": False, "exclusions": 0, "drift": None}
+    try:
+        stored = _queue().read_policy()
+    except ValueError:
+        return {"stored": (sync_dir() / "policy.json").is_file(), "valid": False, "exclusions": 0, "drift": None}
+    current = _current_policy()
+    drift = None if current is None else outbound.policy_digest(current) != stored["hash"]
+    return {"stored": True, "valid": True, "exclusions": len(stored["exclude_projects"]), "drift": drift}
+
+
+def refresh_policy(kb: Path, *, scan: Any = None) -> dict[str, Any]:
+    """Re-read the user-level sync settings into the stored policy, then reconcile under it.
+
+    The write of policy.json is not a git commit. The reconcile is commit_existing: newly excluded
+    notes leave HEAD, suspended queue entries are armed again, and a refusal is cleared."""
+    if outbox_repo() is None:
+        raise OutboxError("run sync init first")
+    if _real(Path(kb)) != bound_kb():
+        raise OutboxError("this machine's outbox is bound to another KB")
+    policy = outbound.load_policy(user_only=True)
+    _store_policy(policy)
+    return commit_existing(kb, scan=scan)
+
+
+def _store_policy(policy: outbound.Policy) -> None:
+    cfg = plugin_module("reflect_config")
+    sources = [str(path) for level, path, _ in cfg.layer_files() if level == "user" and path.is_file()]
+    _queue().write_policy(sorted(policy.exclude_projects), policy.allow_without_gitleaks, sources)
+    os.chmod(sync_dir() / "policy.json", 0o600)
+
+
 def status() -> dict[str, Any]:
     """Counts only: no titles, no paths, no hold detail beyond the reason names."""
     repo = outbox_repo()
@@ -589,8 +648,10 @@ def status() -> dict[str, Any]:
         "shared": {"notes": _count(docs, ".md"), "sidecars": _count(docs, outbound.SIDECAR_SUFFIX)},
         "held": {"total": len(held), "by_reason": dict(sorted(by_reason.items()))},
         "refused": _queue().read_refusal(),
-        "pending": len(queued),
-        "queue_corrupt": sum(1 for note in queued if note is None),
+        "pending": sum(1 for e in queued if not e.suspended),
+        "suspended": sum(1 for e in queued if e.suspended),
+        "queue_corrupt": sum(1 for e in queued if e.note is None),
+        "policy": _policy_status(repo),
         "stale": _stale(bound_kb()) if repo else None,
         "stale_lock": repo is not None and _stale_git_lock(repo),
         "stale_locks_cleared": int(state.get("stale_locks_cleared", 0)),

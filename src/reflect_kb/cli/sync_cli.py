@@ -44,6 +44,9 @@ def sync_check(kb: Path | None, as_json: bool):
             click.echo(f"warning: {warning}", err=True)
         if refusal := plugin_module("reflect_config").sync_refusal():   # the report holds more for it; commits refuse
             click.echo(f"warning: {refusal[1]}", err=True)
+        if outbox.status()["policy"]["drift"]:
+            click.echo("warning: the user sync config differs from the stored policy; "
+                       "run reflect sync policy --refresh", err=True)
         report = outbound.scan_kb(root, policy=policy)
     except outbound.OutboundConfigError as exc:
         click.echo(f"sync config error, nothing would be shared: {exc}", err=True)
@@ -133,6 +136,43 @@ def sync_init(local: str | None, kb: Path | None, commit_existing: bool):
             raise click.exceptions.Exit(1)
 
 
+@sync_group.command("policy")
+@click.option("--refresh", is_flag=True, help="Re-read the user-level sync settings into the stored policy, then reconcile")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_policy(refresh: bool, kb: Path | None):
+    """Show or refresh the sync policy stored with the outbox.
+
+    Every commit path uses only the stored policy (resolved once by sync init), so two writers
+    can never decide differently. After you change the user-level sync settings, run
+    --refresh: it stores the new policy and reconciles (notes that are now excluded leave the
+    outbox). Counts only; refuses while a project-level sync.* key or
+    REFLECT_SYNC_EXCLUDE_PROJECTS exists.
+
+    Examples:
+        reflect sync policy
+        reflect sync policy --refresh
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    if not refresh:
+        info = outbox.status()["policy"]
+        click.echo(f"stored policy: {'valid' if info['valid'] else 'missing or damaged'}; "
+                   f"exclusions: {info['exclusions']}; drift: {info['drift']}")
+        return
+    try:
+        counts = outbox.refresh_policy(_kb_root(kb))
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(f"policy refresh stopped, the stored policy is unchanged: {exc}", err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"policy refreshed; notes: {counts['notes']}; committed: {counts['committed']}; "
+               f"held back: {counts['held_notes']}; removed: {counts['removed']}; failed: {counts['failed']}")
+    for reason, n in counts["held_by_reason"].items():
+        click.echo(f"  held: {reason}: {n}")
+    if counts["failed"]:
+        raise click.exceptions.Exit(1)
+
+
 @sync_group.command("status")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
 def sync_status(as_json: bool):
@@ -159,7 +199,12 @@ def sync_status(as_json: bool):
     if report["refused"]:
         click.echo(f"refused: {report['refused']['count']} writes not committed ({report['refused']['reason']} setting); "
                    "fix the setting, then run sync init --commit-existing")
-    click.echo(f"pending: {report['pending']}" + (f" ({report['queue_corrupt']} unreadable)" if report["queue_corrupt"] else ""))
+    click.echo(f"pending: {report['pending']}" + (f" ({report['queue_corrupt']} unreadable)" if report["queue_corrupt"] else "")
+               + (f"; suspended: {report['suspended']}" if report["suspended"] else ""))
+    if report["initialised"] and not report["policy"]["valid"]:
+        click.echo("policy: the stored policy is missing or damaged; commits are refused (run reflect sync policy --refresh)")
+    elif report["policy"]["drift"]:
+        click.echo("policy: the user sync config differs from the stored policy; run reflect sync policy --refresh")
     if report["stale"]:
         click.echo(f"stale: {report['stale']} notes changed since they were last committed "
                    "(run sync init --commit-existing)")
