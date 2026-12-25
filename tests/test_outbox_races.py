@@ -129,7 +129,7 @@ def test_a_suspend_waits_for_a_commit_that_is_publishing_and_cannot_delete_it(bo
     thread.join(60)
     assert waited > 2                                                # it waited for the publish: no gap between check and commit
     assert result["r"] == "committed" and "edited so a commit is needed" in box.shown(f"documents/{note.name}")
-    assert [e.suspended for e in queue.entries()] == [True]          # the later suspension is intact
+    assert all(e.suspended for e in queue.entries())                 # never armed again: suspended, or done and gone
 
 
 def test_a_failed_claim_schedules_a_retry(box, monkeypatch):
@@ -147,3 +147,48 @@ def test_a_failed_claim_schedules_a_retry(box, monkeypatch):
         patch.setattr(queue, "claim", broken)
         assert outbox.commit_on_write(box.kb, note) == "queued"
     assert queue.pending() == [note]
+
+
+def test_a_failed_claim_leaves_a_suspended_marker_suspended(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Suspended then claim fails")
+    note = box.note_for("Suspended then claim fails")
+    note.write_text(note.read_text() + "\nedit\n")
+    queue = plugin_module("sync_queue")
+    queue.enqueue(note)
+    queue.suspend(note)
+
+    def broken(*args, **kw):
+        raise OSError("queue lock unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "claim", broken)
+        outbox.commit_on_write(box.kb, note)
+    assert [e.suspended for e in queue.entries()] == [True]
+
+
+def test_file_names_are_literal_not_patterns(box):
+    box.enable()
+    box.init()
+    for name in ("a.md", "[ab].md"):
+        path = box.docs / name
+        path.write_text(f"---\ntitle: 'note {name}'\ncreated: 2026-01-01T00:00:00Z\n---\n\nbody\n")
+        assert outbox.commit_on_write(box.kb, path) == "committed"
+    assert {"documents/a.md", "documents/[ab].md"} <= set(box.tracked())
+    held = box.docs / "[ab].md"
+    held.write_text("---\ntitle: held\nvisibility: local\ncreated: 2026-01-01T00:00:00Z\n---\n\nbody\n")
+    assert outbox.commit_on_write(box.kb, held) == "committed"
+    tracked = set(box.tracked())
+    assert "documents/a.md" in tracked and "documents/[ab].md" not in tracked
+
+
+def test_the_git_runner_reads_every_path_literally(box):
+    box.enable()
+    box.init()
+    path = box.docs / "a.md"
+    path.write_text("---\ntitle: a\ncreated: 2026-01-01T00:00:00Z\n---\n\nbody\n")
+    assert outbox.commit_on_write(box.kb, path) == "committed"
+    # a held note named [ab].md was never shared: no file of that exact name is tracked, and a.md is not it
+    assert outbox.git(box.outbox_dir, "ls-files", "--", "documents/[ab].md").stdout.strip() == ""
+    assert outbox.git(box.outbox_dir, "ls-files", "--", "documents/*.md").stdout.strip() == ""

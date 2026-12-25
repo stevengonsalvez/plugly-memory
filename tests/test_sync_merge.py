@@ -485,7 +485,7 @@ def test_a_merge_keeps_this_machines_copy_when_the_incoming_edit_is_held(machine
     machines.write("b", "documents/n.md", note({"tag": "mine", "updated": "2026-02-01T00:00:00Z"}))
     machines.write("a", "documents/n.md", note({"tag": "x", "visibility": "local", "updated": "2026-03-01T00:00:00Z"}))
     result = machines.pull("b", "a")
-    assert result.ok and result.dropped == 1
+    assert result.ok and result.dropped_by_reason["visibility_local"] == 1
     assert keys(machines.text("b", "documents/n.md"))["tag"] == "mine"       # restored, not taken
 
 
@@ -541,3 +541,68 @@ def test_the_driver_is_reinstalled_when_it_was_changed(tmp_path, monkeypatch):
     run(repo, "config", "merge.reflect-note.driver", "false")
     box.add("A write reinstalls it")
     assert "reflect_kb.sync_merge note" in run(repo, "config", "--get", "merge.reflect-note.driver")
+
+
+# ================================================================ round 3
+
+SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8"
+
+
+def record_exists(machines, who: str) -> bool:
+    return f"conflicts/{UID}.yaml" in machines.tracked(who)
+
+
+def test_a_record_that_cannot_be_kept_keeps_this_machines_copy_of_the_note(machines):
+    machines.write("a", "documents/n.md", note({"tag": SECRET, "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "from-b", "updated": "2026-03-01T00:00:00Z"}))
+    mine = machines.text("b", "documents/n.md")
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped >= 1
+    assert machines.text("b", "documents/n.md") == mine              # the losing edit is not silently lost
+    assert not record_exists(machines, "b") and clean(machines.repos["b"])
+
+
+def test_a_record_follows_the_project_policy_of_its_note(machines):
+    machines.write("a", "documents/n.md", note({"project": "secretproj", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"project": "open", "updated": "2026-03-01T00:00:00Z"}))
+    policy = outbound.Policy(frozenset({"secretproj"}), True)
+    result = machines.pull("b", "a", policy=policy)
+    assert result.ok and result.dropped >= 1
+    assert not record_exists(machines, "b")                          # the excluded value never reaches conflicts/
+    assert "secretproj" not in run(machines.repos["b"], "grep", "-l", "secretproj", "HEAD", check=False)
+
+
+def test_a_note_that_is_dropped_leaves_no_record(machines):
+    machines.write("a", "documents/n.md", note({"visibility": "local", "tag": "x", "updated": "2026-03-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "mine", "updated": "2026-02-01T00:00:00Z"}))
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped >= 1 and not record_exists(machines, "b")
+    assert keys(machines.text("b", "documents/n.md"))["tag"] == "mine"
+
+
+def test_a_failed_cleanup_stops_the_merge_and_is_visible_and_the_spool_is_kept(machines):
+    machines.write("a", "documents/n.md", note({"tag": "A", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "B", "updated": "2026-03-01T00:00:00Z"}))
+    repo = machines.repos["b"]
+    run(repo, "fetch", "-q", str(machines.repos["a"]), "+refs/heads/host/a:refs/sync/a")
+    run(repo, "merge", "--no-ff", "--no-commit", "refs/sync/a", check=False)       # a merge left in progress
+    spool = repo / ".git" / sync_merge.SPOOL_DIR
+    spool.mkdir(exist_ok=True)
+    (spool / "conflict-keep.json").write_text("{}")
+    lock = repo / ".git" / "index.lock"
+    lock.write_text("")                                                          # git cannot clean up now
+    result = machines.pull("b", "a")
+    assert not result.ok and result.reason == "cleanup"
+    assert (spool / "conflict-keep.json").exists()                                # the evidence stays
+    assert outbox_merge.stuck(repo) is True
+    lock.unlink()
+    again = machines.pull("b", "a")
+    assert again.ok and outbox_merge.stuck(repo) is False
+
+
+def test_a_type_change_with_the_same_text_is_kept():
+    base = "---\nuid: U1\ncreated: 2026-01-01\nupdated: 2026-01-01T00:00:00Z\n---\n\nbody\n"
+    theirs = base.replace("created: 2026-01-01", 'created: "2026-01-01"')         # a string now, not a date
+    ours = base.replace("body", "body2")
+    out = sync_merge.merge_note(base, ours, theirs, "documents/n.md")
+    assert "created: '2026-01-01'" in out.text and "body2" in out.text           # still a string, not a date
