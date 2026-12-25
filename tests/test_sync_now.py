@@ -723,3 +723,116 @@ def test_an_unreadable_held_back_list_stops_the_sync_and_shows_in_status(fleet, 
     assert result.exit_code == 1 and "held-back list" in result.output
     assert plain_git(fleet.hub, "rev-parse", "main") == hub_head                       # nothing was published on a guess
     assert fleet.status("b")["sync"]["held_list_damaged"] is True
+
+
+# ================================================================ round 3: later policy, links, recovery, orphan sidecars
+
+
+def on_main(fleet):
+    return plain_git(fleet.hub, "ls-tree", "-r", "--name-only", "main").split()
+
+
+def exclude(fleet, name, project):
+    (fleet.state(name) / "reflect.toml").write_text(
+        f'[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = ["{project}"]\n')
+    assert fleet.sync(name, "policy", "--refresh").exit_code == 0
+
+
+def test_a_stricter_policy_later_does_not_remove_a_note_that_came_from_another_machine(fleet):
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    (rel,) = md(fleet, "a")
+    assert rel in fleet.tracked("b")
+    exclude(fleet, "b", "secretproj")
+    assert fleet.now("b").exit_code == 0
+    assert rel in on_main(fleet)                                      # b's new setting is b's view only
+    assert rel not in fleet.tracked("b")                              # b no longer holds it
+    assert fleet.status("b")["sync"]["dropped"] >= 1
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert rel in on_main(fleet)
+
+
+def test_a_stricter_policy_later_still_removes_what_this_machine_shared_itself(fleet):
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    fleet.add("b", "My own", project="secretproj")
+    assert fleet.now("b").exit_code == 0
+    (rel,) = md(fleet, "b")
+    assert rel in on_main(fleet)
+    exclude(fleet, "b", "secretproj")                                 # the owner takes it back
+    assert fleet.now("b").exit_code == 0
+    assert rel not in on_main(fleet)
+
+
+def test_a_held_back_path_that_becomes_a_link_on_main_is_not_put_back(fleet):
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Held", project="secretproj")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    (rel,) = md(fleet, "a")
+    repo = fleet.outbox_dir("a")
+    (repo / rel).unlink()
+    (repo / rel).symlink_to("../x")
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "now a link")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert "120000" not in plain_git(fleet.hub, "ls-tree", "-r", "main")
+
+
+def test_a_half_finished_merge_is_cleaned_up_before_the_held_back_paths_are_looked_at_again(fleet, monkeypatch):
+    from reflect_kb import outbox_merge
+
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    fleet.add("a", "Another")
+    assert fleet.now("a").exit_code == 0
+    (fleet.state("b") / "reflect.toml").write_text("[sync]\nenabled = true\nallow_without_gitleaks = true\n")
+    assert fleet.sync("b", "policy", "--refresh").exit_code == 0                       # the policy hash changed
+    repo = fleet.outbox_dir("b")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    plain_git(repo, "merge", "--no-ff", "--no-commit", "refs/sync/main", check=False)  # a crash left a merge in progress
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+    real = outbox_merge.retake
+    seen = []
+
+    def spy(repo_, *args, **kw):
+        seen.append((repo_ / ".git" / "MERGE_HEAD").exists())
+        return real(repo_, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_merge, "retake", spy)
+        assert fleet.now("b").exit_code == 0
+    assert seen == [False]
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+def test_a_sidecar_without_its_note_is_not_kept_or_put_back(fleet):
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    fleet.add("a", "Has a sidecar", body="Redis and Postgres are tools. " * 5)
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    sidecars = [p for p in fleet.tracked("a") if p.endswith(".entities.yaml")]
+    if not sidecars:
+        pytest.skip("no sidecar was generated for this note")
+    side = sidecars[0]
+    note_rel = side[: -len(".entities.yaml")] + ".md"
+    repo = fleet.outbox_dir("a")
+    plain_git(repo, "rm", "-q", "--", note_rel)                                          # the note is removed on a...
+    (repo / side).write_text((repo / side).read_text() + "# edited alone\n")             # ...and only its sidecar edited
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "orphan sidecar")
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0
+    assert note_rel not in fleet.tracked("b") and side not in fleet.tracked("b")
+    assert side not in on_main(fleet) and note_rel not in on_main(fleet)
