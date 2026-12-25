@@ -111,7 +111,9 @@ def layer_files() -> list[tuple[str, Path, bool]]:
     explicit_path = Path(explicit).expanduser() if explicit else None
     layers: list[tuple[str, Path, bool]] = [("default", _plugin_default_path(), False)]
     layers += [("user", p, p == explicit_path) for p in reversed(user_layer_paths())]
-    layers.append(("project", _project_override_path(), False))
+    project = _project_override_path()
+    if project is not None:
+        layers.append(("project", project, False))
     return layers
 
 
@@ -166,8 +168,61 @@ def user_layer_paths() -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
-def _project_override_path() -> Path:
-    return Path.cwd() / ".reflect.toml"
+def _project_override_path() -> Path | None:
+    """./.reflect.toml, or None when the working folder no longer exists (there is no such file then)."""
+    try:
+        return Path.cwd() / ".reflect.toml"
+    except OSError:
+        return None
+
+
+def sync_enabled() -> bool:
+    """Is commit-on-write to the sync outbox switched on? Off unless a user-level layer or
+    REFLECT_SYNC_ENABLED turns it on. A ./.reflect.toml cannot (it belongs to whatever folder the
+    process runs in), and a config that cannot be read counts as off: nothing may start on a guess."""
+    try:
+        env = getenv("REFLECT_SYNC_ENABLED")
+        if env:
+            return env.strip().lower() in ("1", "true", "yes", "on")
+        on = False
+        for level, value in layer_values("sync", "enabled"):
+            if level != "project":
+                on = value is True
+        return on
+    except Exception:  # noqa: BLE001
+        return False
+
+
+PROJECT_SYNC_REFUSAL = "project-level sync settings are not used; put them in the user config"
+
+
+def project_sync_settings() -> bool:
+    """Does ./.reflect.toml set any sync.* key? Then sync commands refuse: a setting that depends on
+    the folder a write ran from would let the same note be shared or held by chance. A project file
+    that cannot be read counts as yes (fail closed); no working folder means no such file."""
+    project = _project_override_path()
+    if project is None:
+        return False
+    try:
+        table = _load_toml_strict(project, required=False, label="project layer")
+    except Exception:  # noqa: BLE001
+        return True
+    return isinstance(table, dict) and "sync" in table and (not isinstance(table["sync"], dict) or bool(table["sync"]))
+
+
+ENV_SYNC_REFUSAL = ("REFLECT_SYNC_EXCLUDE_PROJECTS is per process and is not used for commits; "
+                    "put sync exclusions in the user config")
+
+
+def sync_refusal() -> tuple[str, str] | None:
+    """(kind, message) when a commit path must refuse, else None. The policy of a commit must be the
+    same for every writer, so nothing that depends on the writer's folder (./.reflect.toml) or on its
+    process (REFLECT_SYNC_EXCLUDE_PROJECTS) may shape it: the presence of either is a refusal."""
+    if project_sync_settings():
+        return "project", PROJECT_SYNC_REFUSAL
+    if (getenv("REFLECT_SYNC_EXCLUDE_PROJECTS") or "").strip():
+        return "env", ENV_SYNC_REFUSAL
+    return None
 
 
 def split_exclude_names(raw: str) -> list[str]:
@@ -347,6 +402,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     },
     # Projects whose notes never leave this machine (outbound privacy gate).
     "sync": {
+        "enabled": False,
         "exclude_projects": [],
         "allow_without_gitleaks": False,
     },
@@ -372,7 +428,9 @@ def load_config(*, force_reload: bool = False) -> dict[str, Any]:
     cfg = _deep_merge(cfg, _load_toml(_plugin_default_path()))
     for user_path in reversed(user_layer_paths()):
         cfg = _deep_merge(cfg, _load_toml(user_path))
-    cfg = _deep_merge(cfg, _load_toml(_project_override_path()))
+    project = _project_override_path()
+    if project is not None:
+        cfg = _deep_merge(cfg, _load_toml(project))
     cfg = _apply_env_overrides(cfg)
 
     _CONFIG_CACHE = cfg

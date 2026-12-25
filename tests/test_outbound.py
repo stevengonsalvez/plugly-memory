@@ -869,7 +869,8 @@ def test_gitignore_is_allow_first_and_agrees_with_the_gate(tmp_path):
     (repo / ".gitignore").write_text(outbound.kb_gitignore_text())
     rels = {*NEVER, "documents/a.md", "documents/a.entities.yaml", "documents/proj/b.md",
             "documents/proj/deep/c.entities.yaml", "documents/memoriesish/c.md",
-            "documents/models/d.md", "documents/a.db.md", "README.md", "notes/n.md"}
+            "documents/models/d.md", "documents/a.db.md", "README.md", "notes/n.md",
+            "documents/Upper.MD", "documents/Upper.ENTITIES.YAML", "documents/proj/Mixed.Md"}
     for rel in rels:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text("x")

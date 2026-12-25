@@ -69,6 +69,24 @@ class OutboundConfigError(ValueError):
     """The sync config cannot be read or is malformed; the gate refuses to run."""
 
 
+class SyncSettingsRefused(OutboundConfigError):
+    """A setting that differs per writer is present: commit paths refuse rather than guess whose rules apply."""
+
+    kind = ""
+
+
+class ProjectSyncSettings(SyncSettingsRefused):
+    """./.reflect.toml sets a sync.* key (it belongs to the folder a write ran from)."""
+
+    kind = "project"
+
+
+class EnvSyncSettings(SyncSettingsRefused):
+    """REFLECT_SYNC_EXCLUDE_PROJECTS is set (it belongs to one process)."""
+
+    kind = "env"
+
+
 # ---------------------------------------------------------------------------
 # What is never shared
 # ---------------------------------------------------------------------------
@@ -87,8 +105,8 @@ _GITIGNORE = (
     "!/documents/",
     "/documents/**",
     "!/documents/**/",
-    "!/documents/**/*.md",
-    "!/documents/**/*.entities.yaml",
+    f"!/documents/**/*{_any_case('.md')}",
+    f"!/documents/**/*{_any_case('.entities.yaml')}",
     f"/documents/{_any_case('memories')}/",
     "/documents/**/.*",
     f"/documents/**/{_any_case('archived')}/",
@@ -209,8 +227,13 @@ def _bad_exclusion(name: str) -> str | None:
     return None
 
 
-def load_policy() -> Policy:
+def load_policy(*, user_only: bool = False) -> Policy:
     """Read the sync policy from every reflect.toml layer plus the environment.
+
+    user_only is what every commit path uses (commit on write, retries, --commit-existing): the
+    policy then comes from the user-level config files only, the same for every writer. A
+    ./.reflect.toml that sets any sync.* key raises ProjectSyncSettings, and a set
+    REFLECT_SYNC_EXCLUDE_PROJECTS raises EnvSyncSettings: neither is the same for every writer.
 
     Exclusions are the union of all layers (a layer can only add). The opt-out
     sync.allow_without_gitleaks is read from user-level layers only: a
@@ -221,13 +244,18 @@ def load_policy() -> Policy:
     """
     cfg = _plugin_module("reflect_config")
     try:
+        if user_only and (refusal := cfg.sync_refusal()):
+            raise (ProjectSyncSettings if refusal[0] == "project" else EnvSyncSettings)(refusal[1])
         lists = cfg.layer_values("sync", "exclude_projects")
         flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
         # the file path can hold a project name (a folder under the project layer): name the layer instead
         raise OutboundConfigError(f"sync config, {exc.label}: {exc.reason}") from exc
+    if user_only:
+        lists = [(level, v) for level, v in lists if level != "project"]
+        flags = [(level, v) for level, v in flags if level != "project"]
     values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
-    env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+    env = None if user_only else cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
         values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", cfg.split_exclude_names(env)))
     names: set[str] = set()
@@ -250,6 +278,25 @@ def load_policy() -> Policy:
         else:
             allow = flag
     return Policy(frozenset(names), allow, tuple(warnings))
+
+
+def load_stored_policy() -> Policy:
+    """The policy every commit path uses: the one stored with the outbox at init (or the last
+    policy --refresh). It reads no config file, no environment variable and no working folder, so
+    two writers can never decide differently. Refuses (SyncSettingsRefused) while a project-level
+    sync.* key or REFLECT_SYNC_EXCLUDE_PROJECTS exists; OutboundConfigError when the file is damaged."""
+    cfg = _plugin_module("reflect_config")
+    if refusal := cfg.sync_refusal():
+        raise (ProjectSyncSettings if refusal[0] == "project" else EnvSyncSettings)(refusal[1])
+    try:
+        data = _plugin_module("sync_queue").read_policy()
+    except ValueError as exc:
+        raise OutboundConfigError(str(exc)) from exc
+    return Policy(frozenset(data["exclude_projects"]), data["allow_without_gitleaks"])
+
+
+def policy_digest(policy: Policy) -> str:
+    return _plugin_module("sync_queue").policy_hash(sorted(policy.exclude_projects), policy.allow_without_gitleaks)
 
 
 # ---------------------------------------------------------------------------
@@ -783,6 +830,12 @@ class Decision:
 
 def _held(kind: str, *reasons: str, **flags: bool) -> Decision:
     return Decision(False, list(reasons), "", kind, **flags)
+
+
+def read_capped(path: Path) -> tuple[str | None, str | None]:
+    """(text, None) or (None, hold reason): the gate's own bounded read, for callers that must not
+    open a file the gate would refuse (a pipe, a link, an oversized file)."""
+    return _read(path)
 
 
 def _read(path: Path) -> tuple[str | None, str | None]:

@@ -99,6 +99,9 @@ enabled = true
 log_level = "info"
 
 [sync]
+# Commit every note write to the local outbox repo (`reflect sync init` first). Off by default;
+# read from user-level files and REFLECT_SYNC_ENABLED only, never from ./.reflect.toml.
+enabled = false
 # Projects whose notes never leave this machine (outbound privacy gate,
 # `reflect sync check`). Every layer (this file, ~/.reflect/reflect.toml,
 # ./.reflect.toml, REFLECT_SYNC_EXCLUDE_PROJECTS) only adds to the list.

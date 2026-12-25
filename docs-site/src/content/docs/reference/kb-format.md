@@ -313,7 +313,7 @@ Notes for each:
 
 ## What leaves the machine
 
-Nothing is synced yet. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note. A sync step must commit the gate's text only, never the local file.
+Nothing is synced yet: nothing leaves the machine. The one consumer of the gate so far is the local **outbox** (`plugly-memory sync init`): a private git repo outside the KB that holds the gate's shared copies and commits them on every note write when `sync.enabled` is on. The outbound gate (`src/reflect_kb/outbound.py`) decides, for each file, whether it may be shared and as what text; `plugly-memory sync check` reports the result for a whole KB. The gate is default deny and read-only: it never writes the KB, never uses the network, and never changes the local note. A sync step must commit the gate's text only, never the local file.
 
 The KB remote is meant to be your own private repository, so the gate separates what it guarantees from what it only tries:
 
@@ -341,12 +341,12 @@ visibility: local
 ```
 
 ```toml
-# ~/.reflect/reflect.toml and/or ./.reflect.toml: no note of these projects is shared
+# ~/.reflect/reflect.toml (the user config): no note of these projects is shared
 [sync]
 exclude_projects = ["acme"]
 ```
 
-Exclusions are the union of every layer (the plugin default, `~/.reflect/reflect.toml`, `$REFLECT_STATE_DIR/reflect.toml`, `$REFLECT_CONFIG`, `./.reflect.toml`, `REFLECT_SYNC_EXCLUDE_PROJECTS`, comma-separated): a layer can add, never remove. If any layer cannot be read or parsed (bad UTF-8, a folder or a dangling link where the file should be, a missing `$REFLECT_CONFIG`), or `exclude_projects` is not a list of strings, `sync check` exits 2 and the gate refuses to run.
+`sync check` reads the union of every layer (the plugin default, `~/.reflect/reflect.toml`, `$REFLECT_STATE_DIR/reflect.toml`, `$REFLECT_CONFIG`, `./.reflect.toml`, `REFLECT_SYNC_EXCLUDE_PROJECTS`, comma-separated): a layer can add, never remove; it warns when `./.reflect.toml` sets any `sync.*` key. The commit paths (the outbox, see `sync init`) read neither `./.reflect.toml` nor `REFLECT_SYNC_EXCLUDE_PROJECTS`: they use the policy stored with the outbox (resolved from the user-level config by `sync init`, updated by `sync policy --refresh`), the same for every writer, and refuse (exit 2) while a project-level `sync.*` key exists or the variable is set, so put exclusions in the user config. If any layer cannot be read or parsed (bad UTF-8, a folder or a dangling link where the file should be, a missing `$REFLECT_CONFIG`), or `exclude_projects` is not a list of strings, `sync check` exits 2 and the gate refuses to run.
 
 The KB `.gitignore` that `plugly-memory init` writes for a new KB is allow-first: it ignores everything except `.gitignore`, notes and sidecars (and keeps `documents/memories/`, hidden entries, `archived/` and `review-queue/` ignored). It is a second net, not the gate.
 

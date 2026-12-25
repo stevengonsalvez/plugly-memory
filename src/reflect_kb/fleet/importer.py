@@ -28,13 +28,14 @@ import hashlib
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 import yaml
 
-from reflect_kb import note_identity, okf
+from reflect_kb import note_identity, okf, outbox
 from reflect_kb.cli import learnings_cli
 from reflect_kb.cli.learnings_cli import (
     DOCUMENTS_DIR,
@@ -380,6 +381,17 @@ def _next_count(content_hash: str, ledger_file: Optional[Path]) -> int:
     return int(entry.get("count", 0)) + 1
 
 
+_refusal_told = False
+
+
+def _commit_to_outbox(kb: Path, note: Path) -> None:
+    """Commit one written note to the sync outbox; say once per import run when that is refused."""
+    global _refusal_told
+    if outbox.commit_on_write(kb, note) == "refused" and not _refusal_told:
+        _refusal_told = True
+        print(outbox.refusal_notice(), file=sys.stderr)
+
+
 def _bump_occurrences(
     dest: Path, content_hash: str, ledger_file: Optional[Path], *, must_carry_hash: bool = True,
 ) -> tuple[str, str]:
@@ -542,6 +554,7 @@ def _import_or_bump(
         if dest is not None:
             status, why = _bump_occurrences(dest, content_hash, ledger_file, must_carry_hash=indexed is not None)
             if status == "ok":
+                _commit_to_outbox(docs_dir.parent, dest)
                 return None
             if status == "unreadable":
                 raise OSError(f"{dest.name} cannot be read ({why}); the text was not imported again; "
@@ -565,6 +578,7 @@ def _import_or_bump(
                 note_identity.create_note(target, content.encode("utf-8"))   # exclusive: never over another file
                 index.add(content_hash, target)
                 ledger_mod.record_occurrence(content_hash, doc_id, path=ledger_file)   # same lock as the create
+            _commit_to_outbox(docs_dir.parent, target)
             return doc_id, content
         except FileExistsError:
             uid = okf.new_uid()
@@ -583,6 +597,8 @@ def ingest(
     ``dry_run`` parses and classifies but writes nothing (no files, no ledger,
     no metrics). Returns an :class:`ImportResult` the CLI renders as a summary.
     """
+    global _refusal_told
+    _refusal_told = False
     root = Path(root)
     result = ImportResult()
     docs_dir = get_repo_path() / DOCUMENTS_DIR
