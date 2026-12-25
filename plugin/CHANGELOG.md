@@ -12,7 +12,7 @@ versioning.
 
 ### Added
 
-- Sync slice 3b part 1 (#79, fixes #93): the three writer races of #93 are closed (a refusal that needs no lock is decided before it; eligibility and the stamp are read together and checked again before anything is published; a refresh resolves the user config under the lock it stores under), and the outbox gets a frontmatter-aware git merge driver (per-key frontmatter merge, later `updated` wins and the loser goes to `conflicts/<uid>.yaml`, git text merge for bodies, the same result on every machine, never a conflict marker). `sync now`, reindex and recall labels follow in part 2.
+- Sync slice 3b part 1 (#79, fixes #93): the three writer races of #93 are closed (a refusal that needs no lock is decided before it; eligibility and the stamp are read together and checked again before anything is published; a refresh resolves the user config under the lock it stores under), and the outbox gets a frontmatter-aware git merge driver (per-key frontmatter merge, later `updated` wins and the loser goes to `conflicts/<uid>.yaml`, git text merge for bodies, the same result on every machine, never writes a conflict marker; a merge that fails partway is aborted; delete against edit keeps the edit; the merged tree is gated on the receiving machine; every outbox shares one root commit). `sync now`, reindex and recall labels follow in part 2.
 
 ## [6.2.0] - 2026-12-25
 
