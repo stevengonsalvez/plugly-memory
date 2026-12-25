@@ -353,9 +353,16 @@ def check_engine(reflect_bin: str, timeout: float = 0) -> None:
 
     seen, written = note_lifecycle.documents_dir(), _engine_documents_dir()
     if seen != written:
-        raise KbMismatch(f"the drain looks for notes in {seen} (REFLECT_LEARNINGS_DIR) but reflect add writes "
-                         f"into {written} (GLOBAL_LEARNINGS_PATH); point both at the same folder. "
-                         f"Nothing was drained or written.")
+        override = os.environ.get("REFLECT_LEARNINGS_DIR")
+        global_path = os.environ.get("GLOBAL_LEARNINGS_PATH") or ""
+        if override:
+            why = f" (REFLECT_LEARNINGS_DIR={override} is set; the engine ignores it)"
+        elif global_path.startswith("~"):
+            why = " (a literal ~ in GLOBAL_LEARNINGS_PATH is not expanded by the engine; write the full path)"
+        else:
+            why = ""
+        raise KbMismatch(f"the drain looks for notes in {seen} but reflect add writes into {written}{why}; "
+                         f"point both at the same folder. Nothing was drained or written.")
 
 
 def _reported_note(stdout: str) -> tuple[str, str]:
@@ -452,8 +459,11 @@ def execute_revisions(revisions: list[dict], *, source_id: str) -> dict:
 
 
 def run(*, slice_path: str, transcript: str, session_id: str, model: str,
-        timeout: int, claude_bin: str, reflect_bin: str, cwd: str) -> dict:
-    check_engine(reflect_bin)          # before the model call: no quota spent on an engine that cannot be drained to
+        timeout: int, claude_bin: str, reflect_bin: str, cwd: str, engine_checked: bool = False) -> dict:
+    # The drain hook checks once per run, before the cascade records anything; probing again here could fail
+    # (a timeout) after the transcript's chunks were recorded and lose it. Standalone runs probe themselves.
+    if not engine_checked:
+        check_engine(reflect_bin)      # before the model call: no quota spent on an engine that cannot be drained to
     slice_text = Path(slice_path).read_text(encoding="utf-8")
     envelope = call_model(build_prompt(slice_text), model=model, timeout=timeout,
                           claude_bin=claude_bin, cwd=cwd)
@@ -551,6 +561,8 @@ def _default_reflect_bin() -> str:
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="single-shot extraction drain writer")
     ap.add_argument("--slice", default="", help="prepared slice path")
+    ap.add_argument("--engine-checked", action="store_true",
+                    help="the caller has just run --check successfully; do not probe the engine again")
     ap.add_argument("--check", action="store_true",
                     help="only check the engine and the KB folder (exit 0 ok, 3 install fault, 4 try again later)")
     ap.add_argument("--transcript", default="", help="source transcript path")
@@ -582,7 +594,7 @@ def main() -> int:
         summary = run(slice_path=args.slice, transcript=args.transcript,
                       session_id=args.session_id, model=args.model,
                       timeout=args.timeout, claude_bin=args.claude_bin,
-                      reflect_bin=args.reflect_bin, cwd=args.cwd)
+                      reflect_bin=args.reflect_bin, cwd=args.cwd, engine_checked=args.engine_checked)
     except Exception as exc:
         print(json.dumps({"error": str(exc), "created": 0, "updated": 0, "deleted": 0,
                           "install_fault": isinstance(exc, InstallFault)}), flush=True)
