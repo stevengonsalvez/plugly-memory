@@ -663,3 +663,140 @@ def test_the_drop_step_refuses_a_path_the_merge_did_not_change(machines):
     assert machines.pull("b", "a").ok
     assert outbox_merge._drop(machines.repos["b"], "HEAD", "documents/x.md", True, changed={"documents/other.md"}) is False
     assert "documents/x.md" in machines.tracked("b")
+
+
+# ================================================================ round 5: the other machine's tree is judged before it is used
+
+
+def raw_commit(m, who, fn):
+    r = m.repos[who]
+    fn(r)
+    run(r, "add", "-A", "-f")
+    run(r, "commit", "-q", "-m", "x")
+
+
+def conflicting_notes(machines):
+    machines.write("a", "documents/n.md", note({"tag": "from-a", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "from-b", "updated": "2026-03-01T00:00:00Z"}))
+
+
+def test_a_record_that_is_a_symlink_writes_nowhere_else(machines):
+    machines.write("b", "documents/local.md", note({"uid": "L" * 26, "tag": "mine"}))
+    before = machines.text("b", "documents/local.md")
+    conflicting_notes(machines)
+
+    def link(r):
+        (r / "conflicts").mkdir(exist_ok=True)
+        (r / f"conflicts/{UID}.yaml").symlink_to("../documents/local.md")
+
+    raw_commit(machines, "a", link)
+    result = machines.pull("b", "a")
+    assert machines.text("b", "documents/local.md") == before
+    assert result.ok
+    assert not (machines.repos["b"] / f"conflicts/{UID}.yaml").is_symlink()
+
+
+def test_a_record_symlink_that_leaves_the_outbox_writes_nowhere(machines, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me")
+    conflicting_notes(machines)
+
+    def link(r):
+        (r / "conflicts").mkdir(exist_ok=True)
+        (r / f"conflicts/{UID}.yaml").symlink_to(outside)
+
+    raw_commit(machines, "a", link)
+    machines.pull("b", "a")
+    assert outside.read_text() == "keep me"
+
+
+def test_collect_refuses_to_write_through_a_link(machines, tmp_path):
+    repo = machines.repos["b"]
+    victim = repo / "documents" / "victim.md"
+    victim.write_text("keep me")
+    (repo / "conflicts").mkdir(exist_ok=True)
+    (repo / "conflicts" / f"{UID}.yaml").symlink_to("../documents/victim.md")
+    entry = [{"uid": UID, "path": "documents/n.md", "entry": {"kind": "key", "key": "tag", "lost": "x"}}]
+    with pytest.raises(outbox.OutboxError):
+        outbox_merge._collect(repo, entry)
+    assert victim.read_text() == "keep me"
+    (repo / "conflicts" / f"{UID}.yaml").unlink()
+    (repo / "conflicts").rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (repo / "conflicts").symlink_to(elsewhere)                       # the folder itself is a link
+    with pytest.raises(outbox.OutboxError):
+        outbox_merge._collect(repo, entry)
+    assert not list(elsewhere.iterdir())
+
+
+def test_a_carriage_return_in_a_name_is_not_read_as_a_newline(machines):
+    machines.write("b", "documents/a\n.md", note({"uid": "L" * 26, "tag": "mine"}))
+    raw_commit(machines, "a", lambda r: (r / "documents/a\r.md").write_text(note({"tag": SECRET})))
+    result = machines.pull("b", "a")
+    assert result.ok
+    assert SECRET not in run(machines.repos["b"], "log", "-p", "--first-parent", "-m", check=False)
+    assert not [p for p in machines.tracked("b") if "\r" in p]
+
+
+def test_the_git_runner_does_not_translate_a_carriage_return(machines):
+    raw_commit(machines, "a", lambda r: (r / "documents/c\r.md").write_text(note({"uid": "C" * 26})))
+    out = outbox.git(machines.repos["a"], "ls-tree", "-r", "-z", "--name-only", "HEAD").stdout
+    assert "documents/c\r.md" in out.split("\0")
+
+
+@pytest.mark.parametrize("name", ["documents/tab\t.md", "documents/bell\x07.md", "documents/del\x7f.md"])
+def test_a_path_with_a_control_character_is_not_taken(machines, name):
+    raw_commit(machines, "a", lambda r: (r / name).write_text(note({"uid": "C" * 26})))
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped_by_reason == {"path": 1}
+    assert name not in machines.tracked("b")
+
+
+def test_a_record_the_other_machine_removed_stays(machines):
+    conflicting_notes(machines)
+    assert machines.pull("b", "a").conflicts == 1 and machines.pull("a", "b").ok
+    raw_commit(machines, "a", lambda r: (r / f"conflicts/{UID}.yaml").unlink())
+    machines.pull("b", "a")
+    assert record_exists(machines, "b")
+    assert yaml.safe_load(machines.text("b", f"conflicts/{UID}.yaml"))["entries"][0]["lost"] == "from-a"
+
+
+def test_a_record_the_other_machine_replaced_keeps_every_old_entry(machines):
+    conflicting_notes(machines)
+    assert machines.pull("b", "a").conflicts == 1 and machines.pull("a", "b").ok
+    machines.write("a", f"conflicts/{UID}.yaml", rec(["documents/n.md"], "something else"), force=True)
+    assert machines.pull("b", "a").ok
+    lost = {e["lost"] for e in yaml.safe_load(machines.text("b", f"conflicts/{UID}.yaml"))["entries"]}
+    assert {"from-a", "something else"} <= lost                      # records only ever grow
+
+
+def test_a_record_naming_a_refused_note_and_an_accepted_one_keeps_only_the_accepted_entry(machines):
+    machines.write("a", "documents/ok.md", note({"uid": "K" * 26, "tag": "v"}))
+    machines.write("a", "documents/bad.md", note({"uid": "X" * 26, "visibility": "local"}), force=True)
+    machines.write("a", f"conflicts/{UID}.yaml", rec(["documents/ok.md", "documents/bad.md"], "fine"), force=True)
+    result = machines.pull("b", "a")
+    assert result.ok and "documents/bad.md" not in machines.tracked("b")
+    text = machines.text("b", f"conflicts/{UID}.yaml")
+    paths = [e["path"] for e in yaml.safe_load(text)["entries"]]
+    assert paths == ["documents/ok.md"] and "bad.md" not in text
+
+
+def test_a_cleanup_that_raises_still_marks_the_outbox_stuck(machines, monkeypatch):
+    conflicting_notes(machines)
+    repo = machines.repos["b"]
+    run(repo, "fetch", "-q", str(machines.repos["a"]), "+refs/heads/host/a:refs/sync/a")
+    run(repo, "merge", "--no-ff", "--no-commit", "refs/sync/a", check=False)       # a merge left in progress
+    real = outbox_merge.git
+
+    def timing_out(repo_, *args, **kw):
+        if args[:2] == ("merge", "--abort"):
+            raise outbox.OutboxError("git merge could not run")                    # what a timeout raises
+        return real(repo_, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_merge, "git", timing_out)
+        result = machines.pull("b", "a")
+    assert not result.ok and result.reason == "cleanup"
+    assert outbox_merge.stuck(repo) is True and (repo / ".git" / "MERGE_HEAD").exists()
+    assert machines.pull("b", "a").ok and outbox_merge.stuck(repo) is False
