@@ -201,8 +201,11 @@ def _bad_exclusion(name: str) -> str | None:
     """Why a name cannot be an exclusion. The text never repeats the name: reports are counts only."""
     if re.search(r"[,;\r\n]", name):
         return "looks like two names: list each name on its own"
-    if not _folders(name):
-        return "is empty once normalised (a bare separator or zero-width text): it would match nothing"
+    try:
+        if not _folders(name):
+            return "is empty once normalised (a bare separator or zero-width text): it would match nothing"
+    except _UndecodableValue:
+        return "does not settle under percent-decoding, so it could not be matched"
     return None
 
 
@@ -226,7 +229,7 @@ def load_policy() -> Policy:
     values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
-        values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", re.split(r"[,;\r\n]", env)))
+        values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", cfg.split_exclude_names(env)))
     names: set[str] = set()
     for where, value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
@@ -541,14 +544,24 @@ def _in_a_row(want: Sequence[_Alts], have: Sequence[_Alts]) -> bool:
     return any(all(_same_folder(w, have[i + j]) for j, w in enumerate(want)) for i in range(len(have) - n + 1))
 
 
+class _UndecodableValue(ValueError):
+    """Text that is still changing after the percent-decode cap: it cannot be judged, so it is held."""
+
+
+_DECODE_PASSES = 10
+
+
 def _normalised(raw: str) -> str:
     """The text a person would read: percent-decoded, NFKC, no zero-width or other format characters."""
     text = raw
-    for _ in range(10):  # an encoded %252F decodes until it is stable
+    for _ in range(_DECODE_PASSES):  # an encoded %252F decodes until it is stable
         decoded = unquote(text)
         if decoded == text:
             break
         text = decoded
+    else:
+        if unquote(text) != text:
+            raise _UndecodableValue("still changing after the percent-decode cap")
     text = unicodedata.normalize("NFKC", text)
     return "".join(c for c in text if unicodedata.category(c) != "Cf").casefold()
 
@@ -602,16 +615,17 @@ def _unwrapped(piece: str) -> set[str]:
     the one-at-a-time forms (the original is never replaced: .secret, [x]) are cut off at _MAX_FORMS.
     """
     left = piece.lstrip(_WRAP_OPEN)
-    forms = {piece, left, piece.rstrip(_WRAP_CLOSE), left.rstrip(_WRAP_CLOSE)}
+    forms = {f for f in (piece, left, piece.rstrip(_WRAP_CLOSE), left.rstrip(_WRAP_CLOSE)) if f}
     queue = deque([piece])
-    while queue and len(forms) < _MAX_FORMS:
+    while queue:
         p = queue.popleft()
         for q in ((p[1:] if p[:1] and p[0] in _WRAP_OPEN else None),
                   (p[:-1] if p[-1:] and p[-1] in _WRAP_CLOSE else None)):
             if q and q not in forms:
+                if len(forms) >= _MAX_FORMS:  # checked at every insertion, so the bound is exact
+                    return forms
                 forms.add(q)
                 queue.append(q)
-    forms.discard("")
     return forms
 
 
@@ -806,7 +820,7 @@ def _is_plain_path(path: Path, kb: Path, rel: str) -> bool:
 def _shared_text(
     text: str, home_re: re.Pattern[str] | None, munged_re: re.Pattern[str] | None = None,
 ) -> tuple[str, bool, bool]:
-    stripped = _plugin_module("privacy_filter").strip_private(text)
+    stripped = _strip(text)
     out = home_re.sub("~", stripped) if home_re else stripped
     out = _GENERIC_HOME.sub("~", out)
     out = _GENERIC_MUNGED_HOME.sub("-~", munged_re.sub("-~", out) if munged_re else out)
@@ -840,6 +854,8 @@ def gate(
         return _gate(Path(path), Path(kb), policy, home, scan, _notes)
     except (OutboundConfigError, ImportError):
         raise  # a broken install or config is not a per-file hold: the scan must not look clean
+    except _UndecodableValue:
+        return _held(_kind_or_other(Path(path), Path(kb)), "undecodable_value")
     except Exception:  # noqa: BLE001  (fail closed: one bad file must never stop a scan)
         return _held(_kind_or_other(Path(path), Path(kb)), "gate_error")
 
@@ -886,7 +902,7 @@ def _gate(
         return _held(kind, *reasons)
 
     # Private spans go first, so the rewrite and every later check see the text that may be shared.
-    strip = _plugin_module("privacy_filter").strip_private
+    strip = _strip
     cut = strip(raw)
     stripped = cut != raw
     if stripped and _private_crosses_frontmatter(raw, strip):
@@ -990,14 +1006,84 @@ def _private_crosses_frontmatter(raw: str, strip: Callable[[str], str]) -> bool:
     return strip(head) + "\n" + strip(rest) != strip(raw)
 
 
-def _private_unclosed(text: str) -> bool:
-    """A <private> that is never closed: the filter would cut everything after it, so the note is held."""
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
+_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_SENTINEL = "\ue000"
+
+
+def _code_regions(text: str) -> list[tuple[int, int]]:
+    """Spans of closed code fences and closed inline code. An unclosed fence or tick is not code: fail closed."""
+    regions: list[tuple[int, int]] = []
+    lines = text.split("\n")
+    starts, pos = [], 0
+    for line in lines:
+        starts.append(pos)
+        pos += len(line) + 1
+    i = 0
+    plain: list[tuple[int, int]] = []  # line ranges outside a closed fence
+    while i < len(lines):
+        m = _FENCE_OPEN.match(lines[i])
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            mark = m.group(1)[0]
+            close = re.compile(rf"^ {{0,3}}{re.escape(mark)}{{{len(m.group(1))},}}[ \t]*$")
+            j = next((k for k in range(i + 1, len(lines)) if close.match(lines[k])), None)
+            if j is not None:
+                regions.append((starts[i], starts[j] + len(lines[j])))
+                i = j + 1
+                continue
+        plain.append((starts[i], starts[i] + len(lines[i])))
+        i += 1
+    for begin, end in plain:
+        regions.extend((begin + m.start(), begin + m.end()) for m in _INLINE_CODE.finditer(text[begin:end]))
+    return regions
+
+
+def _unmatched_private_openers(text: str) -> list[re.Match[str]]:
+    """The <private> tags that never get a closing tag (the filter would cut everything after them)."""
     open_re, close_re = _plugin_module("privacy_filter")._tag_res("private")
-    events = sorted([(m.start(), 1) for m in open_re.finditer(text)] + [(m.start(), -1) for m in close_re.finditer(text)])
-    depth = 0
-    for _, step in events:
-        depth = max(0, depth + step)
-    return depth > 0
+    events = sorted([(m.start(), 1, m) for m in open_re.finditer(text)]
+                    + [(m.start(), -1, m) for m in close_re.finditer(text)], key=lambda e: e[0])
+    stack: list[re.Match[str]] = []
+    for _, step, match in events:
+        if step == 1:
+            stack.append(match)
+        elif stack:
+            stack.pop()
+    return stack
+
+
+def _unmatched_outside_code(text: str) -> tuple[list[re.Match[str]], list[re.Match[str]]]:
+    """(unmatched <private> tags in prose, unmatched ones inside closed code)."""
+    unmatched = _unmatched_private_openers(text)
+    if not unmatched:
+        return [], []
+    regions = _code_regions(text)
+    in_code = [m for m in unmatched if any(a <= m.start() and m.end() <= b for a, b in regions)]
+    return [m for m in unmatched if m not in in_code], in_code
+
+
+def _strip(text: str) -> str:
+    """strip_private, except that a lone <private> inside closed code (Use `<private>` tags) stays text."""
+    strip = _plugin_module("privacy_filter").strip_private
+    if "<" not in text or _SENTINEL in text:
+        return strip(text)
+    _prose, in_code = _unmatched_outside_code(text)
+    if not in_code:
+        return strip(text)
+    masked, last = [], 0
+    for index, match in enumerate(in_code):
+        masked += [text[last:match.start()], f"{_SENTINEL}{index}\ue001"]
+        last = match.end()
+    masked.append(text[last:])
+    out = strip("".join(masked))
+    for index, match in enumerate(in_code):
+        out = out.replace(f"{_SENTINEL}{index}\ue001", match.group(0))
+    return out
+
+
+def _private_unclosed(text: str) -> bool:
+    """A <private> in prose that is never closed: the filter would cut everything after it, so the note is held."""
+    return bool(_unmatched_outside_code(text)[0])
 
 
 # The writer (entity_store) emits exactly these keys; anything else could carry a path or an id.
@@ -1061,7 +1147,7 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
         return _held("sidecar", "private_span_unclosed", private_stripped=True)
     text, stripped, home_changed = _shared_text(raw, home_re, _munged_home_pattern(home))
     shared_scalars: list[str] = []
-    if _sidecar_reason(text, shared_scalars) is not None or _plugin_module("privacy_filter").strip_private(text) != text:
+    if _sidecar_reason(text, shared_scalars) is not None or _strip(text) != text:
         return _held("sidecar", "rewrite_unverified")
     if _names_excluded(scalars, policy.exclude_projects) or (
         text != raw and _names_excluded(shared_scalars, policy.exclude_projects)

@@ -170,6 +170,14 @@ def _project_override_path() -> Path:
     return Path.cwd() / ".reflect.toml"
 
 
+def split_exclude_names(raw: str) -> list[str]:
+    """REFLECT_SYNC_EXCLUDE_PROJECTS: names separated by commas, semicolons or line breaks.
+
+    The one rule: the plugin cascade and the outbound gate (reflect_kb.outbound) both call it.
+    """
+    return [s.strip() for s in re.split(r"[,;\r\n]", raw) if s.strip()]
+
+
 def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     """Apply REFLECT_* environment variables on top of *cfg*."""
     env_map: dict[str, tuple[list[str], type]] = {
@@ -226,8 +234,10 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
             continue
 
         # Cast the raw string to the expected type
-        if cast is list:
-            value: Any = [s.strip() for s in raw.split(",") if s.strip()]
+        if env_key == "REFLECT_SYNC_EXCLUDE_PROJECTS":
+            value: Any = split_exclude_names(raw)
+        elif cast is list:
+            value = [s.strip() for s in raw.split(",") if s.strip()]
         elif cast is bool:
             value = raw.strip().lower() not in {"0", "false", "no", "off", ""}
         elif cast is int:
