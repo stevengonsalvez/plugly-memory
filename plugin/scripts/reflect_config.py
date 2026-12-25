@@ -18,6 +18,7 @@ without restating the entire config.
 """
 
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -55,26 +56,47 @@ def _load_toml(path: Path) -> dict[str, Any]:
 
 
 class ConfigError(Exception):
-    """A reflect.toml layer exists but cannot be used."""
+    """A reflect.toml layer exists but cannot be used.
+
+    str() names the file. label and reason never do: a folder name can be a project name, so a
+    report that must stay counts-only prints those instead.
+    """
+
+    def __init__(self, message: str, *, label: str = "config", reason: str = "cannot be used") -> None:
+        super().__init__(message)
+        self.label = label
+        self.reason = reason
 
 
-def _load_toml_strict(path: Path, *, required: bool = False) -> dict[str, Any]:
+_TOML_AT = re.compile(r"\(at line \d+(?:, column \d+)?\)")
+
+
+def _load_toml_strict(path: Path, *, required: bool = False, label: str = "config") -> dict[str, Any]:
     """Parse a layer; a file that exists but cannot be read, decoded or parsed is an error."""
+
+    def fail(reason: str, detail: object = None) -> ConfigError:
+        return ConfigError(f"{path}: {detail or reason}", label=label, reason=reason)
+
     try:
         os.lstat(path)
     except FileNotFoundError:
         if required:
-            raise ConfigError(f"{path}: not found") from None
+            raise fail("not found") from None
         return {}
     except OSError as exc:  # e.g. an unreadable parent folder: the layer exists but cannot be seen
-        raise ConfigError(f"{path}: {exc}") from exc
+        raise fail("cannot be read", exc) from exc
     if not path.is_file():  # a directory, or a dangling or looping link
-        raise ConfigError(f"{path}: not a regular file")
+        raise fail("not a regular file")
     try:
         with open(path, "rb") as fh:
             return tomllib.load(fh)
-    except (OSError, ValueError) as exc:  # ValueError: bad UTF-8 and TOML syntax
-        raise ConfigError(f"{path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise fail("is not valid UTF-8", exc) from exc
+    except OSError as exc:
+        raise fail("cannot be read", exc) from exc
+    except ValueError as exc:  # TOML syntax; only the position is kept for a counts-only report
+        where = _TOML_AT.search(str(exc))
+        raise fail(f"is not valid TOML {where.group(0)}" if where else "is not valid TOML", exc) from exc
 
 
 def layer_files() -> list[tuple[str, Path, bool]]:
@@ -103,10 +125,12 @@ def layer_values(*keys: str) -> list[tuple[str, Any]]:
     """
     found: list[tuple[str, Any]] = []
     for level, path, required in layer_files():
-        node: Any = _load_toml_strict(path, required=required)
+        label = "REFLECT_CONFIG" if required else f"{level} layer"
+        node: Any = _load_toml_strict(path, required=required, label=label)
         for depth, key in enumerate(keys):
             if not isinstance(node, dict):
-                raise ConfigError(f"{path}: {'.'.join(keys[:depth])} is not a table")
+                raise ConfigError(f"{path}: {'.'.join(keys[:depth])} is not a table", label=label,
+                                  reason=f"{'.'.join(keys[:depth])} is not a table")
             if key not in node:
                 break
             node = node[key]

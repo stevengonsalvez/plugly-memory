@@ -1963,3 +1963,282 @@ def test_percent_encoding_is_decoded_until_stable(kb):
     d = run_gate(make_note(kb, raw=_raw("source_path: " + json.dumps(value) + "\n")), kb, policy=EXCLUDE_SECRET)
 
     assert d.reasons == ["excluded_project"]
+
+
+# ---------------------------------------------------------------- quoted paths and counts-only config errors
+
+
+@pytest.mark.parametrize("value", [
+    "fix in `secret/api.py`",
+    '"secret/api.py"',
+    "(secret/api.py)",
+    "[secret/api.py]",
+    "{secret/api.py}",
+    "<secret/api.py>",
+    "'secret/api.py'",
+    "see (`secret/api.py`) now",
+    "see \"secret/api.py\", then stop",
+    "\u201csecret/api.py\u201d",
+    "fix in (\"secret\\\\api.py\")",
+    "ends with secret/api.py.",
+])
+def test_an_excluded_path_wrapped_in_quotes_backticks_or_brackets_is_held(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "fix in `other/api.py`",
+    '"other/api.py"',
+    "(see secrets/api.py)",
+    "call `secret` now",
+    'the "secret" word and (parens) and [lists]',
+    "<b>bold</b> text with a/b",
+    "notes about secret things",
+])
+def test_wrapped_paths_of_other_projects_and_plain_prose_stay_shared(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_a_wrapped_excluded_path_in_a_sidecar_value_is_held(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: \"fix in (`secret/api.py`)\"\n")
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+def test_a_config_error_names_the_entry_by_position_never_by_value(tmp_path, monkeypatch):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["fine", "acme;internal"]\n')
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    message = str(caught.value)
+    assert "entry 2" in message and "acme" not in message and "internal" not in message
+
+
+def test_an_empty_entry_error_names_the_position_too(tmp_path, monkeypatch):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["fine", "fine2", "%2F"]\n')
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "entry 3" in str(caught.value) and "%2F" not in str(caught.value)
+
+
+def test_an_environment_entry_error_names_the_position(tmp_path, monkeypatch):
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "fine,/")
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "REFLECT_SYNC_EXCLUDE_PROJECTS" in str(caught.value) and "entry 2" in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["acme;internal", "acme,internal"])
+def test_a_policy_built_in_code_does_not_echo_the_name_either(name):
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        Policy(exclude_projects=frozenset({name}))
+
+    assert "acme" not in str(caught.value) and "internal" not in str(caught.value)
+
+
+def test_sync_check_prints_no_project_name_for_a_bad_entry(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["acme;internal"]\n')
+    monkeypatch.setattr(outbound, "gitleaks_scan", NO_GITLEAKS)
+    monkeypatch.setattr(outbound.shutil, "which", lambda name: "/bin/true" if name == "gitleaks" else None)
+    result = _sync_check(kb)
+
+    assert result.exit_code == 2 and "acme" not in result.output and "internal" not in result.output
+
+
+# ---------------------------------------------------------------- PR 90 round 2
+
+
+@pytest.mark.parametrize("value", [
+    'see "code/secret", then stop',
+    'see "code/secret".',
+    'see ("a/b/secret"), ok',
+    "see (see `secret/a.py`).",
+    "[x](secret/a.py)",
+    'a [x](secret/a.py) b',
+    '<a href="secret/a">link</a>',
+    "**secret/a.py**",
+    "_secret/a.py_",
+    "|secret/a.py|",
+    "\u00absecret/a\u00bb",
+    "~~secret/a~~",
+    "see **`secret/a.py`**, please",
+])
+def test_punctuation_after_a_closing_quote_and_inner_markup_do_not_hide_an_excluded_path(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("name, value", [
+    (".secret", "see .secret/api.py"),
+    ("[legacy]", "see [legacy]/x"),
+    ("_secret", "see _secret/api.py"),
+    ("-home-x-secret", "see -home-x-secret/a"),
+    ("~secret", "see ~secret/a.py"),
+])
+def test_a_name_that_starts_with_punctuation_still_matches_the_original_piece(kb, name, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+    d = run_gate(make_note(kb, raw=raw), kb, policy=Policy(exclude_projects=frozenset({name})))
+
+    assert d.reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "see .secret/api.py",
+    "see ..secret/api.py",
+    "see !secret/api.py",
+])
+def test_a_leading_dot_or_bang_makes_another_project_not_the_excluded_one(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+@pytest.mark.parametrize("value", [
+    "**bold** and _italic_ with [link](other/page.md)",
+    "a=b and c|d and e~f",
+    'see "src/main.py", then stop',
+    '<a href="docs/index.html">home</a>',
+    "plain prose, with commas. And a/b.",
+])
+def test_ordinary_markdown_and_markup_stay_shared(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def _cwd_config(tmp_path, monkeypatch, cwd_name="secretproj", home_name="secrethome"):
+    home = tmp_path / home_name
+    (home / ".reflect").mkdir(parents=True)
+    work = tmp_path / cwd_name
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    for var in ("REFLECT_SYNC_EXCLUDE_PROJECTS", "REFLECT_CONFIG", "REFLECT_STATE_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    return home / ".reflect" / "reflect.toml", work / ".reflect.toml"
+
+
+def test_a_bad_project_layer_is_named_by_level_never_by_path(tmp_path, monkeypatch):
+    _user, project = _cwd_config(tmp_path, monkeypatch)
+    project.write_text("[sync\nbroken")
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    message = str(caught.value)
+    assert "project layer" in message and "secret" not in message and str(tmp_path) not in message
+
+
+def test_a_bad_user_layer_is_named_by_level_never_by_path(tmp_path, monkeypatch):
+    user, _project = _cwd_config(tmp_path, monkeypatch)
+    user.write_text("[sync\nbroken")
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "user layer" in str(caught.value) and "secret" not in str(caught.value)
+
+
+def test_a_missing_named_config_is_reported_as_reflect_config_not_its_path(tmp_path, monkeypatch):
+    _cwd_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_CONFIG", str(tmp_path / "secretcfg" / "x.toml"))
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "REFLECT_CONFIG" in str(caught.value) and "secret" not in str(caught.value)
+
+
+def test_a_config_that_is_a_folder_or_not_a_table_is_reported_without_a_path(tmp_path, monkeypatch):
+    user, _project = _cwd_config(tmp_path, monkeypatch)
+    user.mkdir()
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+    assert "not a regular file" in str(caught.value) and "secret" not in str(caught.value)
+
+    user.rmdir()
+    user.write_text('sync = "x"\n')
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+    assert "secret" not in str(caught.value)
+
+
+def test_sync_check_stderr_has_no_config_path(kb, tmp_path, monkeypatch):
+    make_note(kb, "a.md")
+    _user, project = _cwd_config(tmp_path, monkeypatch)
+    project.write_text("[sync\nbroken")
+    result = _sync_check(kb)
+
+    assert result.exit_code == 2 and "project layer" in result.output
+    assert "secret" not in result.output and str(tmp_path) not in result.output
+
+
+# ---------------------------------------------------------------- PR 90 round 3
+
+
+@pytest.mark.parametrize("value", [
+    "see \u201dsecret/api.py\u201d",
+    "see \u201esecret/api.py\u201c",
+    "see \u2019secret/api.py\u2019",
+    "see \u201asecret/api.py\u2018",
+    "see \u00bbsecret/api.py\u00ab",
+    "see \u2039secret/api.py\u203a",
+    "see \u201csecret/api.py\u201d",
+    "see \u00absecret/api.py\u00bb",
+])
+def test_curly_quotes_and_guillemets_count_in_either_direction(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "see \u201dother/api.py\u201d",
+    "see \u00bbother/api.py\u00ab and plain prose",
+])
+def test_curly_quoted_paths_of_other_projects_stay_shared(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+@pytest.mark.parametrize("value", [
+    "(" * 33 + "secret/a" + ")" * 33,
+    "(" * 22 + "code/secret" + ")" * 22,
+    "[" * 100 + "secret/a" + "]" * 100,
+    '"' * 70 + "secret/a",
+    "secret/a" + "." * 90,
+    "(" * 40 + "x/secret/a.py" + ")" * 40 + ",",
+])
+def test_a_deeply_wrapped_path_is_still_tested_in_its_fully_unwrapped_form(kb, value):
+    raw = _raw("summary: " + json.dumps("see " + value + " now") + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+def test_a_deeply_wrapped_path_of_another_project_stays_shared(kb):
+    value = "see " + "(" * 40 + "other/a.py" + ")" * 40 + " now"
+
+    assert run_gate(make_note(kb, raw=_raw("summary: " + json.dumps(value) + "\n")), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_the_forms_tried_for_one_piece_are_bounded():
+    value = "see " + "(" * 200 + "other/a.py" + ")" * 200 + " now"
+
+    assert len(outbound._folder_lists(value)) < 60
