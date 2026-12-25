@@ -202,7 +202,7 @@ def sync_now(hub: str | None, kb: Path | None):
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
     click.echo(f"conflicts: {result.conflicts}; false conflicts: {result.false_conflicts}; "
-               f"edits kept against a removal: {result.kept_edit}; not taken here: {result.dropped}; "
+               f"edits kept against a removal: {result.kept_edit}; not taken here: {result.not_taken}; "
                f"retries: {result.retries}")
     if not result.ok:
         click.echo(f"sync stopped: {'main kept moving (busy), try again' if result.reason == 'busy' else result.reason}", err=True)

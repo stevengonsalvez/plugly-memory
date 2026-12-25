@@ -55,7 +55,7 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
-    "cat-file",
+    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree",
 })
 
 # Every outbox starts from this one commit (empty tree, fixed author, fixed date, fixed message), so it has
@@ -801,7 +801,7 @@ def status() -> dict[str, Any]:
         "sync": {
             "syncs": int(state.get("syncs", 0)), "conflicts": int(state.get("conflicts", 0)),
             "false_conflicts": int(state.get("false_conflicts", 0)), "kept_edit": int(state.get("kept_edit", 0)),
-            "dropped": int(state.get("dropped", 0)), "last_sync": state.get("last_sync"),
+            "dropped": len(_read_json(sync_dir() / "not-taken.json", {})), "last_sync": state.get("last_sync"),
             "hub": bool(_queue().read_config().get("hub")),
         },
     }

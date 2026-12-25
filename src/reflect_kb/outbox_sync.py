@@ -39,7 +39,8 @@ class SyncResult:
     conflicts: int = 0
     false_conflicts: int = 0
     kept_edit: int = 0
-    dropped: int = 0
+    dropped: int = 0                           # paths newly not taken by this sync (see not_taken for the total)
+    not_taken: int = 0                         # paths this machine holds back now
     old_head: str = ""
     new_head: str = ""
     changes: list[tuple[str, str]] = field(default_factory=list)   # (git status letter, path) the merge brought in
@@ -105,6 +106,67 @@ def _transfer(repo: Path, op: str, hub: Path, *refspecs: str):
     return outbox._run_git(repo, args, check=False, env={"GIT_ALLOW_PROTOCOL": "file"}, extra=extra)
 
 
+# Dropped for these reasons, a path is not put back on main: they are the one removal a machine may make for
+# all (a path that is not a note, sidecar or record, a link or a special file, an unsafe name).
+_NOT_PUT_BACK = frozenset({"path", "not_a_regular_file"})
+
+
+def _not_taken_path() -> Path:
+    return outbox.sync_dir() / "not-taken.json"
+
+
+def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
+    """A merge only ever looks at what changed since the last one, so a path dropped under an old policy would
+    stay dropped for good. When the stored policy differs from the one the held-back paths were judged under,
+    look at them again."""
+    config = outbox._read_json(outbox.sync_dir() / "config.json", {})
+    current = outbox._queue().read_policy()["hash"]
+    held = outbox._read_json(_not_taken_path(), {})
+    if held and config.get("not_taken_policy") not in (None, current):
+        outbox_merge.retake(repo, "refs/sync/main", sorted(held), policy, scan)
+    if config.get("not_taken_policy") != current:
+        config["not_taken_policy"] = current
+        outbox._write_state(outbox.sync_dir() / "config.json", json.dumps(config))
+
+
+def _publish_commit(repo: Path, has_main: bool) -> str | None:
+    """What to push as main: "HEAD" (the host branch, which contains main) when this machine holds nothing back,
+    else a commit of the host tree with every path this machine did not take put back as the hub's main has it
+    (parents: the hub's main and the host branch), so a local "no" changes only this machine's view. None when
+    that tree is what main already is. Paths main no longer has (someone really removed them) or that the host
+    branch now holds are forgotten."""
+    held = outbox._read_json(_not_taken_path(), {})
+    if not has_main or not held:
+        return "HEAD"
+    paths = sorted(held)
+    entries: dict[str, tuple[str, str]] = {}
+    listing = git(repo, "ls-tree", "-r", "-z", "refs/sync/main", "--", *paths).stdout.split("\0")
+    for line in filter(None, listing):
+        meta, _, path = line.partition("\t")
+        mode, _kind, sha = meta.split()
+        entries[path] = (mode, sha)
+    on_host = set(git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *paths).stdout.split("\0")) - {""}
+    keep = {p: r for p, r in held.items() if p in entries and p not in on_host}
+    if keep != held:
+        outbox._write_state(_not_taken_path(), json.dumps(keep, sort_keys=True))
+    if not keep:
+        return "HEAD"
+    index = outbox.sync_dir() / "publish.index"
+    index.unlink(missing_ok=True)
+    env = {"GIT_INDEX_FILE": str(index)}
+    try:
+        git(repo, "read-tree", "HEAD", env=env)
+        for path in sorted(keep):
+            mode, sha = entries[path]
+            git(repo, "update-index", "--add", "--cacheinfo", mode, sha, path, env=env)
+        tree = git(repo, "write-tree", env=env).stdout.strip()
+    finally:
+        index.unlink(missing_ok=True)
+    if tree == git(repo, "rev-parse", "refs/sync/main^{tree}").stdout.strip():
+        return None
+    return git(repo, "commit-tree", tree, "-p", "refs/sync/main", "-p", "HEAD", "-m", "sync: publish").stdout.strip()
+
+
 def _fail(result: SyncResult, reason: str) -> SyncResult:
     result.ok, result.reason = False, reason
     return result
@@ -134,16 +196,22 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
             if _hub_has_main(hub):
                 if _transfer(repo, "fetch", hub, "+refs/heads/main:refs/sync/main").returncode != 0:
                     return _fail(result, "fetch")
+                _retake_if_policy_changed(repo, policy, scan)
                 merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=scan)
                 if not merged.ok:
                     return _fail(result, merged.reason or "error")
                 result.conflicts += merged.conflicts
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
-                result.dropped += merged.dropped
+                held = outbox._read_json(_not_taken_path(), {})
+                fresh = {p: r for p, r in merged.dropped_paths.items() if r not in _NOT_PUT_BACK and p not in held}
+                result.dropped += len(fresh)
+                if fresh:
+                    outbox._write_state(_not_taken_path(), json.dumps({**held, **fresh}, sort_keys=True))
+            publish = _publish_commit(repo, _hub_has_main(hub))
             if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
                 return _fail(result, "push")
-            if _transfer(repo, "push", hub, f"{branch}:refs/heads/main").returncode == 0:
+            if publish is None or _transfer(repo, "push", hub, f"{publish}:refs/heads/main").returncode == 0:
                 result.pushed = True
                 break
             result.retries += 1                            # main moved: merge it in and try again
@@ -154,8 +222,9 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
             raw = git(repo, "diff", "--name-status", "-z", "--no-renames", result.old_head, result.new_head).stdout.split("\0")
             it = iter(filter(None, raw))
             result.changes = [(s, next(it, "")) for s in it]
+        result.not_taken = len(outbox._read_json(_not_taken_path(), {}))
         outbox._update_state(syncs=1, conflicts=result.conflicts, false_conflicts=result.false_conflicts,
-                             kept_edit=result.kept_edit, dropped=result.dropped)
+                             kept_edit=result.kept_edit)
         config = outbox._read_json(outbox.sync_dir() / "config.json", {})
         if config.get("hub") != str(hub):
             config["hub"] = str(hub)

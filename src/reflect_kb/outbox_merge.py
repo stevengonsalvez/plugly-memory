@@ -49,6 +49,7 @@ class MergeResult:
     kept_edit: int = 0                    # notes one machine removed and the other edited: the edit stays
     dropped: int = 0                      # paths this machine's gate would not take
     dropped_by_reason: dict[str, int] = field(default_factory=dict)
+    dropped_paths: dict[str, str] = field(default_factory=dict)       # path -> reason class (never shown to a user)
     old_head: str = ""
     new_head: str = ""
 
@@ -319,7 +320,7 @@ def _old_text(repo: Path, old: str, path: str) -> str:
 def _gate_merged_tree(
     repo: Path, old: str, policy: Any, scan: Any,
     record_notes: dict[str, set[str]] | None = None, blocked: set[str] | None = None,
-) -> Counter[str]:
+) -> tuple[Counter[str], dict[str, str]]:
     """Judge every path the merge changed against this machine's policy; drop what it would not take.
 
     The other machine's tree is data until it has been judged: nothing here follows a link, reads more than
@@ -338,12 +339,14 @@ def _gate_merged_tree(
     in_old = set(git(repo, "ls-tree", "-r", "-z", "--name-only", old, "--", *paths).stdout.split("\0")) - {""} if paths else set()
     dropped: Counter[str] = Counter()
     gone: set[str] = set()
+    reasons: dict[str, str] = {}
     changed_paths = set(paths)
 
     def drop(path: str, reason: str) -> None:
         if path not in gone and _drop(repo, old, path, path in in_old, changed=changed_paths):
             gone.add(path)
             dropped[reason] += 1
+            reasons[path] = reason
 
     def sidecars_of_dropped_notes() -> None:
         for _, _, path in changes:
@@ -425,7 +428,7 @@ def _gate_merged_tree(
             sidecar = path[: -len(".md")] + outbound.SIDECAR_SUFFIX
             if sidecar not in changed_paths and git(repo, "ls-files", "-z", "--", sidecar).stdout.strip("\0"):
                 git(repo, "rm", "-q", "-f", "--", sidecar)
-    return dropped
+    return dropped, reasons
 
 
 def _idempotent_form(text: str) -> str:
@@ -459,6 +462,26 @@ def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: A
     if _idempotent_form(text) != _idempotent_form(decision.text):
         return "rewritten"
     return None
+
+
+def retake(repo: Path, ref: str, paths: list[str], policy: Any, scan: Any) -> int:
+    """Look again, under the current policy, at paths this machine did not take: when it now accepts the hub's
+    version of one (the policy changed), take it. Returns how many paths were taken. Same all-or-nothing rule as
+    a merge: a failure restores the repo and raises. The caller holds the outbox lock."""
+    repo = Path(repo)
+    old = _head(repo)
+    try:
+        present = set(git(repo, "ls-tree", "-r", "-z", "--name-only", ref, "--", *paths).stdout.split("\0")) - {""} if paths else set()
+        for path in sorted(present):
+            git(repo, "checkout", ref, "--", path)
+        _gate_merged_tree(repo, old, policy, scan)
+        taken = [p for p in git(repo, "diff", "--cached", "--name-only", "-z", old).stdout.split("\0") if p]
+        if taken:
+            git(repo, "commit", "-q", "-m", "sync: take paths this machine now accepts")
+        return len(taken)
+    except BaseException:
+        _restore(repo, old)
+        raise
 
 
 def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> MergeResult:
@@ -512,9 +535,9 @@ def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any) -> MergeResul
     if _unmerged(repo):
         return _fail(repo, old, "unresolved")
     conflicts, false, record_notes, blocked = _collect(repo, kept)
-    dropped = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
+    dropped, dropped_paths = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
     git(repo, "commit", "-q", "-m", "sync: merge")
     _clear_spool(repo)
     return MergeResult(True, conflicts=conflicts - len(kept), false_conflicts=false, kept_edit=len(kept),
                        dropped=sum(dropped.values()), dropped_by_reason=dict(sorted(dropped.items())),
-                       old_head=old, new_head=_head(repo))
+                       dropped_paths=dropped_paths, old_head=old, new_head=_head(repo))
