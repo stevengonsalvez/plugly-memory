@@ -131,6 +131,19 @@ def suspend(note: Path) -> None:
             _write_marker(note, uuid.uuid4().hex, True)   # a new stamp: no commit that read the old one can delete it
 
 
+def claim(note: Path, require_armed: bool) -> str | None:
+    """Read, in one step under the queue lock, whether a commit may go ahead and the stamp it must clear.
+
+    Returns the marker's stamp ("" when the note has no marker), or None when require_armed is set and
+    the marker is missing or suspended. The stamp is what forget() later compares, and what a commit
+    re-checks just before it publishes, so the version that was checked is the version that is committed."""
+    with _QueueLock():
+        known, stamp, suspended = _read_marker(_marker(Path(os.path.abspath(note))))
+    if require_armed and (known is None or suspended):
+        return None
+    return stamp
+
+
 def is_armed(note: Path) -> bool:
     """Is the note's marker there and not suspended right now?"""
     with _QueueLock():

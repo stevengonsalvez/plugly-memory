@@ -168,10 +168,10 @@ def _stale_git_lock(repo: Path) -> bool:
 
 
 @contextlib.contextmanager
-def _locked(repo: Path | None = None, wait_s: float = LOCK_WAIT_S):
+def _locked(repo: Path | None = None, wait_s: float | None = None):
     """The outbox lock. Holding it, we are the only git user of the outbox, so a stale index.lock is ours to clear."""
     handle = open(sync_dir() / "outbox.lock", "a+")  # noqa: SIM115  (closed in the finally below)
-    deadline = time.monotonic() + wait_s
+    deadline = time.monotonic() + (LOCK_WAIT_S if wait_s is None else wait_s)
     while True:
         try:
             _filelock.lock(handle, blocking=False)
@@ -301,6 +301,11 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
 class Outcome:
     committed: bool = False
     held: list[str] = field(default_factory=list)   # the note's hold reasons (empty: shared)
+    skipped: bool = False                           # superseded or suspended since it was checked: nothing published
+
+
+class _Superseded(Exception):
+    """The note's queue marker changed after the commit was checked: publish nothing."""
 
 
 def _rel(kb: Path, path: Path) -> str:
@@ -341,7 +346,7 @@ def _in_head(repo: Path, rels: list[str]) -> set[str]:
     return set(git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *rels).stdout.split("\0")) - {""}
 
 
-def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any) -> Outcome:
+def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, stamp: str = "") -> Outcome:
     rel_note = _rel(kb, note)
     sidecar = _sidecar_of(note)
     rel_side = _rel(kb, sidecar)
@@ -370,6 +375,8 @@ def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any) -> Ou
         changed = git(repo, "diff", "--cached", "--name-only", "-z", "--", *rels).stdout.split("\0")
         changed = [c for c in changed if c]
         if changed:
+            if _queue().stamp_for(note) != stamp:      # suspended or queued again since the check: publish nothing
+                raise _Superseded
             first = rel_note if rel_note in changed else changed[0]
             allowed = dict(items)[first].allowed
             verb = "remove" if not allowed else ("edit" if first in in_head else "add")
@@ -408,14 +415,24 @@ def _record_synced(rel_note: str, digest: str | None) -> None:
     _write_state(path, json.dumps(synced, sort_keys=True))
 
 
-def _attempt(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, *, requeue: bool = True) -> Outcome | None:
-    """One commit for one note; None when it could not be done (the note is queued or rotated back)."""
+def _attempt(
+    repo: Path, kb: Path, note: Path, policy: Any, scan: Any, *, requeue: bool = True, require_armed: bool = False,
+) -> Outcome | None:
+    """One commit for one note; None when it could not be done (the note is queued or rotated back).
+
+    Eligibility and the stamp are read together before the gate reads the note; just before anything is
+    published the stamp is checked again, so a refusal that lands in between wins (skipped outcome)."""
     queue = _queue()
-    stamp = ""
-    with contextlib.suppress(Exception):
-        stamp = queue.stamp_for(note)                  # before the gate reads the note
     try:
-        outcome = _commit_note(repo, kb, note, policy, scan)
+        stamp = queue.claim(note, require_armed)       # before the gate reads the note
+    except Exception:  # noqa: BLE001
+        return None
+    if stamp is None:
+        return Outcome(skipped=True)                   # suspended, or its marker is gone
+    try:
+        outcome = _commit_note(repo, kb, note, policy, scan, stamp)
+    except _Superseded:
+        return Outcome(skipped=True)
     except Exception:  # noqa: BLE001  (a failed commit must never block the write)
         with contextlib.suppress(Exception):
             queue.enqueue(note) if requeue else queue.rotate(note)
@@ -472,6 +489,8 @@ def commit_on_write(
         except ValueError:
             return "outside"
         ours = True
+        if policy is None and (kind := _refusal_without_lock()):
+            return _refuse(kind, note)                 # needs no lock, so a busy lock cannot turn it into a marker
         with _locked(repo):
             try:
                 if policy is None:
@@ -480,18 +499,34 @@ def commit_on_write(
                 return _refuse(exc.kind, note)         # fail closed, and queue nothing new
             except (outbound.OutboundConfigError, ImportError):
                 return _refuse("config", note)         # a damaged policy leaves no marker either
-            if from_queue and not _queue().is_armed(note):
-                return "skipped"                       # suspended or already done since it was queued
-            outcome = _attempt(repo, kb, note, policy, scan)
+            outcome = _attempt(repo, kb, note, policy, scan, require_armed=from_queue)
             if outcome is None:
                 return "queued"
+            if outcome.skipped:
+                return "skipped"                       # suspended or superseded since it was queued
             _retry_pending(repo, kb, note, policy, scan)
             return "committed" if outcome.committed else "unchanged"
     except Exception:  # noqa: BLE001
         if ours:
             with contextlib.suppress(Exception):
+                if policy is None and (kind := _refusal_without_lock()):
+                    return _refuse(kind, note)         # a refusal that arrived while it waited: no armed marker
                 _queue().enqueue(note)
         return "queued"
+
+
+def _refusal_without_lock() -> str | None:
+    """The refusal class that can be decided from the config, the environment and the policy file alone."""
+    try:
+        refusal = plugin_module("reflect_config").sync_refusal()
+        if refusal is not None:
+            return refusal[0]
+        _queue().read_policy()
+    except ValueError:
+        return "config"
+    except Exception:  # noqa: BLE001  (an unreadable config is a refusal, not a reason to queue)
+        return "config"
+    return None
 
 
 def _retry_pending(repo: Path, kb: Path, current: Path, policy: Any, scan: Any) -> None:
@@ -506,8 +541,7 @@ def _retry_pending(repo: Path, kb: Path, current: Path, policy: Any, scan: Any) 
             continue                                   # not a note of the bound KB: not ours to retry
         eligible.append(note)
     for note in eligible[:RETRY_BATCH]:
-        if _queue().is_armed(note):                    # a refusal may have suspended it since the batch was listed
-            _attempt(repo, kb, note, policy, scan, requeue=False)
+        _attempt(repo, kb, note, policy, scan, requeue=False, require_armed=True)   # armed now, not when listed
 
 
 def _walk_notes(kb: Path) -> tuple[list[Path], int]:
@@ -647,8 +681,8 @@ def refresh_policy(kb: Path, *, scan: Any = None) -> dict[str, Any]:
         raise OutboxError("run sync init first")
     if _real(Path(kb)) != bound_kb():
         raise OutboxError("this machine's outbox is bound to another KB")
-    policy = outbound.load_policy(user_only=True)      # a read of the user config: nothing is stored on failure
-    with _locked(repo):                                # store and reconcile under one lock: no writer sees half of it
+    with _locked(repo):                                # resolve, store and reconcile under one lock
+        policy = outbound.load_policy(user_only=True)  # a read of the user config: nothing is stored on failure
         _store_policy(policy)
         try:
             return _reconcile(repo, Path(kb), None, scan)
