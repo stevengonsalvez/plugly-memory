@@ -98,7 +98,10 @@ class Fleet:
 
     def sync(self, name: str, *args: str):
         self.use(name)
-        return CliRunner().invoke(cli, ["sync", *args])
+        result = CliRunner().invoke(cli, ["sync", *args])
+        if result.exception and not isinstance(result.exception, SystemExit):
+            raise result.exception                                     # a crash is a failure, not an exit code
+        return result
 
     def init(self, name: str, *extra: str) -> None:
         result = self.sync(name, "init", "--local", str(self.outbox_dir(name)), *extra)
@@ -446,3 +449,150 @@ def test_the_hub_is_still_remembered_after_sync_init_runs_again(fleet):
     result = fleet.sync("a", "now")                                   # no --hub: the recorded one is used
     assert result.exit_code == 0, result.output
     assert fleet.status("a")["sync"]["hub"] is True
+
+
+# ================================================================ one machine's "no" is not everyone's removal
+
+
+def hub_notes(fleet) -> set[str]:
+    return {p for p in fleet.hub_files() if p.startswith("documents/") and p.endswith(".md")}
+
+
+def test_one_machines_exclusion_does_not_remove_the_note_for_everyone(fleet):
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    fleet.make("c")
+    for n in "abc":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    assert fleet.now("a").exit_code == 0
+    on_a = {p for p in fleet.tracked("a") if p.endswith(".md")}
+    assert on_a
+    assert fleet.now("b").exit_code == 0
+    assert on_a <= hub_notes(fleet)                                   # main still has it
+    assert not {p for p in fleet.tracked("b") if p.endswith(".md")} & on_a    # b does not hold it
+    assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0
+    assert on_a <= set(fleet.tracked("a")) and on_a <= set(fleet.tracked("c"))
+    assert fleet.status("b")["sync"]["dropped"] >= 1                  # counted, never named
+
+
+def test_a_refused_edit_does_not_put_this_machines_older_text_on_main(fleet):
+    fleet.make("a")
+    fleet.make("b")
+    fleet.make("c")
+    for n in "abc":
+        fleet.init(n)
+    fleet.add("a", "Shared note", project="secretproj", body="version one")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0     # b takes v1 while it is allowed
+    (fleet.state("b") / "reflect.toml").write_text(
+        '[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = ["secretproj"]\n')
+    assert fleet.sync("b", "policy", "--refresh").exit_code == 0
+    uid = yaml.safe_load(fleet.note("a", "Shared note").read_text().split("---")[1])["uid"]
+    fleet.add("a", "Shared note", project="secretproj", body="version two", uid=uid)
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0                              # v2 is refused here: v1 stays, but main keeps v2
+    assert fleet.now("c").exit_code == 0 and fleet.now("a").exit_code == 0
+    note_rel = next(p for p in fleet.hub_files() if p.endswith(".md") and p.startswith("documents/"))
+    for text in (plain_git(fleet.hub, "show", f"main:{note_rel}"), (fleet.outbox_dir("c") / note_rel).read_text(),
+                 (fleet.outbox_dir("a") / note_rel).read_text()):
+        assert "version two" in text and "version one" not in text
+
+
+def test_a_note_another_machine_refuses_for_a_secret_stays_on_main(fleet):
+    two_machines(fleet)
+    fleet.make("c")
+    fleet.init("c")
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8"
+    fleet.add("a", "Has a secret", body=f"token {secret}")             # a's own gate holds it...
+    assert not any("has-a-secret" in p for p in fleet.tracked("a"))
+    fleet.add("a", "Fine note")
+    rel = "documents/forced-in.md"                                     # ...so one is slipped past a's gate by hand
+    (fleet.outbox_dir("a") / "documents").mkdir(exist_ok=True)
+    (fleet.outbox_dir("a") / rel).write_text(f"---\nuid: F\ntitle: forced\ncreated: 2026-01-01T00:00:00Z\n---\n\ntoken {secret}\n")
+    plain_git(fleet.outbox_dir("a"), "add", "-f", "-A")
+    plain_git(fleet.outbox_dir("a"), "commit", "-q", "-m", "slipped past")
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0
+    assert rel in fleet.hub_files()                                    # b's refusal did not remove it for everyone
+    assert rel not in fleet.tracked("b")
+    assert secret not in plain_git(fleet.outbox_dir("b"), "grep", "-l", secret, "HEAD", check=False) + "".join(
+        (fleet.outbox_dir("b") / p).read_text() for p in fleet.tracked("b") if p.endswith(".md"))    # not in what b holds
+
+
+def test_a_path_that_is_dropped_is_dropped_again_quietly_and_idle_syncs_make_no_commits(fleet):
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    fleet.add("a", "Open")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    first = fleet.status("b")["sync"]["dropped"]
+    assert first >= 1
+    assert fleet.now("b").exit_code == 0                               # b meets the same path again
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert fleet.status("b")["sync"]["dropped"] == first               # not counted as new
+    heads = (plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD"), plain_git(fleet.hub, "rev-parse", "main"))
+    assert fleet.now("b").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert (plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD"), plain_git(fleet.hub, "rev-parse", "main")) == heads
+
+
+def test_a_link_or_an_unsafe_name_is_not_put_back_on_main(fleet):
+    two_machines(fleet)
+    fleet.add("a", "Good note")
+    assert fleet.now("a").exit_code == 0
+    repo = fleet.outbox_dir("a")
+    (repo / "documents" / "bad\x07name.md").write_text("---\nuid: B\n---\n\nx\n")
+    (repo / "documents" / "link.md").symlink_to("good")
+    (repo / "hooks").mkdir()
+    (repo / "hooks" / "evil.sh").write_text("#!/bin/sh\n")
+    plain_git(repo, "add", "-f", "-A")
+    plain_git(repo, "commit", "-q", "-m", "junk")
+    assert fleet.now("a").exit_code == 0
+    assert {"documents/link.md", "hooks/evil.sh"} <= set(fleet.hub_files())
+    assert fleet.now("b").exit_code == 0
+    hub = set(fleet.hub_files())
+    assert not hub & {"documents/link.md", "hooks/evil.sh", "documents/bad\x07name.md"}      # b may remove these for all
+    assert any(p.endswith(".md") and "good-note" in p for p in hub)
+
+
+def test_a_real_removal_reaches_every_machine_even_when_one_holds_the_note_back(fleet):
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    fleet.make("c")
+    for n in "abc":
+        fleet.init(n)
+    fleet.add("a", "Will be removed", project="secretproj")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0 and fleet.now("c").exit_code == 0
+    rels = [p for p in fleet.tracked("c") if "will-be-removed" in p]
+    assert rels
+    repo = fleet.outbox_dir("a")
+    for rel in rels:
+        plain_git(repo, "rm", "-q", "--", rel)                         # a person or a tool on a removes it
+    plain_git(repo, "commit", "-q", "-m", "removed on a")
+    assert fleet.now("a").exit_code == 0
+    assert not [p for p in fleet.hub_files() if "will-be-removed" in p]
+    assert fleet.now("b").exit_code == 0 and fleet.now("c").exit_code == 0
+    assert not [p for p in fleet.tracked("c") if "will-be-removed" in p]
+    assert not [p for p in fleet.hub_files() if "will-be-removed" in p]       # b's old refusal does not bring it back
+
+
+def test_a_path_this_machine_takes_later_is_no_longer_held_back(fleet):
+    from reflect_kb import outbox_sync
+
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    fleet.add("b", "Mine")                                                       # so that b publishes a commit of its own
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    fleet.use("b")
+    assert outbox_sync.sync_now(fleet.kb("b"), fleet.hub).dropped == 0          # b meets its own publish: not new
+    assert fleet.status("b")["sync"]["dropped"] >= 1
+    (fleet.state("b") / "reflect.toml").write_text("[sync]\nenabled = true\nallow_without_gitleaks = true\n")
+    assert fleet.sync("b", "policy", "--refresh").exit_code == 0                 # b no longer excludes the project
+    assert fleet.now("b").exit_code == 0
+    assert any("keep-me" in p for p in fleet.tracked("b"))
+    assert fleet.status("b")["sync"]["dropped"] == 0
+    assert any("keep-me" in p for p in fleet.hub_files())
