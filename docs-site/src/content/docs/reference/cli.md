@@ -76,7 +76,7 @@ Add one note. The file needs YAML frontmatter with at least `title`, `category`,
 | `-e, --entities PATH` | none | Use this `.entities.yaml` sidecar instead of auto-extracting. Copied next to the note. |
 | `-f, --force` | off | Overwrite an existing note without prompting. |
 | `--restore` | off | Let this file's `status` / `superseded_by` replace a retired or superseded note's tombstone. Without it an edit never revives a note. |
-| `--porcelain` | off | Also print one JSON line `{"uid", "path"}` for the stored note on stdout. The human report goes to stderr and wraps and colours with the terminal, so scripts (the drain) read this line instead. |
+| `--porcelain` | off | Also print one JSON line `{"uid", "path"}` for the stored note on stdout, only when the stored note carries that uid. The human report goes to stderr and wraps and colours with the terminal, so scripts (the drain) read this line instead. |
 
 ```bash
 plugly-memory add ./my-solution.md
@@ -297,7 +297,7 @@ Import fleet-lambda memory as quarantined learnings. Imported notes carry `quara
 | `--dry-run` | off | Parse and classify; write no files, ledger or index. |
 | `--no-reindex` | off | Skip the single post-import `reindex`. |
 
-Files read under `--root`: `patterns.jsonl`; `discoveries.jsonl` and `discoveries-archive.jsonl` (entries with `retracted: true` are skipped); `corrections.md` and `pending-corrections.jsonl`. Prints an `imported / deduped / skipped / errors` table to stderr, then (unless dry-run or `--no-reindex`, and only if something was imported) runs one `reindex`. Dedupe is by content hash through the ledger, so re-importing bumps an occurrence count instead of erroring. Exits 1 if `errors > 0`.
+Files read under `--root`: `patterns.jsonl`; `discoveries.jsonl` and `discoveries-archive.jsonl` (entries with `retracted: true` are skipped); `corrections.md` and `pending-corrections.jsonl`. Prints an `imported / deduped / skipped / errors` table to stderr, then (unless dry-run or `--no-reindex`, and only if something was imported) runs one `reindex`. Dedupe is by content hash through the ledger, so re-importing bumps an occurrence count instead of erroring; the count is read and recorded in the same notes lock as the rewrite, dot-named notes count like any other, and a note that cannot be read or keeps changing fails that document with the reason instead of getting a second note. Exits 1 if `errors > 0`.
 
 **`plugly-memory fleet status`** prints ledger counts: documents, occurrences, promotion candidates (entries seen at least 3 times), and the ledger path (`<state dir>/fleet-ledger.json`).
 
