@@ -820,7 +820,7 @@ def _is_plain_path(path: Path, kb: Path, rel: str) -> bool:
 def _shared_text(
     text: str, home_re: re.Pattern[str] | None, munged_re: re.Pattern[str] | None = None,
 ) -> tuple[str, bool, bool]:
-    stripped = _strip(text)
+    stripped = _plugin_module("privacy_filter").strip_private(text)
     out = home_re.sub("~", stripped) if home_re else stripped
     out = _GENERIC_HOME.sub("~", out)
     out = _GENERIC_MUNGED_HOME.sub("-~", munged_re.sub("-~", out) if munged_re else out)
@@ -902,7 +902,7 @@ def _gate(
         return _held(kind, *reasons)
 
     # Private spans go first, so the rewrite and every later check see the text that may be shared.
-    strip = _strip
+    strip = _plugin_module("privacy_filter").strip_private
     cut = strip(raw)
     stripped = cut != raw
     if stripped and _private_crosses_frontmatter(raw, strip):
@@ -1006,84 +1006,14 @@ def _private_crosses_frontmatter(raw: str, strip: Callable[[str], str]) -> bool:
     return strip(head) + "\n" + strip(rest) != strip(raw)
 
 
-_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
-_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
-_SENTINEL = "\ue000"
-
-
-def _code_regions(text: str) -> list[tuple[int, int]]:
-    """Spans of closed code fences and closed inline code. An unclosed fence or tick is not code: fail closed."""
-    regions: list[tuple[int, int]] = []
-    lines = text.split("\n")
-    starts, pos = [], 0
-    for line in lines:
-        starts.append(pos)
-        pos += len(line) + 1
-    i = 0
-    plain: list[tuple[int, int]] = []  # line ranges outside a closed fence
-    while i < len(lines):
-        m = _FENCE_OPEN.match(lines[i])
-        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-            mark = m.group(1)[0]
-            close = re.compile(rf"^ {{0,3}}{re.escape(mark)}{{{len(m.group(1))},}}[ \t]*$")
-            j = next((k for k in range(i + 1, len(lines)) if close.match(lines[k])), None)
-            if j is not None:
-                regions.append((starts[i], starts[j] + len(lines[j])))
-                i = j + 1
-                continue
-        plain.append((starts[i], starts[i] + len(lines[i])))
-        i += 1
-    for begin, end in plain:
-        regions.extend((begin + m.start(), begin + m.end()) for m in _INLINE_CODE.finditer(text[begin:end]))
-    return regions
-
-
-def _unmatched_private_openers(text: str) -> list[re.Match[str]]:
-    """The <private> tags that never get a closing tag (the filter would cut everything after them)."""
-    open_re, close_re = _plugin_module("privacy_filter")._tag_res("private")
-    events = sorted([(m.start(), 1, m) for m in open_re.finditer(text)]
-                    + [(m.start(), -1, m) for m in close_re.finditer(text)], key=lambda e: e[0])
-    stack: list[re.Match[str]] = []
-    for _, step, match in events:
-        if step == 1:
-            stack.append(match)
-        elif stack:
-            stack.pop()
-    return stack
-
-
-def _unmatched_outside_code(text: str) -> tuple[list[re.Match[str]], list[re.Match[str]]]:
-    """(unmatched <private> tags in prose, unmatched ones inside closed code)."""
-    unmatched = _unmatched_private_openers(text)
-    if not unmatched:
-        return [], []
-    regions = _code_regions(text)
-    in_code = [m for m in unmatched if any(a <= m.start() and m.end() <= b for a, b in regions)]
-    return [m for m in unmatched if m not in in_code], in_code
-
-
-def _strip(text: str) -> str:
-    """strip_private, except that a lone <private> inside closed code (Use `<private>` tags) stays text."""
-    strip = _plugin_module("privacy_filter").strip_private
-    if "<" not in text or _SENTINEL in text:
-        return strip(text)
-    _prose, in_code = _unmatched_outside_code(text)
-    if not in_code:
-        return strip(text)
-    masked, last = [], 0
-    for index, match in enumerate(in_code):
-        masked += [text[last:match.start()], f"{_SENTINEL}{index}\ue001"]
-        last = match.end()
-    masked.append(text[last:])
-    out = strip("".join(masked))
-    for index, match in enumerate(in_code):
-        out = out.replace(f"{_SENTINEL}{index}\ue001", match.group(0))
-    return out
-
-
 def _private_unclosed(text: str) -> bool:
-    """A <private> in prose that is never closed: the filter would cut everything after it, so the note is held."""
-    return bool(_unmatched_outside_code(text)[0])
+    """A <private> that is never closed: the filter would cut everything after it, so the note is held."""
+    open_re, close_re = _plugin_module("privacy_filter")._tag_res("private")
+    events = sorted([(m.start(), 1) for m in open_re.finditer(text)] + [(m.start(), -1) for m in close_re.finditer(text)])
+    depth = 0
+    for _, step in events:
+        depth = max(0, depth + step)
+    return depth > 0
 
 
 # The writer (entity_store) emits exactly these keys; anything else could carry a path or an id.
@@ -1147,7 +1077,7 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
         return _held("sidecar", "private_span_unclosed", private_stripped=True)
     text, stripped, home_changed = _shared_text(raw, home_re, _munged_home_pattern(home))
     shared_scalars: list[str] = []
-    if _sidecar_reason(text, shared_scalars) is not None or _strip(text) != text:
+    if _sidecar_reason(text, shared_scalars) is not None or _plugin_module("privacy_filter").strip_private(text) != text:
         return _held("sidecar", "rewrite_unverified")
     if _names_excluded(scalars, policy.exclude_projects) or (
         text != raw and _names_excluded(shared_scalars, policy.exclude_projects)

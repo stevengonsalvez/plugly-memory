@@ -2247,55 +2247,73 @@ def test_the_forms_tried_for_one_piece_are_bounded():
 # ---------------------------------------------------------------- #88 follow-ups
 
 
-@pytest.mark.parametrize("body", [
-    "Use `<private>` tags to hide text.\n",
-    "Example:\n\n```\n<private>\nnot a span\n```\n\nafter.\n",
-    "Example:\n\n~~~xml\n<private>\nnot a span\n~~~\n\nafter.\n",
-    "   ```\n<private>\n   ```\nafter.\n",
-    "Double ticks ``<private>`` work too.\n",
-])
-def test_a_private_tag_in_code_is_text_not_an_unclosed_span(kb, body):
-    d = run_gate(make_note(kb, body=body), kb)
+# A <private> tag in code is held like any other unclosed tag (fail closed): none of these may be shared.
+_FENCE_LEAKS = {
+    "inline": "Use `<private>` tags to hide text.\n",
+    "fence": "Example:\n\n```\n<private>\nnot a span\n```\n\nafter.\n",
+    "tilde_fence": "Example:\n\n~~~xml\n<private>\nnot a span\n~~~\n\nafter.\n",
+    "indented_fence": "   ```\n<private>\n   ```\nafter.\n",
+    "double_ticks": "Double ticks ``<private>`` work too.\n",
+    "escaped_backtick": "Use \\`<private>LEAKESC\\` here.\n",
+    "four_tilde_fence": "~~~~\n~~~\n<private>LEAK4T\n~~~~\n",
+    "four_tilde_then_prose": "~~~~\ncode\n~~~~\n<private>LEAKAFTER4T\n~~~~\n",
+    "tick_inside_a_matched_span": "<private>S `</private> <private>LEAKCS `\n",
+    "crlf_fence": "```\r\n<private>LEAKCRLF\r\n```\r\n",
+    "crlf_fence_pair": "```\r\nx\r\n```\r\n<private>LEAKCRLF2\r\n```\r\nx\r\n```\r\n",
+    "sentinel_character": "Use `<private>` here \ue000 and \ue0000\ue001 more.\n",
+    "code_then_real_opener": "Use `<private>` tags. Then <private>secret oops\n",
+    "open_fence": "```\n<private>secret\nnever closed fence\n",
+    "open_tick": "an open tick `<private>secret\n",
+    "code_pair_then_opener": "`<private>` `</private>` <private>secret\n",
+    "real_span_next_to_a_code_mention": "Use `<private>` tags: <private>TOPSECRET</private> done.\n",
+}
 
-    assert d.allowed and not d.private_stripped and body in d.text
 
-
-def test_a_private_tag_in_code_in_frontmatter_and_in_a_sidecar_is_text(kb):
-    note = run_gate(make_note(kb, raw=_raw('summary: "Use `<private>` tags"\n')), kb)
-    side = run_gate(_sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: 'the `<private>` tag'\n"), kb)
-
-    assert note.allowed and "`<private>`" in note.text
-    assert side.allowed and "`<private>`" in side.text
-
-
-@pytest.mark.parametrize("body", [
-    "Use `<private>` tags. Then <private>secret oops\n",
-    "```\n<private>secret\nnever closed fence\n",
-    "an open tick `<private>secret\n",
-    "`<private>` `</private>` <private>secret\n",
-])
-def test_a_real_unclosed_span_in_prose_is_still_held(kb, body):
+@pytest.mark.parametrize("body", list(_FENCE_LEAKS.values()), ids=list(_FENCE_LEAKS))
+def test_a_private_tag_in_code_is_held_like_any_other_unclosed_tag(kb, body):
     d = run_gate(make_note(kb, body=body), kb)
 
     assert d.reasons == ["private_span_unclosed"] and d.text == ""
 
 
-def test_a_code_quoted_opener_and_closer_pair_is_a_span_and_is_removed(kb):
-    d = run_gate(make_note(kb, body="Wrap it in `<private>` TOPSECRET and close with `</private>` later.\n"), kb)
+def test_a_code_fence_line_in_frontmatter_does_not_make_a_body_tag_code(kb):
+    # a fence line in a YAML block scalar once paired with a body fence and hid an unclosed tag
+    raw = "---\nsummary: |\n  ```\nvisibility: shared\n---\n<private>LEAKB\nmore text\n```\n"
+    d = run_gate(make_note(kb, raw=raw), kb)
 
-    assert d.allowed and d.private_stripped and "TOPSECRET" not in d.text
+    assert not d.allowed and "LEAKB" not in d.text
 
 
-def test_a_code_quoted_opener_closed_later_is_a_real_span(kb):
+def test_a_tag_in_frontmatter_between_a_scalar_fence_and_a_body_fence_is_held(kb):
+    raw = "---\nsummary: |\n  ```\n  <private>LEAKFM\nvisibility: shared\n---\nbody\n```\n"
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert not d.allowed and "LEAKFM" not in d.text
+
+
+def test_a_private_tag_in_code_in_frontmatter_and_in_a_sidecar_is_held(kb):
+    note = run_gate(make_note(kb, raw=_raw('summary: "Use `<private>` tags"\n')), kb)
+    side = run_gate(_sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: 'the `<private>` tag'\n"), kb)
+
+    assert not note.allowed and note.text == ""
+    assert not side.allowed and side.text == ""
+
+
+@pytest.mark.parametrize("body", [
+    "Use `&lt;private&gt;` tags to hide text.\n",
+    "Use `< private >` tags to hide text.\n",
+    "Use `<priv\u200bate>` tags to hide text.\n",
+])
+def test_a_quoted_tag_that_the_filter_does_not_read_is_shared(kb, body):
+    d = run_gate(make_note(kb, body=body), kb)
+
+    assert d.allowed and not d.private_stripped and body in d.text
+
+
+def test_a_code_quoted_opener_closed_later_is_a_real_span_and_is_removed(kb):
     d = run_gate(make_note(kb, body="x `<private>` TOPSECRET </private> tail\n"), kb)
 
     assert d.allowed and d.private_stripped and "TOPSECRET" not in d.text and "tail" in d.text
-
-
-def test_a_real_span_next_to_a_code_mention_is_still_removed(kb):
-    d = run_gate(make_note(kb, body="Use `<private>` tags: <private>TOPSECRET</private> done.\n"), kb)
-
-    assert d.allowed and "TOPSECRET" not in d.text and "`<private>` tags" in d.text
 
 
 @pytest.fixture(autouse=False)
