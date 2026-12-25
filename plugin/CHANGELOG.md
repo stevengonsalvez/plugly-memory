@@ -4,7 +4,17 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
-## [Unreleased]
+## [6.2.0] - 2026-12-25
+
+### Upgrade notes
+
+- Upgrade the engine together with the plugin. The drain needs
+  `reflect add --porcelain` from engine 0.6.0; on an older engine it stops
+  with the queue intact.
+- Run `reflect daemon stop` once after upgrading, so the model daemon restarts
+  on the new build.
+- `reflect migrate-ids --kb <dir>` is optional. It is a dry run by default and
+  refuses the live KB without `--i-have-a-backup`.
 
 ### Added
 
