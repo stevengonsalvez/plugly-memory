@@ -8,11 +8,8 @@ versioning.
 
 ### Fixed
 
-- Outbound gate follow-ups (Closes #88): a `<private>` tag inside closed inline code or a
-  code fence is text, so a note that mentions the tag is no longer held as
-  `private_span_unclosed` (an unclosed span in prose still is); text that still
-  changes after the percent-decode cap is held (`undecodable_value`) instead of
-  allowed; the per-piece form cap is exact; `sync check --json` also prints
+- Outbound gate follow-ups (Closes #88): text that still changes after the
+  percent-decode cap is held (`undecodable_value`) instead of allowed; the per-piece form cap is exact; `sync check --json` also prints
   `scan errors: N` on stderr; `REFLECT_SYNC_EXCLUDE_PROJECTS` is split by one rule
   (commas, semicolons, line breaks) in the plugin cascade and the outbound gate.
 - `sync.exclude_projects` now also holds a note whose excluded project path sits
