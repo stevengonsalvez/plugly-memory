@@ -78,6 +78,8 @@ def test_a_note_suspended_after_it_was_checked_is_not_committed(box, monkeypatch
     assert result == "skipped"
     assert shared_notes(box) == []                                   # the refused version was not committed
     assert [e.suspended for e in queue.entries()] == [True]          # and the suspended marker was not deleted
+    assert box.git("status", "--porcelain").strip() == ""            # nothing staged, no refused copy left behind
+    assert not (box.outbox_dir / "documents" / note.name).exists()
 
 
 def test_a_concurrent_refresh_cannot_restore_an_older_policy(box, monkeypatch):
@@ -101,3 +103,47 @@ def test_a_concurrent_refresh_cannot_restore_an_older_policy(box, monkeypatch):
     stored = plugin_module("sync_queue").read_policy()
     assert stored["exclude_projects"] == ["two"]                     # the config was read under the lock
     assert outbound.policy_digest(outbound.load_policy(user_only=True)) == stored["hash"]
+
+
+def test_a_suspend_waits_for_a_commit_that_is_publishing_and_cannot_delete_it(box, monkeypatch):
+    import threading
+    import time
+
+    box.enable()
+    box.init()
+    box.add("Published while a refusal arrives")
+    note = box.note_for("Published while a refusal arrives")
+    note.write_text(note.read_text() + "\nedited so a commit is needed\n")
+    queue = plugin_module("sync_queue")
+    queue.enqueue(note)
+    box.slow_flag.write_text("")                                     # the commit itself takes 8 s
+    seen = len(box.git_calls())
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.setdefault("r", outbox.commit_on_write(box.kb, note)), daemon=True)
+    thread.start()
+    while not any(" commit " in f" {c} " for c in box.git_calls()[seen:]):
+        time.sleep(0.1)
+    started = time.monotonic()
+    queue.suspend(note)                                              # a refusal lands while git is committing
+    waited = time.monotonic() - started
+    thread.join(60)
+    assert waited > 2                                                # it waited for the publish: no gap between check and commit
+    assert result["r"] == "committed" and "edited so a commit is needed" in box.shown(f"documents/{note.name}")
+    assert [e.suspended for e in queue.entries()] == [True]          # the later suspension is intact
+
+
+def test_a_failed_claim_schedules_a_retry(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Claim fails")
+    note = box.note_for("Claim fails")
+    note.write_text(note.read_text() + "\nedit\n")
+    queue = plugin_module("sync_queue")
+
+    def broken(*args, **kw):
+        raise OSError("queue lock unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "claim", broken)
+        assert outbox.commit_on_write(box.kb, note) == "queued"
+    assert queue.pending() == [note]

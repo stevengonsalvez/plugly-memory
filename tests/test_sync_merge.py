@@ -13,12 +13,18 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reflect_kb import outbox, outbox_merge, sync_merge
+from reflect_kb import outbound, outbox, outbox_merge, sync_merge
 
 GIT = shutil.which("git")
 pytestmark = pytest.mark.skipif(GIT is None or sys.platform == "win32", reason="needs git and sh")
 
 UID = "01JABCDEFGHJKMNPQRSTVWXYZ0"
+POLICY = outbound.Policy(allow_without_gitleaks=True)
+
+
+def no_scan(text):
+    return None
+
 MARKER = ("<<<<<<<", "=======", ">>>>>>>")
 
 
@@ -200,20 +206,20 @@ class Machines:
             outbox_merge.configure_driver(repo)
             self.repos[name] = repo
 
-    def write(self, who: str, rel: str, text: str, msg: str = "edit") -> None:
+    def write(self, who: str, rel: str, text: str, msg: str = "edit", force: bool = False) -> None:
         path = self.repos[who] / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        run(self.repos[who], "add", "-A")
+        run(self.repos[who], "add", *(["-f"] if force else []), "-A", *([rel] if force else []))
         run(self.repos[who], "commit", "-q", "-m", msg)
 
     def delete(self, who: str, rel: str) -> None:
         run(self.repos[who], "rm", "-q", rel)
         run(self.repos[who], "commit", "-q", "-m", "remove")
 
-    def pull(self, into: str, source: str) -> outbox_merge.MergeResult:
+    def pull(self, into: str, source: str, policy=None) -> outbox_merge.MergeResult:
         run(self.repos[into], "fetch", "-q", str(self.repos[source]), f"+refs/heads/host/{source}:refs/sync/{source}")
-        return outbox_merge.merge_ref(self.repos[into], f"refs/sync/{source}")
+        return outbox_merge.merge_ref(self.repos[into], f"refs/sync/{source}", policy=policy or POLICY, scan=no_scan)
 
     def text(self, who: str, rel: str) -> str:
         return (self.repos[who] / rel).read_text()
@@ -277,22 +283,49 @@ def test_conflict_records_from_two_machines_merge_without_a_conflict(machines):
     assert {"a1", "b1"} <= lost
 
 
-def test_a_note_deleted_on_one_machine_and_edited_on_another_ends_deleted(machines):
+@pytest.mark.parametrize("deleter,editor", [("a", "b"), ("b", "a")])
+def test_a_note_deleted_on_one_machine_and_edited_on_another_keeps_the_edit_and_records_it(machines, deleter, editor):
+    machines.delete(deleter, "documents/n.md")
+    machines.write(editor, "documents/n.md", note({"tag": "edited", "updated": "2026-03-01T00:00:00Z"}))
+    result = machines.pull(deleter, editor)
+    assert result.ok and result.kept_edit == 1
+    assert keys(machines.text(deleter, "documents/n.md"))["tag"] == "edited"
+    recorded = yaml.safe_load(machines.text(deleter, f"conflicts/{UID}.yaml"))
+    assert [e["kind"] for e in recorded["entries"]] == ["deleted"]
+
+
+def test_both_orders_of_delete_against_edit_give_the_same_files(machines):
     machines.delete("a", "documents/n.md")
     machines.write("b", "documents/n.md", note({"tag": "edited", "updated": "2026-03-01T00:00:00Z"}))
-    result = machines.pull("b", "a")
-    assert result.ok and result.deleted_wins == 1
-    assert "documents/n.md" not in machines.tracked("b")             # fail closed: a hold on one side stands
+    assert machines.pull("a", "b").ok and machines.pull("b", "a").ok
+    for rel in ("documents/n.md", f"conflicts/{UID}.yaml"):
+        assert machines.text("a", rel) == machines.text("b", rel)
 
 
-def test_a_side_that_already_carries_conflict_markers_is_refused_and_leaves_the_repo_untouched(machines):
-    machines.write("a", "documents/n.md", "---\nuid: U\n---\n\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")
-    before = run(machines.repos["b"], "rev-parse", "HEAD")
+def test_a_note_removed_on_one_machine_and_unchanged_on_the_other_stays_removed(machines):
+    machines.delete("a", "documents/n.md")
+    machines.write("b", "documents/other.md", note({"uid": "O" * 26}))
+    assert machines.pull("b", "a").ok
+    assert "documents/n.md" not in machines.tracked("b")
+
+
+def test_a_note_that_merely_contains_marker_lines_merges_and_never_blocks_later_merges(machines):
+    about_git = "---\nuid: UG\ntitle: git\n---\n\nExample:\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> branch\n"
+    machines.write("a", "documents/git-notes.md", about_git)
     result = machines.pull("b", "a")
-    assert not result.ok and result.reason == "markers"
-    assert run(machines.repos["b"], "rev-parse", "HEAD") == before
-    assert not (machines.repos["b"] / ".git" / "MERGE_HEAD").exists()
-    assert not machines.markers_in_head("b")
+    assert result.ok and result.reason is None
+    machines.write("a", "documents/n.md", note({"tag": "from-a", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "from-b", "updated": "2026-03-01T00:00:00Z"}))
+    assert machines.pull("b", "a").ok
+
+
+def test_a_driver_that_would_write_a_marker_fails_instead(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_merge, "_git_merge_file", lambda b, o, t: ("<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n", False))
+    base, ours, theirs = (tmp_path / n for n in ("base", "ours", "theirs"))
+    base.write_text(note({}, "one\n"))
+    ours.write_text(note({"updated": "2026-02-01T00:00:00Z"}, "two\n"))
+    theirs.write_text(note({"updated": "2026-03-01T00:00:00Z"}, "three\n"))
+    assert sync_merge.main(["note", str(base), str(ours), str(theirs), "documents/n.md"]) == 1
 
 
 def test_a_driver_that_fails_aborts_the_merge_cleanly(machines, monkeypatch):
@@ -340,3 +373,171 @@ def test_init_configures_the_driver_and_lets_git_track_conflict_records(tmp_path
     ignored = subprocess.run([GIT, "-C", str(repo), "check-ignore", "-q", "conflicts/x.yaml"], check=False)
     assert ignored.returncode == 1                                    # not ignored: the record can be committed
     assert subprocess.run([GIT, "-C", str(repo), "check-ignore", "-q", "conflicts/x.md"], check=False).returncode == 0
+
+
+# ================================================================ round 2
+
+
+def spool_is_empty(repo: Path) -> bool:
+    folder = repo / ".git" / sync_merge.SPOOL_DIR
+    return not folder.is_dir() or not list(folder.iterdir())
+
+
+def clean(repo: Path) -> bool:
+    return run(repo, "status", "--porcelain").strip() == "" and not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.parametrize("where", ["collect", "commit"])
+def test_a_merge_that_fails_partway_is_aborted_and_the_next_merge_records_the_conflict(machines, monkeypatch, where):
+    machines.write("a", "documents/n.md", note({"tag": "A", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "B", "updated": "2026-03-01T00:00:00Z"}))
+    before = run(machines.repos["b"], "rev-parse", "HEAD")
+    with monkeypatch.context() as patch:
+        if where == "collect":
+            patch.setattr(outbox_merge, "_collect", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        else:
+            real = outbox_merge.git
+
+            def failing(repo, *args, **kw):
+                if args and args[0] == "commit":
+                    raise outbox.OutboxError("git commit failed")
+                return real(repo, *args, **kw)
+
+            patch.setattr(outbox_merge, "git", failing)
+        failed = machines.pull("b", "a")
+    assert not failed.ok and failed.reason == "error"
+    assert run(machines.repos["b"], "rev-parse", "HEAD") == before and clean(machines.repos["b"])
+    assert spool_is_empty(machines.repos["b"])
+
+    again = machines.pull("b", "a")
+    assert again.ok and again.conflicts == 1
+    assert yaml.safe_load(machines.text("b", f"conflicts/{UID}.yaml"))["entries"][0]["lost"] == "A"
+
+
+def test_a_merge_left_in_progress_is_aborted_at_the_next_entry(machines):
+    machines.write("a", "documents/n.md", note({"tag": "A", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "B", "updated": "2026-03-01T00:00:00Z"}))
+    run(machines.repos["b"], "fetch", "-q", str(machines.repos["a"]), "+refs/heads/host/a:refs/sync/a")
+    run(machines.repos["b"], "merge", "--no-ff", "--no-commit", "refs/sync/a", check=False)   # a crashed earlier run
+    assert (machines.repos["b"] / ".git" / "MERGE_HEAD").exists()
+    result = machines.pull("b", "a")
+    assert result.ok and result.conflicts == 1                       # the half merge was dropped, not committed
+
+
+def make_outbox(tmp_path: Path, monkeypatch, name: str) -> Path:
+    """An outbox made by the real init, with its own state dir and KB (an independent machine)."""
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path / f"state-{name}"))
+    monkeypatch.setenv("HOME", str(tmp_path / f"home-{name}"))
+    (tmp_path / f"home-{name}").mkdir(exist_ok=True)
+    kb = tmp_path / f"kb-{name}"
+    (kb / "documents").mkdir(parents=True)
+    return outbox.init_local(str(tmp_path / f"outbox-{name}"), kb)
+
+
+def test_independently_initialised_outboxes_share_a_root_and_merge_both_ways(tmp_path, monkeypatch):
+    import time
+
+    one = make_outbox(tmp_path, monkeypatch, "one")
+    time.sleep(1.1)                                                  # another second: commits made now differ
+    two = make_outbox(tmp_path, monkeypatch, "two")
+    assert run(one, "rev-list", "--max-parents=0", "HEAD") == run(two, "rev-list", "--max-parents=0", "HEAD")
+    for repo, name in ((one, "one"), (two, "two")):
+        (repo / "documents").mkdir(exist_ok=True)
+        (repo / "documents" / f"{name}.md").write_text(note({"uid": name.upper() * 9 + "XX", "title": name}))
+        run(repo, "add", "-A")
+        run(repo, "commit", "-q", "-m", "note")
+    for into, source in ((one, two), (two, one)):
+        run(into, "fetch", "-q", str(source), "+HEAD:refs/sync/other")
+        result = outbox_merge.merge_ref(into, "refs/sync/other", policy=POLICY, scan=no_scan)
+        assert result.ok, result.reason
+    for repo in (one, two):
+        assert {"documents/one.md", "documents/two.md"} <= set(run(repo, "ls-tree", "-r", "--name-only", "HEAD").split())
+
+
+def merge_in_with(machines, into: str, name: str, text: str, policy=None):
+    machines.write("a", name, text)
+    return machines.pull(into, "a", policy=policy)
+
+
+def test_a_merge_takes_only_notes_and_sidecars_under_documents(machines):
+    machines.write("a", "documents/fine.md", note({"uid": "F" * 26}))
+    machines.write("a", "hooks/evil.sh", "#!/bin/sh\n", force=True)
+    machines.write("a", ".gitattributes", "* merge=nothing\n", force=True)
+    machines.write("a", "documents/data.json", "{}", force=True)
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped == 3
+    tracked = set(machines.tracked("b"))
+    assert "documents/fine.md" in tracked
+    assert not tracked & {"hooks/evil.sh", ".gitattributes", "documents/data.json"}
+
+
+def test_a_merge_does_not_take_a_path_this_machines_policy_holds(machines):
+    machines.write("a", "documents/open.md", note({"uid": "O" * 26, "title": "open"}))
+    machines.write("a", "documents/secret.md", note({"uid": "S" * 26, "project": "secretproj"}))
+    result = machines.pull("b", "a", policy=outbound.Policy(frozenset({"secretproj"}), True))
+    assert result.ok and result.dropped == 1 and result.dropped_by_reason == {"excluded_project": 1}
+    tracked = set(machines.tracked("b"))
+    assert "documents/open.md" in tracked and "documents/secret.md" not in tracked
+    assert clean(machines.repos["b"])
+
+
+def test_a_merge_keeps_this_machines_copy_when_the_incoming_edit_is_held(machines):
+    machines.write("b", "documents/n.md", note({"tag": "mine", "updated": "2026-02-01T00:00:00Z"}))
+    machines.write("a", "documents/n.md", note({"tag": "x", "visibility": "local", "updated": "2026-03-01T00:00:00Z"}))
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped == 1
+    assert keys(machines.text("b", "documents/n.md"))["tag"] == "mine"       # restored, not taken
+
+
+def test_a_merge_never_changes_the_ignore_file(machines):
+    before = machines.text("b", ".gitignore")
+    machines.write("a", ".gitignore", "*\n", force=True)
+    assert machines.pull("b", "a").ok
+    assert machines.text("b", ".gitignore") == before
+
+
+def test_merged_output_is_byte_identical_whichever_side_runs_it_even_with_new_keys():
+    base = note({"tag": "a"})
+    ours = note({"tag": "a", "zeta": "1", "updated": "2026-02-01T00:00:00Z"})
+    theirs = note({"tag": "a", "alpha": "1", "updated": "2026-03-01T00:00:00Z"})
+    one = sync_merge.merge_note(base, ours, theirs, "documents/n.md")
+    two = sync_merge.merge_note(base, theirs, ours, "documents/n.md")
+    assert one.text == two.text
+
+
+def test_a_value_that_reads_deleted_is_not_a_deleted_key():
+    base = note({"tag": "a"})
+    ours = note({"tag": "<deleted>", "updated": "2026-02-01T00:00:00Z"})
+    theirs = base.replace('tag: "a"\n', "")
+    theirs = theirs.replace("2026-01-01", "2026-03-01", 1) if False else theirs
+    out = sync_merge.merge_note(base, ours, theirs, "documents/n.md")
+    assert [c["kind"] for c in out.conflicts] == ["key"]                 # a real clash, not "equal"
+
+
+def test_the_driver_fails_when_it_cannot_leave_its_record(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)                                          # not a git work tree: nowhere to spool
+    base, ours, theirs = (tmp_path / n for n in ("base", "ours", "theirs"))
+    base.write_text(BASE)
+    ours.write_text(note({"tag": "x", "updated": "2026-02-01T00:00:00Z"}))
+    theirs.write_text(note({"tag": "y", "updated": "2026-03-01T00:00:00Z"}))
+    assert sync_merge.main(["note", str(base), str(ours), str(theirs), "documents/n.md"]) == 1
+
+
+def test_the_driver_rejects_input_that_is_not_utf8(tmp_path):
+    base, ours, theirs = (tmp_path / n for n in ("base", "ours", "theirs"))
+    base.write_text(BASE)
+    ours.write_bytes(b"---\nuid: U\n---\n\n\xff\xfe broken\n")
+    theirs.write_text(note({"tag": "y"}))
+    assert sync_merge.main(["note", str(base), str(ours), str(theirs), "documents/n.md"]) == 1
+
+
+def test_the_driver_is_reinstalled_when_it_was_changed(tmp_path, monkeypatch):
+    from test_outbox import Box
+
+    box = Box(tmp_path, monkeypatch)
+    box.enable()
+    box.init()
+    repo = box.outbox_dir
+    run(repo, "config", "merge.reflect-note.driver", "false")
+    box.add("A write reinstalls it")
+    assert "reflect_kb.sync_merge note" in run(repo, "config", "--get", "merge.reflect-note.driver")
