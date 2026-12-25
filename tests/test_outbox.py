@@ -145,7 +145,7 @@ class Box:
                               check=True, env=env).stdout
 
     def commits(self) -> list[str]:
-        return self.git("log", "--format=%s", self.branch).splitlines()[::-1]
+        return [s for s in self.git("log", "--format=%s", self.branch).splitlines()[::-1] if s != "sync: root"]
 
     @property
     def branch(self) -> str:
