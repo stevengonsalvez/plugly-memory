@@ -310,6 +310,17 @@ _WINDOWS_HOME = r"[A-Za-z]:[\\/]Users[\\/][^\\/\s]+"
 _GENERIC_HOME = re.compile(r"(?<![\w.-])(?:" + _sanitize.HOME_PATH_RE.pattern + "|" + _WINDOWS_HOME + ")")
 
 
+# A project folder under .claude/projects is the working path with every non-alphanumeric turned into "-".
+_GENERIC_MUNGED_HOME = re.compile(r"(?<=/)-(?:home|Users)-[A-Za-z0-9_]+")
+
+
+def _munged_home_pattern(home: Path | None) -> re.Pattern[str] | None:
+    if home is None or len(home.parts) < 2:
+        return None
+    munged = re.sub(r"[^A-Za-z0-9]", "-", str(home))
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(munged) + r"(?![A-Za-z0-9_.])")
+
+
 def _home_pattern(home: Path | None) -> re.Pattern[str] | None:
     if home is None or len(home.parts) < 2:
         return None
@@ -498,14 +509,23 @@ _MAX_DEPTH = 32
 _RESOLVER = yaml.resolver.Resolver()
 
 
+class _ExplicitKeyLoader(yaml.SafeLoader):
+    """Notes the scanner meeting a `?` key indicator (implicit keys never come through fetch_key)."""
+
+    explicit_key = False
+
+    def fetch_key(self):
+        self.explicit_key = True
+        super().fetch_key()
+
+
 def _plain_key(block: str, ev: yaml.ScalarEvent) -> bool:
-    """A key written as a plain or single or double quoted string, with no escapes and no `?`."""
+    """A key written as a plain or single or double quoted string, with no escapes."""
     if ev.style is None:
-        if _RESOLVER.resolve(yaml.ScalarNode, ev.value, ev.implicit) != _STR_TAG:
-            return False
-    elif ev.style not in ("'", '"') or (ev.style == '"' and "\\" in block[ev.start_mark.index:ev.end_mark.index]):
-        return False
-    return re.search(r"(?:^|[\s{\[,])\?\s*\Z", block[:ev.start_mark.index]) is None
+        return _RESOLVER.resolve(yaml.ScalarNode, ev.value, ev.implicit) == _STR_TAG
+    if ev.style == '"':
+        return "\\" not in block[ev.start_mark.index:ev.end_mark.index]
+    return ev.style == "'"
 
 
 def _plain_yaml_reason(block: str) -> str | None:
@@ -524,29 +544,36 @@ def _plain_yaml_reason(block: str) -> str | None:
         if stack:
             stack[-1][1] += 1
 
-    for ev in yaml.parse(block, Loader=yaml.SafeLoader):
-        if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) is not None:
-            return "yaml_alias"
-        tag = getattr(ev, "tag", None)
-        if isinstance(ev, yaml.ScalarEvent) and (
-            tag == _MERGE_TAG or (ev.value == "<<" and tag is None and ev.style is None)
-        ):
-            return "yaml_alias"
-        if tag is not None:
-            return "yaml_unsupported"
-        if isinstance(ev, yaml.ScalarEvent):
-            if at_key() and not _plain_key(block, ev):
+    loader = _ExplicitKeyLoader(block)
+    try:
+        while loader.check_event():
+            ev = loader.get_event()
+            if loader.explicit_key:
                 return "yaml_unsupported"
-            bump()
-        elif isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-            if at_key():
+            if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) is not None:
+                return "yaml_alias"
+            tag = getattr(ev, "tag", None)
+            if isinstance(ev, yaml.ScalarEvent) and (
+                tag == _MERGE_TAG or (ev.value == "<<" and tag is None and ev.style is None)
+            ):
+                return "yaml_alias"
+            if tag is not None:
                 return "yaml_unsupported"
-            stack.append(["m" if isinstance(ev, yaml.MappingStartEvent) else "s", 0])
-            if len(stack) > _MAX_DEPTH:
-                return "yaml_unsupported"
-        elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
-            stack.pop()
-            bump()
+            if isinstance(ev, yaml.ScalarEvent):
+                if at_key() and not _plain_key(block, ev):
+                    return "yaml_unsupported"
+                bump()
+            elif isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                if at_key():
+                    return "yaml_unsupported"
+                stack.append(["m" if isinstance(ev, yaml.MappingStartEvent) else "s", 0])
+                if len(stack) > _MAX_DEPTH:
+                    return "yaml_unsupported"
+            elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                stack.pop()
+                bump()
+    finally:
+        loader.dispose()
     return None
 
 
@@ -640,11 +667,21 @@ def _is_plain_path(path: Path, kb: Path, rel: str) -> bool:
     return Path(os.path.realpath(path)) == Path(os.path.realpath(kb)) / rel
 
 
-def _shared_text(text: str, home_re: re.Pattern[str] | None) -> tuple[str, bool, bool]:
+def _shared_text(
+    text: str, home_re: re.Pattern[str] | None, munged_re: re.Pattern[str] | None = None,
+) -> tuple[str, bool, bool]:
     stripped = _plugin_module("privacy_filter").strip_private(text)
     out = home_re.sub("~", stripped) if home_re else stripped
     out = _GENERIC_HOME.sub("~", out)
+    out = _GENERIC_MUNGED_HOME.sub("-~", munged_re.sub("-~", out) if munged_re else out)
     return out, stripped != text, out != stripped
+
+
+def _kind_or_other(path: Path, kb: Path) -> str:
+    try:
+        return classify(path.relative_to(kb).as_posix())
+    except ValueError:
+        return "other"
 
 
 def gate(
@@ -665,10 +702,10 @@ def gate(
     policy = load_policy() if policy is None else policy
     try:
         return _gate(Path(path), Path(kb), policy, home, scan, _notes)
-    except OutboundConfigError:
-        raise
+    except (OutboundConfigError, ImportError):
+        raise  # a broken install or config is not a per-file hold: the scan must not look clean
     except Exception:  # noqa: BLE001  (fail closed: one bad file must never stop a scan)
-        return _held("note", "gate_error")
+        return _held(_kind_or_other(Path(path), Path(kb)), "gate_error")
 
 
 def _gate(
@@ -718,14 +755,14 @@ def _gate(
         return _held(kind, "rewrite_unverified")
     except ValueError:
         return _held(kind, "frontmatter_unparseable")
-    text, stripped, home_changed = _shared_text(rewritten, home_re)
+    text, stripped, home_changed = _shared_text(rewritten, home_re, _munged_home_pattern(home))
     try:
         if not okf.has_closing_fence(text):
             raise ValueError("frontmatter lost")
         out_fm, _ = okf.parse_note(text)
     except ValueError:
         return _held(kind, "frontmatter_broken_by_strip", private_stripped=stripped)
-    if not _output_is_clean(fm, text, out_fm, home, _project_labels(fm)):
+    if not _output_is_clean(text, out_fm, home, _project_labels(fm)):
         return _held(kind, "rewrite_unverified", private_stripped=stripped)
     paths = rewritten != raw or home_changed
     scanned = [raw] if text == raw else [raw, text]
@@ -735,7 +772,6 @@ def _gate(
 
 
 _HASH12 = re.compile(r"[0-9a-f]{12}")
-_MIN_RAW = 6  # shorter raw values would match ordinary words
 
 
 def _mappings(value: Any) -> Iterable[dict[Any, Any]]:
@@ -749,29 +785,11 @@ def _mappings(value: Any) -> Iterable[dict[Any, Any]]:
             stack.extend(node)
 
 
-def _raw_private_values(fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> list[str]:
-    """Values the rewrite had to change: none may survive anywhere in the shared text."""
-    raw: list[str] = []
-    for m in _mappings(fm):
-        for key, value in m.items():
-            name = str(key).strip().casefold()
-            if value is None or isinstance(value, (dict, list)):
-                continue
-            text = str(value)
-            if name == "session_id":
-                raw.append(text)
-            elif name in ("source_path", "resource"):
-                if text.startswith("session:"):
-                    raw.append(text[len("session:"):])
-                elif shared_path(text, home, labels) != text:
-                    raw.append(text)
-    return [v for v in raw if len(v) >= _MIN_RAW]
+def _output_is_clean(text: str, out_fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> bool:
+    """Re-check the shared frontmatter: plain YAML, and no private field holds anything but its rewritten form.
 
-
-def _output_is_clean(
-    fm: dict[str, Any], text: str, out_fm: dict[str, Any], home: Path | None, labels: frozenset[str],
-) -> bool:
-    """Re-check the shared text itself: plain YAML, and no private field holds anything but its rewritten form."""
+    The body is not checked: ids and paths in it are best effort (home paths become ~).
+    """
     lines = text.split("\n")
     end = okf._closing_delimiter(lines)
     if end is None or _yaml_shape_reason("\n".join(lines[1:end])) is not None:
@@ -791,7 +809,7 @@ def _output_is_clean(
                         return False
                 elif shared_path(value, home, labels) != value:
                     return False
-    return not any(raw in text for raw in _raw_private_values(fm, home, labels))
+    return True
 
 
 # The writer (entity_store) emits exactly these keys; anything else could carry a path or an id.
@@ -845,14 +863,6 @@ def _sidecar_strings(raw: str) -> list[str]:
     return found
 
 
-def _pathlike(value: str) -> bool:
-    """A whole value that is an absolute path, a URI or climbs out with .. (a home prefix is already ~)."""
-    return not re.search(r"\s", value) and not value.startswith("~") and (
-        value.startswith("/") or PureWindowsPath(value).is_absolute() or ".." in _segments(value)
-        or bool(_SCHEME.match(value)) or bool(_DRIVE_RELATIVE.match(value))
-    )
-
-
 def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision:
     note = path.with_name(path.name[: -len(SIDECAR_SUFFIX)] + ".md")
     if not note.is_file():
@@ -866,15 +876,13 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
         return _held("sidecar", "private_note_sidecar")  # entities may come from the stripped span
     if bad := _sidecar_reason(raw):
         return _held("sidecar", bad)
-    text, stripped, home_changed = _shared_text(raw, home_re)
+    text, stripped, home_changed = _shared_text(raw, home_re, _munged_home_pattern(home))
     if _sidecar_reason(text) is not None:
         return _held("sidecar", "rewrite_unverified")
     strings = _sidecar_strings(text)
     names = {seg.casefold() for v in strings for seg in _segments(v)}
     if names & policy.exclude_projects:
         return _held("sidecar", "excluded_project")
-    if any(_pathlike(v) for v in strings):
-        return _held("sidecar", "sidecar_path")
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):
         return _held("sidecar", *secrets)

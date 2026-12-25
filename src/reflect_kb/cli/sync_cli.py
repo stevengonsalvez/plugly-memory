@@ -45,8 +45,13 @@ def sync_check(kb: Path | None, as_json: bool):
     except outbound.OutboundConfigError as exc:
         click.echo(f"sync config error, nothing would be shared: {exc}", err=True)
         raise click.exceptions.Exit(2) from exc
+    except ImportError as exc:
+        click.echo(f"reflect install is broken, nothing would be shared: {exc}", err=True)
+        raise click.exceptions.Exit(2) from exc
+    errors = sum(report[key]["held_by_reason"].get("gate_error", 0) for key in ("notes", "sidecars"))
     if as_json:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
+        _fail_on_gate_errors(errors)
         return
     for label, key in (("notes", "notes"), ("sidecars", "sidecars")):
         t = report[key]
@@ -59,3 +64,10 @@ def sync_check(kb: Path | None, as_json: bool):
     click.echo("never shared (files by class): " + (
         ", ".join(f"{k}={n}" for k, n in report["never_shared"].items()) or "none"))
     click.echo(f"gitleaks: {report['gitleaks']}; excluded projects: {report['excluded_projects']}")
+    _fail_on_gate_errors(errors)
+
+
+def _fail_on_gate_errors(errors: int) -> None:
+    if errors:
+        click.echo(f"{errors} file(s) hit an unexpected error and were held (gate_error)", err=True)
+        raise click.exceptions.Exit(1)

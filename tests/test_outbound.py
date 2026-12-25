@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -1251,11 +1252,14 @@ def test_a_private_field_the_rewrite_does_not_reach_is_held(kb):
     assert d.reasons == ["rewrite_unverified"]
 
 
-def test_a_raw_value_that_survives_in_the_body_is_held(kb):
-    raw = _raw("provenance:\n  session_id: RAWSESSION123\n", body="see RAWSESSION123 here\n")
+def test_the_body_is_left_as_written_even_when_it_repeats_a_rewritten_id(kb):
+    body = "tool output: /work/RAWSESSION123/tasks/a.out and RAWSESSION123 again\n"
+    raw = _raw("provenance:\n  session_id: RAWSESSION123\n", body=body)
     d = run_gate(make_note(kb, raw=raw), kb)
 
-    assert d.reasons == ["rewrite_unverified"]
+    assert d.allowed and body in d.text
+    fm, _ = okf.parse_note(d.text)
+    assert fm["provenance"]["session_id"] != "RAWSESSION123" and len(fm["provenance"]["session_id"]) == 12
 
 
 def test_rewrite_refuses_a_key_it_cannot_locate():
@@ -1304,11 +1308,11 @@ def test_an_excluded_project_in_a_sidecar_value_holds_it(kb, value):
     assert d.reasons == ["excluded_project"]
 
 
-@pytest.mark.parametrize("value", ["/srv/x/a.md", "C:\\\\x\\\\a", "smb://h/x", "../a/b", "C:x"])
-def test_a_path_or_uri_valued_sidecar_field_is_held(kb, value):
+@pytest.mark.parametrize("value", ["/srv/x/a.md", "C:\\\\x\\\\a", "smb://h/x", "../a/b", "C:x", "/srv/my project/a b.md"])
+def test_a_path_valued_sidecar_field_is_best_effort_not_a_hold(kb, value):
     d = run_gate(_sidecar(kb, f"document_id: x\nentities:\n  - name: A\n    description: '{value}'\n"), kb)
 
-    assert d.reasons == ["sidecar_path"]
+    assert d.allowed and d.reasons == []
 
 
 def test_prose_with_a_slash_in_a_sidecar_is_not_a_path(kb):
@@ -1335,11 +1339,11 @@ def test_any_unexpected_error_in_one_file_holds_it_and_the_scan_goes_on(kb, monk
     make_note(kb, name="b.md")
     real = outbound._shared_text
 
-    def flaky(text, home_re):
+    def flaky(text, *args):
         if "title" in text and flaky.n == 0:
             flaky.n = 1
             raise RuntimeError("boom")
-        return real(text, home_re)
+        return real(text, *args)
 
     flaky.n = 0
     monkeypatch.setattr(outbound, "_shared_text", flaky)
@@ -1353,3 +1357,116 @@ def test_gate_still_raises_for_an_unreadable_config(kb, tmp_path, monkeypatch):
 
     with pytest.raises(outbound.OutboundConfigError):
         outbound.gate(make_note(kb), kb, scan=NO_GITLEAKS)
+
+
+# ---------------------------------------------------------------- codex-4: policy and review findings
+
+
+def test_a_question_mark_ending_a_value_is_not_an_explicit_key(kb):
+    raw = _raw("summary: Why now ?\nproject: app\nnote: and what is this ?\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb).allowed
+
+
+def test_explicit_keys_are_still_held_after_a_value_ending_in_a_question_mark(kb):
+    d = run_gate(make_note(kb, raw=_raw("summary: Why now ?\n? session_id\n: X\n")), kb)
+
+    assert d.reasons == ["yaml_unsupported"]
+
+
+def test_a_large_sidecar_is_judged_in_linear_time(kb, deadline):
+    n = 3200
+    text = "document_id: x\nentities:\n" + "".join(
+        f"  - name: e{i}\n    type: t\n    description: some words here {i}\n" for i in range(n))
+
+    assert run_gate(_sidecar(kb, text), kb).allowed
+
+
+def test_a_broken_install_is_an_error_not_a_per_file_hold(kb, monkeypatch):
+    note = make_note(kb)
+
+    def missing(name):
+        raise ImportError("no module")
+
+    monkeypatch.setattr(outbound, "_plugin_module", missing)
+
+    with pytest.raises(ImportError):
+        run_gate(note, kb)
+
+
+def test_a_missing_plugin_script_is_an_import_error(tmp_path, monkeypatch):
+    from reflect_kb import plugin_scripts
+
+    monkeypatch.setattr(plugin_scripts, "scripts_dir", lambda: tmp_path)
+
+    with pytest.raises(ImportError):
+        plugin_scripts.plugin_module("not_there_at_all")
+
+
+def test_a_gate_error_on_a_sidecar_is_reported_as_a_sidecar(kb, monkeypatch):
+    side = _sidecar(kb, GOOD_SIDECAR)
+
+    def boom(raw):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(outbound, "_sidecar_reason", boom)
+    d = run_gate(side, kb)
+
+    assert d.reasons == ["gate_error"] and d.kind == "sidecar"
+
+
+def test_sync_check_exits_nonzero_when_a_file_hit_a_gate_error(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    _cli_env(tmp_path, monkeypatch, home)
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(outbound, "_shared_text", boom)
+    result = _sync_check(kb)
+
+    assert result.exit_code == 1 and "gate_error: 1" in result.output
+
+
+def test_sync_check_exits_nonzero_on_a_broken_install(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    _cli_env(tmp_path, monkeypatch, home)
+
+    def missing(name):
+        raise ImportError("no module")
+
+    monkeypatch.setattr(outbound, "_plugin_module", missing)
+    result = _sync_check(kb)
+
+    assert result.exit_code == 2 and "install" in result.output.lower()
+
+
+def test_a_clean_scan_still_exits_zero(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    _cli_env(tmp_path, monkeypatch, home)
+
+    assert _sync_check(kb).exit_code == 0
+
+
+def test_a_munged_project_folder_name_loses_the_user_name(kb, tmp_path):
+    user_home = tmp_path / "people" / "alice.b"
+    munged = re.sub(r"[^A-Za-z0-9]", "-", str(user_home))
+    body = (f"see {user_home}/.claude/projects/{munged}-work-x/s.jsonl"
+            " and /home/bob/.claude/projects/-home-bob-work-x/t.jsonl\n")
+    d = run_gate(make_note(kb, body=body), kb, home=user_home)
+
+    assert d.allowed and "alice" not in d.text and "bob" not in d.text and d.paths_rewritten
+    assert "/.claude/projects/-~-work-x/s.jsonl" in d.text
+
+
+def test_the_munged_scrub_leaves_ordinary_dashed_words_alone(kb, home):
+    body = "css class -home-page, a flag --home-dir and -homer-x stay\n"
+
+    assert body in run_gate(make_note(kb, body=body), kb, home=home).text
+
+
+def test_a_munged_home_in_a_sidecar_value_is_scrubbed(kb, home):
+    munged = re.sub(r"[^A-Za-z0-9]", "-", str(home))
+    d = run_gate(_sidecar(kb, f"document_id: x\nentities:\n  - name: A\n    description: in /x/{munged}-work/y\n"), kb, home=home)
+
+    assert d.allowed and munged not in d.text

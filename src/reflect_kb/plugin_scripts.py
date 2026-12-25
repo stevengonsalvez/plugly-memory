@@ -18,6 +18,8 @@ def plugin_module(name: str) -> Any:
     """Import scripts/<name>.py by file path, so a same-named file in the working folder cannot shadow it."""
     scripts = scripts_dir()
     path = scripts / f"{name}.py"
+    if not path.is_file():
+        raise ImportError(f"plugin script missing: {path}")
     cached = sys.modules.get(name)
     if cached is not None and Path(getattr(cached, "__file__", None) or "").resolve() == path.resolve():
         return cached
