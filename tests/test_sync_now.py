@@ -596,3 +596,130 @@ def test_a_path_this_machine_takes_later_is_no_longer_held_back(fleet):
     assert any("keep-me" in p for p in fleet.tracked("b"))
     assert fleet.status("b")["sync"]["dropped"] == 0
     assert any("keep-me" in p for p in fleet.hub_files())
+
+
+# ================================================================ round 2: older copy, interrupted bookkeeping
+
+
+SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8"
+
+
+def md(fleet, n):
+    return [p for p in fleet.tracked(n) if p.endswith(".md")]
+
+
+def raw_edit(fleet, name, rel, fn):
+    repo = fleet.outbox_dir(name)
+    path = repo / rel
+    path.write_text(fn(path.read_text()))
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "raw edit")
+
+
+def shared_pair(fleet):
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    fleet.add("a", "Note one")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    (rel,) = md(fleet, "a")
+    assert rel in fleet.tracked("b")
+    return rel
+
+
+def test_a_refused_edit_with_an_accepted_older_copy_does_not_send_the_older_text(fleet):
+    rel = shared_pair(fleet)
+    raw_edit(fleet, "a", rel, lambda t: t + "\nnew text v2 " + SECRET + "\n")        # v2 carries a secret: b refuses it
+    assert fleet.now("a").exit_code == 0
+    assert "v2" in plain_git(fleet.hub, "show", f"main:{rel}")
+    assert fleet.now("b").exit_code == 0
+    assert "v2" in plain_git(fleet.hub, "show", f"main:{rel}"), "b's older text went out as the newest"
+    assert "v2" not in (fleet.outbox_dir("b") / rel).read_text()                     # and b does not hold it
+    assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
+    assert "v2" in plain_git(fleet.hub, "show", f"main:{rel}")                        # not after more syncs either
+
+
+def test_a_note_changed_here_since_the_refusal_is_held_back_and_counted_not_overwritten_silently(fleet):
+    rel = shared_pair(fleet)
+    raw_edit(fleet, "a", rel, lambda t: t + "\nnew text v2 " + SECRET + "\n")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    raw_edit(fleet, "b", rel, lambda t: t + "\nchanged on b\n")                       # a person changed it on b meanwhile
+    assert fleet.now("b").exit_code == 0
+    assert "v2" in plain_git(fleet.hub, "show", f"main:{rel}")                        # the hub's version stays on main
+    report = fleet.status("b")["sync"]
+    assert report["dropped"] >= 1 and report["diverged"] >= 1                         # and b is told both sides changed it
+
+
+def test_a_stop_after_the_merge_but_before_the_list_is_written_removes_nothing(fleet, monkeypatch):
+    from reflect_kb import outbox
+
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    assert fleet.now("a").exit_code == 0
+    (rel,) = md(fleet, "a")
+    real = outbox._write_state
+
+    def boom(path, *args, **kw):
+        if str(path).endswith("not-taken.json"):
+            raise KeyboardInterrupt
+        return real(path, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "_write_state", boom)
+        try:
+            fleet.now("b")
+        except BaseException:                                                          # the stop
+            pass
+    assert fleet.now("b").exit_code == 0
+    assert rel in plain_git(fleet.hub, "ls-tree", "-r", "--name-only", "main")
+
+
+def test_the_list_is_written_before_the_merge_is_committed(fleet, monkeypatch):
+    from reflect_kb import outbox
+
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    assert fleet.now("a").exit_code == 0
+    real = outbox.git
+    seen = {}
+
+    def spy(repo, *args, **kw):
+        if args[:1] == ("commit",) and "sync: merge" in args and "when" not in seen:
+            listing = fleet.state("b") / "sync" / "not-taken.json"
+            seen["when"] = "keep-me" in listing.read_text()               # the path is in the list before the commit
+        return real(repo, *args, **kw)
+
+    from reflect_kb import outbox_merge
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_merge, "git", spy)
+        assert fleet.now("b").exit_code == 0
+    assert seen.get("when") is True
+
+
+@pytest.mark.parametrize("damage", ["garbage", "missing", "not_a_mapping"])
+def test_an_unreadable_held_back_list_stops_the_sync_and_shows_in_status(fleet, damage):
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Keep me", project="secretproj")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    listing = fleet.state("b") / "sync" / "not-taken.json"
+    if damage == "garbage":
+        listing.write_text("{not json")
+    elif damage == "missing":
+        listing.unlink()
+    else:
+        listing.write_text("[]")
+    hub_head = plain_git(fleet.hub, "rev-parse", "main")
+    result = fleet.now("b")
+    assert result.exit_code == 1 and "held-back list" in result.output
+    assert plain_git(fleet.hub, "rev-parse", "main") == hub_head                       # nothing was published on a guess
+    assert fleet.status("b")["sync"]["held_list_damaged"] is True
