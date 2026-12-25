@@ -35,7 +35,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -458,14 +458,16 @@ def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels
             raise _UnsupportedIdentifier("provenance")
     fixed = _fix_provenance(fm, home, labels)
     for key in _ci_keys(fm, "sources"):
-        fixed[key] = _fix_sources(fm[key], home, labels)
-        if not fixed[key]:
+        kept = _fix_sources(fm[key], home, labels)
+        if fm[key] and not kept:  # dropped only when filtering emptied a list that had entries
             fixed.pop(key)
+        elif fm[key]:
+            fixed[key] = kept
     updates: dict[str, Any] = {}
     for key, old in fm.items():
         if key not in fixed:
             updates[key] = okf._DELETE
-        elif fixed[key] != old and not (key in _ci_keys(fm, "sources") and fixed[key] == (old or [])):
+        elif fixed[key] != old:
             updates[key] = fixed[key]
     if not updates:
         return text
@@ -485,11 +487,6 @@ def _flatten(value: Any) -> list[str]:
     return [str(value).strip()]
 
 
-def _source_values(fm: dict[str, Any]) -> list[str]:
-    """Every path-like source the note names, as written (before any rewrite)."""
-    return _flatten(_ci_values(fm, "source_path", "provenance", "sources"))
-
-
 def _project_labels(fm: dict[str, Any]) -> frozenset[str]:
     """Names the note gives its project: each value, and the last folder of a path value."""
     labels: set[str] = set()
@@ -505,36 +502,53 @@ def _tokens(value: str) -> list[str]:
     return [t for t in re.split(r"[^a-z0-9]+", value.casefold()) if t]
 
 
-def _names_excluded(segments: Iterable[str], excluded: frozenset[str]) -> bool:
-    """A folder name equals an excluded name, or a munged folder (-home-user-name) holds its words in a row.
+def _in_a_row(want: Sequence[str], have: Sequence[str]) -> bool:
+    n = len(want)
+    return any(list(have[i:i + n]) == list(want) for i in range(len(have) - n + 1))
 
-    Claude names a project folder after the working path with every character that is not a
-    letter or digit turned into "-", so the name cannot be read back exactly: any run of the
-    excluded name's words inside it holds the note.
+
+def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
+    """Does any string name an excluded project? Every string is split into folders on both separators.
+
+    A folder equals the excluded name (a name written as a path, code/x, needs its folders in a row).
+    A folder with a dash and no space also holds the name's words in a row: Claude names a project
+    folder after the working path with every character that is not a letter or digit turned into
+    "-" (-home-bob-x, C--Users-bob-x), so the name cannot be read back exactly. A value with spaces
+    is prose: it only counts when it equals the name. A name with no ASCII letter or digit has no
+    words, so it matches by equality only.
     """
-    names = {s.casefold() for s in segments}
-    if names & excluded:
-        return True
-    munged = [_tokens(s) for s in names if s.startswith("-")]
-    for name in excluded:
-        words = _tokens(name)
-        n = len(words)
-        if n and any(words == m[i:i + n] for m in munged for i in range(len(m) - n + 1)):
-            return True
+    wanted = [(_segments(name), _tokens(name)) for name in excluded]
+    for raw in strings:
+        folders = [s.strip().casefold() for s in _segments(raw)]
+        for want, words in wanted:
+            if want and _in_a_row(want, folders):
+                return True
+            if words and any("-" in f and not re.search(r"\s", f) and _in_a_row(words, _tokens(f)) for f in folders):
+                return True
     return False
 
 
+def _frontmatter_strings(value: Any) -> Iterator[str]:
+    """Every string in the frontmatter, keys included, at any depth (numbers as written)."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+        elif isinstance(node, str):
+            yield node
+        elif isinstance(node, (int, float)) and not isinstance(node, bool):
+            yield str(node)
+
+
 def _in_excluded_project(fm: dict[str, Any], rel_parts: tuple[str, ...], excluded: frozenset[str]) -> bool:
+    """Judged on the note as written, before any rewrite, so a path the rewrite would drop still counts."""
     if not excluded:
         return False
-    names: set[str] = set()
-    for value in _flatten(_ci_values(fm, *_PROJECT_KEYS)):
-        names.add(value)
-        names |= set(_segments(value))
-    names |= set(rel_parts[1:-1])
-    for value in _source_values(fm):
-        names |= set(_segments(value))
-    return _names_excluded(names, excluded)
+    return _names_excluded([*rel_parts[1:-1], *_frontmatter_strings(fm)], excluded)
 
 
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -914,7 +928,7 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
     if _sidecar_reason(text) is not None:
         return _held("sidecar", "rewrite_unverified")
     strings = _sidecar_strings(text)
-    if _names_excluded((seg for v in strings for seg in _segments(v)), policy.exclude_projects):
+    if _names_excluded(strings, policy.exclude_projects):
         return _held("sidecar", "excluded_project")
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):

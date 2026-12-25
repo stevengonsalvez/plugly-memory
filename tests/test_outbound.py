@@ -1376,12 +1376,23 @@ def test_explicit_keys_are_still_held_after_a_value_ending_in_a_question_mark(kb
     assert d.reasons == ["yaml_unsupported"]
 
 
-def test_a_large_sidecar_is_judged_in_linear_time(kb, deadline):
-    n = 1600
+def test_a_large_sidecar_is_judged_in_linear_time(kb):
+    import signal
+
+    def boom(*_):
+        raise TimeoutError("not linear: the old regex needed 73 s for this size")
+
+    old = signal.signal(signal.SIGALRM, boom)
+    signal.alarm(45)  # about 4 s when linear; the old quadratic scan needed 73 s
+    n = 3200
     text = "document_id: x\nentities:\n" + "".join(
         f"  - name: e{i}\n    type: t\n    description: some words here {i}\n" for i in range(n))
 
-    assert run_gate(_sidecar(kb, text), kb).allowed
+    try:
+        assert run_gate(_sidecar(kb, text), kb).allowed
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def test_a_broken_install_is_an_error_not_a_per_file_hold(kb, monkeypatch):
@@ -1504,7 +1515,6 @@ def test_a_munged_folder_of_the_machines_own_home_matches_too(kb, tmp_path):
 @pytest.mark.parametrize("lines", [
     "source_path: /home/claude/.claude/projects/-home-claude-otherproj/abc.jsonl\n",
     "source_path: /home/claude/.claude/projects/-home-claude-my-secretproj2/abc.jsonl\n",
-    "source_path: /home/claude/.claude/projects/home-claude-secretproj/abc.jsonl\n",
 ])
 def test_a_munged_folder_of_another_project_is_not_held(kb, lines):
     d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=Policy(exclude_projects=frozenset({"secretproj"})))
@@ -1563,3 +1573,81 @@ def test_a_note_without_private_fields_is_shared_byte_for_byte_after_the_deep_re
     raw = _raw("meta:\n  a: [1, 2, {b: c}]\n  d: 2026-01-01\n")
 
     assert run_gate(make_note(kb, raw=raw), kb).text == raw
+
+
+# ---------------------------------------------------------------- codex-6
+
+EXCLUDE_SECRET = Policy(exclude_projects=frozenset({"secret"}))
+
+
+@pytest.mark.parametrize("lines", [
+    "project: pub\nmeta:\n  source_path: /home/bob/pub/secret/a.md\n",
+    "project: pub\nlinks:\n  - resource: /home/bob/pub/secret/a.md\n",
+    "project: pub\nprovenance:\n  inner:\n    source_path: /home/bob/pub/secret/a.md\n",
+    "notes:\n  where: /srv/secret/x\n",
+    "tags: [pub, secret]\n",
+    "extra:\n  - [a, {b: /x/Secret/y}]\n",
+    "where:\n  /srv/secret/x: 1\n",
+    "source_path: " + json.dumps("C:\\Users\\bob\\.claude\\projects\\C--Users-bob-secret\\a.jsonl") + "\n",
+    "meta:\n  folder: " + json.dumps("C:\\Users\\bob\\code\\secret\\a.md") + "\n",
+    "source_path: /home/bob/.claude/projects/-home-bob-secret/a.jsonl\n",
+    "source_path: /home/claude/.claude/projects/home-claude-secret/abc.jsonl\n",
+])
+def test_exclusion_reads_every_string_in_the_frontmatter_at_any_depth(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=EXCLUDE_SECRET)
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_an_excluded_name_given_as_a_path_matches_its_folders_in_a_row(kb):
+    policy = Policy(exclude_projects=frozenset({"code/secret"}))
+
+    held = run_gate(make_note(kb, raw=_raw("source_path: /home/bob/code/secret/a.md\nproject: pub\n")), kb, policy=policy)
+    shared = run_gate(make_note(kb, name="b.md", raw=_raw("source_path: /home/bob/other/secret/a.md\nproject: pub\n")), kb,
+                      policy=policy)
+    win = run_gate(make_note(kb, name="c.md", raw=_raw("meta:\n  p: " + json.dumps("C:\\x\\code\\Secret\\a") + "\n")), kb,
+                   policy=policy)
+
+    assert held.reasons == ["excluded_project"] and win.reasons == ["excluded_project"]
+    assert shared.allowed
+
+
+def test_prose_that_only_mentions_an_excluded_name_is_not_held(kb):
+    raw = _raw('summary: "notes about secret things"\nnote: "a secret-less day, see a/b"\nproject: pub\n')
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_a_value_equal_to_an_excluded_name_is_held_under_any_key(kb):
+    d = run_gate(make_note(kb, raw=_raw("summary: Secret\n")), kb, policy=EXCLUDE_SECRET)
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_a_note_with_many_nested_values_and_no_excluded_name_is_shared(kb):
+    nested = "".join(f"  k{i}:\n    - path: /home/bob/pub/src/f{i}.py\n      tags: [a-b, c_d]\n" for i in range(200))
+    raw = _raw("project: pub\nmeta:\n" + nested)
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_a_windows_munged_folder_in_a_sidecar_value_holds_it(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: in C--Users-bob-secret-x\n")
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).allowed
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: C--Users-bob-secret-x\n")
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("lines", ["sources: []\n", "sources:\n", "sources: null\n"])
+def test_empty_sources_do_not_count_as_a_rewrite(kb, lines):
+    raw = _raw(lines)
+    d = run_gate(make_note(kb, raw=raw), kb)
+
+    assert d.allowed and d.text == raw and not d.paths_rewritten
+
+
+def test_sources_emptied_by_filtering_are_dropped(kb):
+    d = run_gate(make_note(kb, raw=_raw("project: app\nsources:\n  - resource: /srv/other/x\n")), kb)
+
+    assert d.allowed and "sources" not in d.text and d.paths_rewritten
