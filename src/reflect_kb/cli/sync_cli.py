@@ -8,6 +8,7 @@ from pathlib import Path
 import click
 
 from reflect_kb import outbound, outbox
+from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
 
@@ -41,6 +42,9 @@ def sync_check(kb: Path | None, as_json: bool):
         policy = outbound.load_policy()
         for warning in policy.warnings:
             click.echo(f"warning: {warning}", err=True)
+        cfg = plugin_module("reflect_config")
+        if cfg.project_sync_settings():     # the report still holds more for it; the commit paths refuse
+            click.echo(f"warning: {cfg.PROJECT_SYNC_REFUSAL}", err=True)
         report = outbound.scan_kb(root, policy=policy)
     except outbound.OutboundConfigError as exc:
         click.echo(f"sync config error, nothing would be shared: {exc}", err=True)
@@ -71,6 +75,15 @@ def sync_check(kb: Path | None, as_json: bool):
     _fail_on_gate_errors(errors)
 
 
+def _project_sync_refused() -> bool:
+    """True (after saying why) when ./.reflect.toml sets a sync.* key: commit paths refuse then."""
+    cfg = plugin_module("reflect_config")
+    if cfg.project_sync_settings():
+        click.echo(cfg.PROJECT_SYNC_REFUSAL, err=True)
+        return True
+    return False
+
+
 def _kb_root(kb: Path | None) -> Path:
     from reflect_kb.cli.learnings_cli import get_repo_path
 
@@ -96,6 +109,8 @@ def sync_init(local: str | None, kb: Path | None, commit_existing: bool):
         reflect sync init --local ~/.reflect/sync/outbox
         reflect sync init --commit-existing
     """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
     root = _kb_root(kb)
     try:
         outbox.init_local(local, root)
@@ -112,7 +127,7 @@ def sync_init(local: str | None, kb: Path | None, commit_existing: bool):
             click.echo(f"commit-existing stopped: {exc}", err=True)
             raise click.exceptions.Exit(2) from exc
         click.echo(f"notes: {counts['notes']}; committed: {counts['committed']}; "
-                   f"held back: {counts['held_notes']}; failed: {counts['failed']}")
+                   f"held back: {counts['held_notes']}; removed: {counts['removed']}; failed: {counts['failed']}")
         for reason, n in counts["held_by_reason"].items():
             click.echo(f"  held: {reason}: {n}")
         if counts["failed"]:
@@ -133,6 +148,8 @@ def sync_status(as_json: bool):
     report = outbox.status()
     if as_json:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
+        if _project_sync_refused():
+            raise click.exceptions.Exit(2)
         return
     click.echo(f"sync: {'on' if report['enabled'] else 'off'}; "
                f"outbox: {'ready' if report['initialised'] else 'not initialised'}")
@@ -147,6 +164,8 @@ def sync_status(as_json: bool):
     if report["stale_lock"]:
         click.echo("stale_lock: a git lock older than the git timeout is waiting to be cleared by the next write")
     click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
 
 
 @sync_group.command("commit", hidden=True)

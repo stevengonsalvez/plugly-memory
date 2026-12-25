@@ -14,9 +14,10 @@ reason stays in the local held.json and only counts are shown. Git history keeps
 shared version: removal stops sharing, it does not scrub what was already committed.
 
 Never block a write: the note is saved before anything here runs. A failed commit queues the
-note (sync_queue) with the folder the writer ran in, and a retry gates it again with the
-exclusions of that folder as well as the current ones. A queue entry is cleared only when
-HEAD matches the gate's decision. With sync.enabled off (the default) nothing here starts a
+note (sync_queue), and a retry gates it again under the same policy as every other write:
+user-level config and environment only, never the folder a write ran from (a ./.reflect.toml
+that sets any sync.* key makes sync refuse). A queue entry is cleared only when HEAD matches
+the gate's decision and nobody queued the note again meanwhile. With sync.enabled off (the default) nothing here starts a
 process, writes state or touches git.
 
 No network: git runs only through git(), which allows a short list of local subcommands.
@@ -37,7 +38,7 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -304,10 +305,8 @@ def _digest(note: Path) -> str:
     """What the local note and its sidecar held when they were gated (read before the gate reads them)."""
     h = hashlib.sha256()
     for path in (note, _sidecar_of(note)):
-        try:
-            h.update(path.read_bytes())
-        except OSError:
-            h.update(b"\0absent")
+        text, why = outbound.read_capped(path)     # the gate's bounded read: never a pipe, a link or a huge file
+        h.update((text if text is not None else f"\0{why}").encode("utf-8", "surrogatepass"))
         h.update(b"\0")
     return h.hexdigest()
 
@@ -363,15 +362,16 @@ def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any) -> Ou
             git(repo, "commit", "-q", "-m", f"sync: {verb} {first}", "--", *rels)
             _update_state(commits=1)
             committed = True
-    _record_held(rel_note, d_note)
-    _record_synced(rel_note, digest)
+    gone = not os.path.lexists(note)               # a deleted note leaves no held or synced record behind
+    _record_held(rel_note, d_note, gone)
+    _record_synced(rel_note, None if gone else digest)
     return Outcome(committed, d_note.reasons)
 
 
-def _record_held(rel_note: str, decision: outbound.Decision) -> None:
+def _record_held(rel_note: str, decision: outbound.Decision, gone: bool = False) -> None:
     path = sync_dir() / "held.json"
     held = _read_json(path, {})
-    if decision.allowed:
+    if decision.allowed or gone:
         if held.pop(rel_note, None) is None:
             return
     else:
@@ -381,46 +381,40 @@ def _record_held(rel_note: str, decision: outbound.Decision) -> None:
     _write_state(path, json.dumps(held, sort_keys=True))
 
 
-def _record_synced(rel_note: str, digest: str) -> None:
+def _record_synced(rel_note: str, digest: str | None) -> None:
     path = sync_dir() / "synced.json"
     synced = _read_json(path, {})
-    if synced.get(rel_note) != digest:
+    if digest is None:
+        if synced.pop(rel_note, None) is None:
+            return
+    elif synced.get(rel_note) == digest:
+        return
+    else:
         synced[rel_note] = digest
-        _write_state(path, json.dumps(synced, sort_keys=True))
-
-
-def _policy_for(note: Path, policy: Any) -> Any:
-    """The current policy plus the exclusions of every folder this note was queued from."""
-    base = policy if policy is not None else outbound.load_policy()
-    try:
-        here = os.getcwd()
-    except OSError:
-        here = ""
-    for cwd in _queue().cwds_for(note):
-        if cwd != here:
-            other = outbound.load_policy(project_dir=cwd)
-            base = replace(base, exclude_projects=base.exclude_projects | other.exclude_projects)
-    return base
+    _write_state(path, json.dumps(synced, sort_keys=True))
 
 
 def _attempt(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, *, requeue: bool = True) -> Outcome | None:
-    """One commit for one note; None (and the note queued) when it could not be done."""
+    """One commit for one note; None when it could not be done (the note is queued or rotated back)."""
     queue = _queue()
+    stamp = ""
+    with contextlib.suppress(Exception):
+        stamp = queue.stamp_for(note)                  # before the gate reads the note
     try:
-        outcome = _commit_note(repo, kb, note, _policy_for(note, policy), scan)
+        outcome = _commit_note(repo, kb, note, policy, scan)
     except Exception:  # noqa: BLE001  (a failed commit must never block the write)
-        if requeue:
-            with contextlib.suppress(Exception):
-                queue.enqueue(note)
+        with contextlib.suppress(Exception):
+            queue.enqueue(note) if requeue else queue.rotate(note)
         return None
-    queue.forget(note)                                 # HEAD now matches the gate's decision
+    with contextlib.suppress(Exception):
+        queue.forget(note, stamp)                      # only if nobody queued it again meanwhile
     return outcome
 
 
 def commit_on_write(kb: Path, note: Path, *, policy: Any = None, scan: Any = None) -> str:
     """Gate a note that was just written and commit its shared copy. Never raises.
 
-    Returns "off", "not-initialised", "other-kb", "outside", "committed", "unchanged" or "queued".
+    Returns "off", "not-initialised", "other-kb", "outside", "refused", "committed", "unchanged" or "queued".
     """
     ours = False
     try:
@@ -437,6 +431,12 @@ def commit_on_write(kb: Path, note: Path, *, policy: Any = None, scan: Any = Non
         except ValueError:
             return "outside"
         ours = True
+        try:
+            if policy is None:
+                policy = outbound.load_policy(user_only=True)
+        except outbound.ProjectSyncSettings:
+            ours = False
+            return "refused"                           # fail closed, and queue nothing new
         with _locked(repo):
             outcome = _attempt(repo, kb, note, policy, scan)
             if outcome is None:
@@ -451,15 +451,18 @@ def commit_on_write(kb: Path, note: Path, *, policy: Any = None, scan: Any = Non
 
 
 def _retry_pending(repo: Path, kb: Path, current: Path, policy: Any, scan: Any) -> None:
-    for note in _queue().pending()[:RETRY_BATCH]:
+    """Retry the oldest queued notes of this KB. A failing one goes to the back and the rest still run."""
+    eligible: list[Path] = []
+    for note in _queue().pending():
         if Path(os.path.abspath(note)) == Path(os.path.abspath(current)):
             continue
         try:
             _rel(kb, note)
         except ValueError:
             continue                                   # not a note of the bound KB: not ours to retry
-        if _attempt(repo, kb, note, policy, scan, requeue=False) is None:
-            return                                     # git still fails: stop, keep the rest queued
+        eligible.append(note)
+    for note in eligible[:RETRY_BATCH]:
+        _attempt(repo, kb, note, policy, scan, requeue=False)
 
 
 def _walk_notes(kb: Path) -> tuple[list[Path], int]:
@@ -483,8 +486,10 @@ def commit_existing(kb: Path, *, policy: Any = None, scan: Any = None) -> dict[s
     kb = Path(kb)
     if _real(kb) != bound_kb():
         raise OutboxError("this machine's outbox is bound to another KB")
+    if policy is None:
+        policy = outbound.load_policy(user_only=True)
     notes, unreadable = _walk_notes(kb)
-    committed = failed = held_notes = 0
+    committed = failed = held_notes = removed = 0
     held: Counter[str] = Counter()
     with _locked(repo):
         for note in notes:
@@ -495,8 +500,31 @@ def commit_existing(kb: Path, *, policy: Any = None, scan: Any = None) -> dict[s
             committed += outcome.committed
             held_notes += bool(outcome.held)
             held.update(outcome.held)
-    return {"notes": len(notes), "committed": committed, "held_notes": held_notes,
+        if not unreadable and not failed:              # only a complete walk proves a note is gone
+            seen = {n.relative_to(kb).as_posix() for n in notes}
+            for rel in sorted(_head_notes(repo) - seen):
+                if os.path.lexists(kb / rel):
+                    continue
+                outcome = _attempt(repo, kb, kb / rel, policy, scan)
+                if outcome is None:
+                    failed += 1
+                else:
+                    removed += outcome.committed
+    return {"notes": len(notes), "committed": committed, "held_notes": held_notes, "removed": removed,
             "held_by_reason": dict(sorted(held.items())), "failed": failed + unreadable}
+
+
+def _head_notes(repo: Path) -> set[str]:
+    """The notes the last commit holds, with the note a lone sidecar belongs to."""
+    names = git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", outbound.DOCUMENTS_DIR).stdout.split("\0")
+    rels: set[str] = set()
+    for rel in filter(None, names):
+        kind = outbound.classify(rel)
+        if kind == "note":
+            rels.add(rel)
+        elif kind == "sidecar":
+            rels.add(rel[: -len(outbound.SIDECAR_SUFFIX)] + ".md")
+    return rels
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +561,7 @@ def status() -> dict[str, Any]:
         "shared": {"notes": _count(docs, ".md"), "sidecars": _count(docs, outbound.SIDECAR_SUFFIX)},
         "held": {"total": len(held), "by_reason": dict(sorted(by_reason.items()))},
         "pending": len(queued),
-        "queue_corrupt": sum(1 for note, _ in queued if note is None),
+        "queue_corrupt": sum(1 for note in queued if note is None),
         "stale": _stale(bound_kb()) if repo else None,
         "stale_lock": repo is not None and _stale_git_lock(repo),
         "stale_locks_cleared": int(state.get("stale_locks_cleared", 0)),
