@@ -606,3 +606,60 @@ def test_a_type_change_with_the_same_text_is_kept():
     ours = base.replace("body", "body2")
     out = sync_merge.merge_note(base, ours, theirs, "documents/n.md")
     assert "created: '2026-01-01'" in out.text and "body2" in out.text           # still a string, not a date
+
+
+# ================================================================ round 4: act only on what this merge changed
+
+
+def rec(paths, lost="x", uid=UID):
+    return sync_merge.render_conflicts(
+        uid, [{"path": p, "kind": "key", "key": "tag", "lost": lost, "side": "s"} for p in paths])
+
+
+def test_a_refused_record_about_an_unchanged_note_does_not_delete_it(machines):
+    machines.write("a", "documents/n.md", note({"tag": "v"}))
+    assert machines.pull("b", "a").ok
+    machines.write("a", f"conflicts/{UID}.yaml", rec(["documents/n.md"], SECRET), force=True)
+    result = machines.pull("b", "a")
+    assert result.ok
+    assert "documents/n.md" in machines.tracked("b")                 # this machine's note stays
+    assert f"conflicts/{UID}.yaml" not in machines.tracked("b")      # and the refused record is just not taken
+    assert result.dropped_by_reason.get("record_dropped", 0) == 0
+
+
+def test_a_record_cannot_name_other_paths_to_remove(machines):
+    machines.write("a", "documents/n.md", note({"tag": "v"}))
+    machines.write("b", "documents/mine.md", note({"uid": "B" * 26}))
+    assert machines.pull("b", "a").ok
+    machines.write("a", f"conflicts/{UID}.yaml", rec(["documents/n.md", "documents/mine.md", ".gitignore"], SECRET),
+                   force=True)
+    before = set(machines.tracked("b"))
+    assert machines.pull("b", "a").ok
+    assert before <= set(machines.tracked("b"))
+
+
+def test_a_record_naming_a_path_outside_the_repo_is_only_text(machines):
+    machines.write("a", "documents/n.md", note({"tag": "v"}))
+    assert machines.pull("b", "a").ok
+    machines.write("a", f"conflicts/{UID}.yaml", rec(["documents/n.md", "../../x"], SECRET), force=True)
+    machines.write("a", "documents/new.md", note({"uid": "C" * 26}))
+    assert machines.pull("b", "a").ok                                # one bad record does not stop the merge
+    assert "documents/new.md" in machines.tracked("b") and "documents/n.md" in machines.tracked("b")
+
+
+def test_a_record_kept_early_goes_when_a_later_record_drops_its_note(machines):
+    machines.write("a", "documents/n1.md", note({"uid": "N" * 26, "tag": "v"}))
+    machines.write("a", "conflicts/AAAA.yaml", rec(["documents/n1.md"], "fine", uid="AAAA"), force=True)
+    machines.write("a", "conflicts/BBBB.yaml", rec(["documents/n1.md"], SECRET, uid="BBBB"), force=True)
+    result = machines.pull("b", "a")
+    tracked = set(machines.tracked("b"))
+    assert result.ok and "documents/n1.md" not in tracked           # the note is dropped with the refused record
+    assert not {"conflicts/AAAA.yaml", "conflicts/BBBB.yaml"} & tracked   # and the kept record has no note left
+    assert clean(machines.repos["b"])
+
+
+def test_the_drop_step_refuses_a_path_the_merge_did_not_change(machines):
+    machines.write("a", "documents/x.md", note({"uid": "X" * 26}))
+    assert machines.pull("b", "a").ok
+    assert outbox_merge._drop(machines.repos["b"], "HEAD", "documents/x.md", True, changed={"documents/other.md"}) is False
+    assert "documents/x.md" in machines.tracked("b")
