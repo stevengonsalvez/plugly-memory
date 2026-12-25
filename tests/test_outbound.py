@@ -1963,3 +1963,97 @@ def test_percent_encoding_is_decoded_until_stable(kb):
     d = run_gate(make_note(kb, raw=_raw("source_path: " + json.dumps(value) + "\n")), kb, policy=EXCLUDE_SECRET)
 
     assert d.reasons == ["excluded_project"]
+
+
+# ---------------------------------------------------------------- quoted paths and counts-only config errors
+
+
+@pytest.mark.parametrize("value", [
+    "fix in `secret/api.py`",
+    '"secret/api.py"',
+    "(secret/api.py)",
+    "[secret/api.py]",
+    "{secret/api.py}",
+    "<secret/api.py>",
+    "'secret/api.py'",
+    "see (`secret/api.py`) now",
+    "see \"secret/api.py\", then stop",
+    "\u201csecret/api.py\u201d",
+    "fix in (\"secret\\\\api.py\")",
+    "ends with secret/api.py.",
+])
+def test_an_excluded_path_wrapped_in_quotes_backticks_or_brackets_is_held(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("value", [
+    "fix in `other/api.py`",
+    '"other/api.py"',
+    "(see secrets/api.py)",
+    "call `secret` now",
+    'the "secret" word and (parens) and [lists]',
+    "<b>bold</b> text with a/b",
+    "notes about secret things",
+])
+def test_wrapped_paths_of_other_projects_and_plain_prose_stay_shared(kb, value):
+    raw = _raw("summary: " + json.dumps(value) + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+def test_a_wrapped_excluded_path_in_a_sidecar_value_is_held(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: A\n    description: \"fix in (`secret/api.py`)\"\n")
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+def test_a_config_error_names_the_entry_by_position_never_by_value(tmp_path, monkeypatch):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["fine", "acme;internal"]\n')
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    message = str(caught.value)
+    assert "entry 2" in message and "acme" not in message and "internal" not in message
+
+
+def test_an_empty_entry_error_names_the_position_too(tmp_path, monkeypatch):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["fine", "fine2", "%2F"]\n')
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "entry 3" in str(caught.value) and "%2F" not in str(caught.value)
+
+
+def test_an_environment_entry_error_names_the_position(tmp_path, monkeypatch):
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "fine,/")
+
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        outbound.load_policy()
+
+    assert "REFLECT_SYNC_EXCLUDE_PROJECTS" in str(caught.value) and "entry 2" in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["acme;internal", "acme,internal"])
+def test_a_policy_built_in_code_does_not_echo_the_name_either(name):
+    with pytest.raises(outbound.OutboundConfigError) as caught:
+        Policy(exclude_projects=frozenset({name}))
+
+    assert "acme" not in str(caught.value) and "internal" not in str(caught.value)
+
+
+def test_sync_check_prints_no_project_name_for_a_bad_entry(kb, home, monkeypatch, tmp_path):
+    make_note(kb, "a.md")
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text('[sync]\nexclude_projects = ["acme;internal"]\n')
+    monkeypatch.setattr(outbound, "gitleaks_scan", NO_GITLEAKS)
+    monkeypatch.setattr(outbound.shutil, "which", lambda name: "/bin/true" if name == "gitleaks" else None)
+    result = _sync_check(kb)
+
+    assert result.exit_code == 2 and "acme" not in result.output and "internal" not in result.output

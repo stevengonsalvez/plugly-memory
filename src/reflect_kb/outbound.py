@@ -192,13 +192,17 @@ class Policy:
 
     def __post_init__(self) -> None:
         for name in self.exclude_projects:
-            if re.search(r"[,;\r\n]", name):
-                raise OutboundConfigError(
-                    f"sync.exclude_projects entry {name!r} looks like two names: list each name on its own")
-            if not _folders(name):
-                raise OutboundConfigError(
-                    f"sync.exclude_projects entry {name!r} is empty once normalised (a bare separator or "
-                    "zero-width text): it would match nothing")
+            if problem := _bad_exclusion(name):
+                raise OutboundConfigError(f"a sync.exclude_projects entry {problem}")
+
+
+def _bad_exclusion(name: str) -> str | None:
+    """Why a name cannot be an exclusion. The text never repeats the name: reports are counts only."""
+    if re.search(r"[,;\r\n]", name):
+        return "looks like two names: list each name on its own"
+    if not _folders(name):
+        return "is empty once normalised (a bare separator or zero-width text): it would match nothing"
+    return None
 
 
 def load_policy() -> Policy:
@@ -217,14 +221,18 @@ def load_policy() -> Policy:
         flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
         raise OutboundConfigError(str(exc)) from exc
-    values = [v for _level, v in lists]
+    values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
-        values.append(re.split(r"[,;\r\n]", env))
+        values.append(("REFLECT_SYNC_EXCLUDE_PROJECTS", re.split(r"[,;\r\n]", env)))
     names: set[str] = set()
-    for value in values:
+    for where, value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise OutboundConfigError("sync.exclude_projects must be a list of strings")
+        for position, v in enumerate(value, 1):
+            # an entry is named by its place, never by its value: the report must stay counts only
+            if v.strip() and (problem := _bad_exclusion(v)):
+                raise OutboundConfigError(f"{where} entry {position} {problem}")
         names |= {v.strip().casefold() for v in value if v.strip()}
     allow = False
     warnings: list[str] = []
@@ -575,13 +583,23 @@ def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
     return False
 
 
+_WRAPPERS = "\"'`\u201c\u201d\u2018\u2019()[]{}<>.!"
+
+
 def _folder_lists(raw: str) -> list[list[str]]:
-    """The value's folders, and for prose (a value with spaces) also those of each piece that is a path."""
+    """The value's folders, and also those of each piece of it that is a path.
+
+    A piece is cut at spaces; quotes, backticks, brackets and closing punctuation around it are taken off
+    first, so `(secret/api.py)` and "secret/api.py" read as the path inside them.
+    """
     folders = _folders(raw)
     lists = [folders]
-    if any(re.search(r"\s", f) for f in folders):
-        pieces = [p for p in re.split(r"\s+", _normalised(raw)) if "/" in p or "\\" in p]
-        lists.extend(_folders(p) for p in pieces)
+    pieces = re.split(r"\s+", _normalised(raw))
+    prose = len(pieces) > 1
+    for piece in pieces:
+        bare = piece.strip(_WRAPPERS)
+        if ("/" in bare or "\\" in bare) and (prose or bare != piece):
+            lists.append(_folders(bare))
     return lists
 
 
