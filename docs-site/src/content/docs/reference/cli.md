@@ -344,6 +344,8 @@ plugly-memory issues run --repo myorg/myrepo --limit 10 --map 'AcmeCorp=<company
 
 Reports what would leave this machine and what the outbound gate holds back. Nothing is synced yet. **Read-only**: it writes nothing under the KB (it does not even create `documents/`) and uses no network. When `gitleaks` is not on `PATH`, every note is held as `no_scanner` unless `sync.allow_without_gitleaks = true`. It prints counts only, never titles, paths or project names. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine) for the rules.
 
+The gate guarantees only its hard holds: secrets, `<private>` spans, `visibility` other than shared or public, `sync.exclude_projects`, YAML that is not plain, unreadable, oversized or linked files, and the never-shared file classes. Hashing `session_id`, relativising or dropping `source_path` and `sources[].resource`, and writing home paths as `~` are best effort and never hold a file, so the body and sidecar values can still carry ids and paths.
+
 | Flag | Default | Effect |
 |---|---|---|
 | `--kb DIR` | the live KB | KB home, the directory that holds `documents/`. Point it at a copy. |
@@ -351,7 +353,7 @@ Reports what would leave this machine and what the outbound gate holds back. Not
 
 `sync.exclude_projects` is the union of every `reflect.toml` layer (the plugin default, `~/.reflect/reflect.toml`, `$REFLECT_STATE_DIR/reflect.toml`, `$REFLECT_CONFIG`, `./.reflect.toml`) and `REFLECT_SYNC_EXCLUDE_PROJECTS`. With `gitleaks` on `PATH` it runs once per note on stdin (about 0.4 s each), so a KB of a thousand files takes several minutes.
 
-Exit codes: **0** done, **2** no `documents/` under the KB, or a sync config layer that cannot be read, parsed or has a wrong type (nothing is reported as shareable). A `sync.allow_without_gitleaks` set in `./.reflect.toml` is ignored with a warning on stderr.
+Exit codes: **0** done, **1** done but at least one file hit an unexpected error and was held as `gate_error`, **2** no `documents/` under the KB, a sync config layer that cannot be read, parsed or has a wrong type, or a broken install such as a missing plugin script (nothing is reported as shareable). A `sync.allow_without_gitleaks` set in `./.reflect.toml` is ignored with a warning on stderr.
 
 ```bash
 plugly-memory sync check --kb ./copy-of-kb --json
