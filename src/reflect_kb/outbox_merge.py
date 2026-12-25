@@ -19,6 +19,7 @@ Local only: this module runs no fetch and no push, and talks to no remote.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -146,12 +147,19 @@ def _set_stuck(on: bool) -> None:
         flag.unlink(missing_ok=True)
 
 
+def _untracked_records(repo: Path) -> list[str]:
+    """Files under conflicts/ that git does not track: what a failed merge wrote before it could stage them."""
+    out = git(repo, "ls-files", "-o", "--exclude-standard", "-z", "--", _CONFLICTS_DIR).stdout
+    return [p for p in out.split("\0") if p]
+
+
 def _is_clean(repo: Path, old: str) -> bool:
     """Is the repo exactly as it was before the merge: no MERGE_HEAD, HEAD at old, no unmerged path, and
     the index and the work tree equal to HEAD?"""
     try:
         return (not _merging(repo) and _head(repo) == old and not _unmerged(repo)
-                and git(repo, "diff", "--quiet", "HEAD", check=False).returncode == 0)
+                and git(repo, "diff", "--quiet", "HEAD", check=False).returncode == 0
+                and not _untracked_records(repo))
     except OutboxError:
         return False
 
@@ -166,6 +174,9 @@ def _restore(repo: Path, old: str) -> bool:
         if _merging(repo):
             git(repo, "merge", "--abort", check=False)
         git(repo, "reset", "-q", "--hard", old, check=False)
+        for rel in _untracked_records(repo):                   # a record written but never staged is part of the failed merge
+            with contextlib.suppress(OSError):
+                (Path(repo) / rel).unlink()
         if not _is_clean(repo, old):
             return False
     except OutboxError:
@@ -196,9 +207,10 @@ def sync_merge_write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _collect(repo: Path, extra: list[dict[str, Any]]) -> tuple[int, int]:
+def _collect(repo: Path, extra: list[dict[str, Any]]) -> tuple[int, int, dict[str, set[str]], set[str]]:
     """Write the driver's spooled conflicts (and the delete-against-edit ones) to conflicts/<uid>.yaml and
-    stage them: (conflicts, false conflicts)."""
+    stage them: (conflicts, false conflicts, the note paths each record was written for, the records that
+    could not be written because the earlier one cannot be read back)."""
     by_uid: dict[str, list[dict]] = {}
     false = conflicts = 0
     folder = _spool_dir(repo)
@@ -211,20 +223,26 @@ def _collect(repo: Path, extra: list[dict[str, Any]]) -> tuple[int, int]:
             conflicts += 1
             by_uid.setdefault(data["uid"], []).append({**data["entry"], "path": data["path"]})
     folder_path = Path(repo) / _CONFLICTS_DIR
+    notes_of: dict[str, set[str]] = {}
+    blocked: set[str] = set()
     for uid, entries in by_uid.items():
         rel = f"{_CONFLICTS_DIR}/{_safe_name(uid)}.yaml"
+        notes_of[rel] = {str(e["path"]) for e in entries if e.get("path")}
         target = Path(repo) / rel
         # the other machine's tree is not trusted: never read or write through a link, and never into a non-folder
         if folder_path.is_symlink() or (folder_path.exists() and not folder_path.is_dir()) or target.is_symlink():
             raise OutboxError("a conflict record path is a link")
         existing = ""
         if target.exists():
-            existing = outbound.read_capped(target)[0] or ""
+            existing, _why = outbound.read_capped(target)
+            if existing is None:
+                blocked.add(rel)                               # not "empty": it cannot be extended, so it is not touched
+                continue
         new = sync_merge.render_conflicts(uid, entries)
         folder_path.mkdir(parents=True, exist_ok=True)
         sync_merge_write(target, sync_merge.merge_conflicts(None, existing, new))
         git(repo, "add", "--", rel)
-    return conflicts, false
+    return conflicts, false, notes_of, blocked
 
 
 def _keep_the_edit(repo: Path, stages: set[str], path: str) -> dict[str, Any] | None:
@@ -289,12 +307,19 @@ def _unsafe_name(path: str) -> bool:
     return any(ord(c) < 32 or ord(c) == 127 for c in path)
 
 
-def _old_text(repo: Path, old: str, path: str) -> str | None:
+def _old_text(repo: Path, old: str, path: str) -> str:
+    """The text of a path this machine already has in HEAD. Only called for such paths, so a failure here
+    is an error (the merge is aborted), never "there was no earlier record"."""
     done = git(repo, "cat-file", "blob", f"{old}:{path}", check=False)
-    return done.stdout if done.returncode == 0 else None
+    if done.returncode != 0:
+        raise OutboxError("the earlier version of a record cannot be read")
+    return done.stdout
 
 
-def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[str]:
+def _gate_merged_tree(
+    repo: Path, old: str, policy: Any, scan: Any,
+    record_notes: dict[str, set[str]] | None = None, blocked: set[str] | None = None,
+) -> Counter[str]:
     """Judge every path the merge changed against this machine's policy; drop what it would not take.
 
     The other machine's tree is data until it has been judged: nothing here follows a link, reads more than
@@ -326,6 +351,19 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
                 if path[: -len(outbound.SIDECAR_SUFFIX)] + ".md" in gone:
                     drop(path, "note_dropped")
 
+    spooled = record_notes or {}
+
+    def drop_record(path: str, reason: str, notes: list[str] | None = None) -> None:
+        """Drop a record of this merge, whatever the reason, and put back the changed notes it was written
+        for: the paths come from what the driver spooled, not from reading the record back."""
+        drop(path, reason)
+        for n in set(notes or ()) | spooled.get(path, set()):
+            if n in changed_notes_set():
+                drop(n, "record_dropped")                      # the losing edit must not vanish: keep this machine's note
+
+    def changed_notes_set() -> set[str]:
+        return {p for _, _, p in changes if outbound.classify(p) == "note"}
+
     records = []
     for status, mode, path in changes:
         if _unsafe_name(path):
@@ -335,7 +373,10 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
         elif reason := _why_not(repo, status, mode, path, policy, scan):
             drop(path, reason)
     sidecars_of_dropped_notes()
-    changed_notes = {p for _, _, p in changes if outbound.classify(p) == "note"}
+    for rel in sorted(blocked or ()):                         # a record that could not be extended: its notes go back
+        for n in spooled.get(rel, set()):
+            if n in changed_notes_set():
+                drop(n, "record_dropped")
     kept: list[tuple[str, str, str | None, list[str]]] = []
     for status, mode, path in records:                        # first decide which records may be taken at all
         if path in gone:
@@ -346,11 +387,11 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
                 drop(path, "record_removed")                   # records only grow: this machine's stays
             continue
         if mode not in _REGULAR:
-            drop(path, "not_a_regular_file")
+            drop_record(path, "not_a_regular_file")
             continue
         text, why = outbound.read_capped(Path(repo) / path)
         if text is None:
-            drop(path, why or "unreadable")
+            drop_record(path, why or "unreadable")
             continue
         if before is not None:
             union = sync_merge.merge_conflicts(None, before, text)
@@ -361,10 +402,7 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
         # a record is data from another machine: only paths that are notes of this repo mean anything
         notes = [n for n in _record_notes(text) if outbound.classify(n) == "note" and not _unsafe_name(n)]
         if reason := _record_reason(text, policy, scan):
-            drop(path, reason)
-            for n in notes:
-                if n in changed_notes:                         # only a note this merge changed can be put back
-                    drop(n, "record_dropped")                  # the losing edit must not vanish: keep this machine's note
+            drop_record(path, reason, notes)                   # only a note this merge changed can be put back
         else:
             kept.append((path, text, before, notes))
     sidecars_of_dropped_notes()
@@ -380,8 +418,13 @@ def _gate_merged_tree(repo: Path, old: str, policy: Any, scan: Any) -> Counter[s
             git(repo, "add", "--", path)
         survivors = [str(e["path"]) for e in final if e.get("path")]
         if not any(outbound.classify(n) == "note" and (Path(repo) / n).is_file() for n in survivors):
-            drop(path, "note_dropped")                         # no note, no record
+            drop_record(path, "note_dropped")                  # no note, no record
     return dropped
+
+
+def _idempotent_form(text: str) -> str:
+    """The text with every session hash masked: what a shared copy and the gate's output must agree on."""
+    return re.sub(r"(?im)^(\s*session_id:\s*).*$", r"\1X", re.sub(r"session:[0-9a-f]{12}", "session:X", text))
 
 
 def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: Any) -> str | None:
@@ -394,7 +437,20 @@ def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: A
     if mode not in _REGULAR:
         return "not_a_regular_file"
     decision = outbound.gate(Path(repo) / path, Path(repo), policy=policy, scan=scan)
-    return None if decision.allowed else (decision.reasons[0] if decision.reasons else "held")
+    if not decision.allowed:
+        return decision.reasons[0] if decision.reasons else "held"
+    # The gate also allows a note after it removed what must not be shared. The copy is committed as it
+    # arrived, never as cleaned (two machines would then never end with the same file), so a note the gate
+    # would change is not taken. The one rewrite that is not a change is the session hash: the gate hashes
+    # a session id again every time it runs, so a copy that was already shared always differs there.
+    text, _ = outbound.read_capped(Path(repo) / path)
+    if text is None:
+        return "unreadable"
+    if decision.private_stripped:
+        return "private_span"
+    if _idempotent_form(text) != _idempotent_form(decision.text):
+        return "rewritten"
+    return None
 
 
 def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> MergeResult:
@@ -447,8 +503,8 @@ def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any) -> MergeResul
             kept.append(entry)
     if _unmerged(repo):
         return _fail(repo, old, "unresolved")
-    conflicts, false = _collect(repo, kept)
-    dropped = _gate_merged_tree(repo, old, policy, scan)
+    conflicts, false, record_notes, blocked = _collect(repo, kept)
+    dropped = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
     git(repo, "commit", "-q", "-m", "sync: merge")
     _clear_spool(repo)
     return MergeResult(True, conflicts=conflicts - len(kept), false_conflicts=false, kept_edit=len(kept),

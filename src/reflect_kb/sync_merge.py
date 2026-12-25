@@ -182,7 +182,9 @@ def _merge_note(base: str | None, ours: str, theirs: str, path: str) -> NoteMerg
     for key in order:
         vo, vt, vb = fm_o.get(key, _MISSING), fm_t.get(key, _MISSING), fm_b.get(key, _MISSING)
         if _same(vo, vt):
-            chosen = vo
+            # equal in meaning can still differ in text (a mapping in another order): the larger text wins,
+            # as for every other tie, so both machines write the same bytes
+            chosen = vo if vo is _MISSING or _dump({"k": vo}) >= _dump({"k": vt}) else vt
         elif _same(vo, vb):
             chosen = vt
         elif _same(vt, vb):
