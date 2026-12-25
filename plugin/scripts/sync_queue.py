@@ -126,9 +126,16 @@ def suspend(note: Path) -> None:
     Only a reconcile under a valid policy (rearm_all) arms it again."""
     note = Path(os.path.abspath(note))
     with _QueueLock():
-        known, stamp, _ = _read_marker(_marker(note))
+        known, _, _ = _read_marker(_marker(note))
         if known is not None:
-            _write_marker(note, stamp, True)
+            _write_marker(note, uuid.uuid4().hex, True)   # a new stamp: no commit that read the old one can delete it
+
+
+def is_armed(note: Path) -> bool:
+    """Is the note's marker there and not suspended right now?"""
+    with _QueueLock():
+        known, _, suspended = _read_marker(_marker(Path(os.path.abspath(note))))
+    return known is not None and not suspended
 
 
 def rearm_all() -> None:

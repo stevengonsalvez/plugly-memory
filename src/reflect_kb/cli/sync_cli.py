@@ -44,7 +44,7 @@ def sync_check(kb: Path | None, as_json: bool):
             click.echo(f"warning: {warning}", err=True)
         if refusal := plugin_module("reflect_config").sync_refusal():   # the report holds more for it; commits refuse
             click.echo(f"warning: {refusal[1]}", err=True)
-        if outbox.status()["policy"]["drift"]:
+        if outbox.policy_status()["drift"]:
             click.echo("warning: the user sync config differs from the stored policy; "
                        "run reflect sync policy --refresh", err=True)
         report = outbound.scan_kb(root, policy=policy)
@@ -156,12 +156,16 @@ def sync_policy(refresh: bool, kb: Path | None):
     if _project_sync_refused():
         raise click.exceptions.Exit(2)
     if not refresh:
-        info = outbox.status()["policy"]
+        info = outbox.policy_status()
         click.echo(f"stored policy: {'valid' if info['valid'] else 'missing or damaged'}; "
                    f"exclusions: {info['exclusions']}; drift: {info['drift']}")
         return
+    retry = "policy stored, reconcile failed: retry reflect sync policy --refresh"
     try:
         counts = outbox.refresh_policy(_kb_root(kb))
+    except outbox.PolicyStoredError as exc:
+        click.echo(f"{retry} ({exc})", err=True)
+        raise click.exceptions.Exit(1) from exc
     except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
         click.echo(f"policy refresh stopped, the stored policy is unchanged: {exc}", err=True)
         raise click.exceptions.Exit(2) from exc
@@ -170,6 +174,7 @@ def sync_policy(refresh: bool, kb: Path | None):
     for reason, n in counts["held_by_reason"].items():
         click.echo(f"  held: {reason}: {n}")
     if counts["failed"]:
+        click.echo(retry, err=True)
         raise click.exceptions.Exit(1)
 
 
@@ -198,7 +203,7 @@ def sync_status(as_json: bool):
         click.echo(f"  held: {reason}: {n}")
     if report["refused"]:
         click.echo(f"refused: {report['refused']['count']} writes not committed ({report['refused']['reason']} setting); "
-                   "fix the setting, then run sync init --commit-existing")
+                   "fix the setting, then run reflect sync policy --refresh")
     click.echo(f"pending: {report['pending']}" + (f" ({report['queue_corrupt']} unreadable)" if report["queue_corrupt"] else "")
                + (f"; suspended: {report['suspended']}" if report["suspended"] else ""))
     if report["initialised"] and not report["policy"]["valid"]:
@@ -220,7 +225,7 @@ def sync_status(as_json: bool):
 @click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None)
 def sync_commit(note: Path, kb: Path | None):
     """Commit one written note to the outbox (called by writers outside the engine). Never fails the caller."""
-    click.echo(outbox.commit_on_write(_kb_root(kb), note))
+    click.echo(outbox.commit_on_write(_kb_root(kb), note, from_queue=True))
 
 
 def _fail_on_gate_errors(errors: int) -> None:
