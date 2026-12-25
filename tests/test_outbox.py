@@ -769,17 +769,19 @@ def test_one_bad_entry_does_not_starve_the_queue_behind_it(box):
     assert any("poison" in t for t in box.tracked()) and status_json(box)["pending"] == 0
 
 
-def test_a_user_config_error_stops_the_whole_run_and_touches_nothing(box):
+def test_a_damaged_stored_policy_stops_the_whole_run_and_touches_nothing(box):
     box.enable()
     box.init()
     box.add("Fine note")
-    (box.state / "reflect.toml").write_text(
-        '[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = "not a list"\n')
+    policy = box.state / "sync" / "policy.json"
+    data = json.loads(policy.read_text())
+    data["exclude_projects"].append("tampered")                      # the hash no longer matches
+    policy.write_text(json.dumps(data))
     commits = box.commits()
-    box.add("Written under a broken config")
+    box.add("Written under a damaged policy")
     assert box.commits() == commits                                  # nothing committed, nothing removed
     report = status_json(box)
-    assert report["pending"] == 0                                    # a broken config leaves no queue marker
+    assert report["pending"] == 0                                    # a damaged policy leaves no queue marker
     assert report["refused"]["reason"] == "config" and report["stale"] == 1   # but it is visible
 
 
@@ -945,3 +947,183 @@ def test_a_note_deleted_while_its_commit_runs_is_reconciled_not_forgotten(box, m
     result = box.sync("init", "--commit-existing")
     assert "removed: 1" in result.output and rel not in box.tracked()
     assert status_json(box)["stale"] == 0
+
+
+# ================================================================ round 5
+
+
+def config(box: Box, *, exclude: str = "", enabled: bool = True) -> None:
+    text = "[sync]\n" + ("enabled = true\n" if enabled else "") + "allow_without_gitleaks = true\n"
+    if exclude:
+        text += f'exclude_projects = ["{exclude}"]\n'
+    (box.state / "reflect.toml").write_text(text)
+
+
+def shared_notes(box: Box) -> list[str]:
+    return [t for t in box.tracked() if t.endswith(".md")]
+
+
+def test_init_stores_the_resolved_policy_and_a_second_init_keeps_it(box):
+    config(box, exclude="secretproj")
+    box.init()
+    path = box.state / "sync" / "policy.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    stored = json.loads(path.read_text())
+    assert stored["exclude_projects"] == ["secretproj"] and stored["allow_without_gitleaks"] is True
+    assert re.fullmatch(r"[0-9a-f]{64}", stored["hash"]) and stored["sources"]
+    config(box, exclude="other")                                     # the user config changes later
+    box.init()                                                       # init does not re-resolve
+    assert json.loads(path.read_text()) == stored
+
+
+def test_a_writer_naming_another_config_file_gets_the_same_decision(box, monkeypatch):
+    first = box.tmp / "first.toml"
+    first.write_text('[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = ["secretproj"]\n')
+    monkeypatch.setenv("REFLECT_CONFIG", str(first))                 # the config named when sync was set up
+    box.init()
+    other = box.tmp / "other.toml"
+    other.write_text("[sync]\nenabled = true\nallow_without_gitleaks = true\n")   # a writer names another one
+    monkeypatch.setenv("REFLECT_CONFIG", str(other))
+    box.add("Secret note", project="secretproj")
+    box.add("Plain note")
+    assert len(shared_notes(box)) == 1 and "plain-note" in shared_notes(box)[0]
+
+
+def test_a_writer_with_another_home_gets_the_same_decision(box, monkeypatch):
+    home = Path(os.environ["HOME"])
+    (home / ".reflect").mkdir()
+    (home / ".reflect" / "reflect.toml").write_text(
+        '[sync]\nallow_without_gitleaks = true\nexclude_projects = ["secretproj"]\n')
+    monkeypatch.setenv("REFLECT_SYNC_ENABLED", "1")
+    box.init()
+    other_home = box.tmp / "home2"
+    other_home.mkdir()
+    monkeypatch.setenv("HOME", str(other_home))                      # same state dir, another HOME
+    box.add("Secret note", project="secretproj")
+    box.add("Plain note")
+    assert len(shared_notes(box)) == 1 and "plain-note" in shared_notes(box)[0]
+
+
+def test_status_and_check_warn_when_the_user_config_drifts_from_the_stored_policy(box):
+    config(box)
+    box.init()
+    assert status_json(box)["policy"]["drift"] is False
+    config(box, exclude="newproj")
+    box.add("New project note", project="newproj")
+    assert len(shared_notes(box)) == 1                               # the stored policy decides: no silent change
+    report = status_json(box)
+    assert report["policy"]["drift"] is True
+    assert "run reflect sync policy --refresh" in box.sync("status").output
+    assert "run reflect sync policy --refresh" in box.sync("check").output
+
+
+def test_policy_refresh_stores_the_new_policy_and_removes_newly_excluded_notes(box):
+    config(box)
+    box.init()
+    box.add("New project note", project="newproj")
+    box.add("Other note")
+    assert len(shared_notes(box)) == 2
+    config(box, exclude="newproj")
+
+    result = box.sync("policy", "--refresh")
+
+    assert result.exit_code == 0, result.output
+    assert len(shared_notes(box)) == 1 and "other-note" in shared_notes(box)[0]
+    report = status_json(box)
+    assert report["policy"]["drift"] is False and report["policy"]["exclusions"] == 1
+    assert box.commits()[-1].startswith("sync: remove")
+
+
+def test_policy_refresh_refuses_a_per_folder_setting_and_a_broken_config(box, monkeypatch):
+    config(box, exclude="a")
+    box.init()
+    stored = (box.state / "sync" / "policy.json").read_text()
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "x")
+    assert box.sync("policy", "--refresh").exit_code == 2
+    monkeypatch.delenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+    (box.state / "reflect.toml").write_text('[sync]\nexclude_projects = "not a list"\n')
+    assert box.sync("policy", "--refresh").exit_code == 2
+    assert (box.state / "sync" / "policy.json").read_text() == stored
+
+
+def test_a_refused_edit_suspends_the_old_marker_until_a_valid_reconcile(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Queued first")
+    note = box.note_for("Queued first")
+    rel = f"documents/{note.name}"
+    box.fail_all_flag.write_text("")
+    note.write_text(note.read_text() + "\nfirst edit\n")
+    from reflect_kb import outbox
+    assert outbox.commit_on_write(box.kb, note) == "queued"          # git is down: the note is queued
+    box.fail_all_flag.unlink()
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "x")
+    note.write_text(note.read_text() + "\nrefused edit\n")
+    assert outbox.commit_on_write(box.kb, note) == "refused"         # the later edit is refused
+    monkeypatch.delenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
+
+    box.add("A clean writer")                                        # its commit retries the queue
+    assert "refused edit" not in box.shown(rel)                      # the suspended entry was not retried
+    report = status_json(box)
+    assert report["pending"] == 0 and report["suspended"] == 1
+
+    assert box.sync("init", "--commit-existing").exit_code == 0
+    assert "refused edit" in box.shown(rel) and status_json(box)["suspended"] == 0
+
+
+def test_a_failed_removal_keeps_the_synced_record(box):
+    box.enable()
+    box.init()
+    box.add("Goes away")
+    gone = box.note_for("Goes away")
+    rel = f"documents/{gone.name}"
+    gone.unlink()
+    gone.with_name(gone.stem + ".entities.yaml").unlink(missing_ok=True)
+    box.fail_match.write_text(gone.name)                             # git fails for that note only
+    result = box.sync("init", "--commit-existing")
+    assert result.exit_code == 1 and rel in box.tracked()
+    assert status_json(box)["stale"] == 1                            # the record stays: the lag is still visible
+    box.fail_match.write_text("")
+    assert box.sync("init", "--commit-existing").exit_code == 0
+    assert rel not in box.tracked() and status_json(box)["stale"] == 0
+
+
+def test_a_refusal_that_arrives_during_a_reconcile_is_not_cleared(box, monkeypatch):
+    from reflect_kb import outbox
+    from reflect_kb.plugin_scripts import plugin_module
+
+    box.enable()
+    box.init()
+    box.add("A note")
+    queue = plugin_module("sync_queue")
+    queue.record_refusal("env")
+    real = outbox._attempt
+    calls = []
+
+    def attempt_then_refuse(*args, **kw):
+        if not calls:
+            calls.append(1)
+            queue.record_refusal("project")                          # a new refusal lands mid run
+        return real(*args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "_attempt", attempt_then_refuse)
+        assert outbox.commit_existing(box.kb)["failed"] == 0
+    assert status_json(box)["refused"]["reason"] == "project"        # not cleared
+    assert box.sync("init", "--commit-existing").exit_code == 0
+    assert status_json(box)["refused"] is None
+
+
+def test_a_plugin_writer_checks_the_stored_policy_before_it_queues(box, monkeypatch):
+    box.enable()
+    box.init()
+    box.add("Soon retired")
+    note = box.note_for("Soon retired")
+    (box.state / "sync" / "policy.json").write_text("{}")             # damaged
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import note_lifecycle
+
+    assert note_lifecycle.tombstone(note, "retired") is True
+    report = status_json(box)
+    assert report["pending"] == 0 and report["refused"]["reason"] == "config"
+    assert not [c for c in box.git_calls() if c.startswith("reflect ")]   # no engine process was started
