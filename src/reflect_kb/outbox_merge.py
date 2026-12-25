@@ -24,8 +24,8 @@ import json
 import os
 import re
 import shlex
-import uuid
 import sys
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -419,12 +419,20 @@ def _gate_merged_tree(
         survivors = [str(e["path"]) for e in final if e.get("path")]
         if not any(outbound.classify(n) == "note" and (Path(repo) / n).is_file() for n in survivors):
             drop_record(path, "note_dropped")                  # no note, no record
+    # a note the other machine removed takes its sidecar with it (the sidecar is derived from the note)
+    for status, _mode, path in changes:
+        if status == "D" and path not in gone and outbound.classify(path) == "note":
+            sidecar = path[: -len(".md")] + outbound.SIDECAR_SUFFIX
+            if sidecar not in changed_paths and git(repo, "ls-files", "-z", "--", sidecar).stdout.strip("\0"):
+                git(repo, "rm", "-q", "-f", "--", sidecar)
     return dropped
 
 
 def _idempotent_form(text: str) -> str:
-    """The text with every session hash masked: what a shared copy and the gate's output must agree on."""
-    return re.sub(r"(?im)^(\s*session_id:\s*).*$", r"\1X", re.sub(r"session:[0-9a-f]{12}", "session:X", text))
+    """The text with every session HASH masked (12 hex characters, as the gate writes it): what a shared copy
+    and the gate's output must agree on. A session id that is not that hash is a real difference."""
+    text = re.sub(r"session:[0-9a-f]{12}\b", "session:X", text)
+    return re.sub(r"(?im)^(\s*session_id:\s*)['\"]?[0-9a-f]{12}['\"]?\s*$", r"\1X", text)
 
 
 def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: Any) -> str | None:

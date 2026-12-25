@@ -164,6 +164,8 @@ def _update_state(**add: int) -> None:
         state[key] = int(state.get(key, 0)) + n
     if "commits" in add:
         state["last_commit"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    if "syncs" in add:
+        state["last_sync"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     _write_state(path, json.dumps(state))
 
 
@@ -231,6 +233,16 @@ def git(
     sub = next((a for a in args if not a.startswith("-")), "")
     if sub not in ALLOWED_GIT:
         raise OutboxError(f"git {sub or '(none)'} is not allowed in the outbox")
+    return _run_git(repo, args, check=check, env=env)
+
+
+def _run_git(
+    repo: Path, args: tuple[str, ...], *, check: bool = True, env: dict[str, str] | None = None,
+    extra: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Run git with the outbox's fixed configuration. Callers choose the subcommand: git() only allows the
+    local ones, outbox_sync._transfer is the one place that runs fetch and push, and only on a local path."""
+    sub = next((a for a in args if not a.startswith("-")), "")
     binary = shutil.which("git")
     if binary is None:
         raise OutboxError("git is not installed")
@@ -239,7 +251,7 @@ def git(
            "-c", f"core.attributesFile={os.devnull}", "-c", "commit.gpgsign=false",
            "-c", "core.symlinks=false",                 # git never makes a link in the outbox: a link becomes a plain file
            "-c", "user.name=reflect-sync", "-c", "user.email=reflect-sync@localhost",
-           "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *args]
+           "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *extra, *args]
     try:
         raw = subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S,
                              check=False, env={**_git_env(), **(env or {})})
@@ -784,4 +796,10 @@ def status() -> dict[str, Any]:
         "stale_locks_cleared": int(state.get("stale_locks_cleared", 0)),
         "commits": int(state.get("commits", 0)),
         "last_commit": state.get("last_commit"),
+        "sync": {
+            "syncs": int(state.get("syncs", 0)), "conflicts": int(state.get("conflicts", 0)),
+            "false_conflicts": int(state.get("false_conflicts", 0)), "kept_edit": int(state.get("kept_edit", 0)),
+            "dropped": int(state.get("dropped", 0)), "last_sync": state.get("last_sync"),
+            "hub": bool(_queue().read_config().get("hub")),
+        },
     }
