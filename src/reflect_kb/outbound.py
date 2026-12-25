@@ -69,6 +69,10 @@ class OutboundConfigError(ValueError):
     """The sync config cannot be read or is malformed; the gate refuses to run."""
 
 
+class ProjectSyncSettings(OutboundConfigError):
+    """./.reflect.toml sets a sync.* key: sync commands refuse rather than guess which folder's rules apply."""
+
+
 # ---------------------------------------------------------------------------
 # What is never shared
 # ---------------------------------------------------------------------------
@@ -209,11 +213,12 @@ def _bad_exclusion(name: str) -> str | None:
     return None
 
 
-def load_policy(project_dir: Path | str | None = None) -> Policy:
+def load_policy(*, user_only: bool = False) -> Policy:
     """Read the sync policy from every reflect.toml layer plus the environment.
 
-    project_dir names the folder whose ./.reflect.toml is the project layer (default: the working
-    folder); the outbox retry uses it to re-apply the exclusions of the folder a write ran in.
+    user_only is what every commit path uses (commit on write, retries, --commit-existing): the
+    policy then comes from the user-level layers and the environment only, the same for every
+    writer, and a ./.reflect.toml that sets any sync.* key raises ProjectSyncSettings.
 
     Exclusions are the union of all layers (a layer can only add). The opt-out
     sync.allow_without_gitleaks is read from user-level layers only: a
@@ -224,11 +229,16 @@ def load_policy(project_dir: Path | str | None = None) -> Policy:
     """
     cfg = _plugin_module("reflect_config")
     try:
-        lists = cfg.layer_values("sync", "exclude_projects", project_dir=project_dir)
-        flags = cfg.layer_values("sync", "allow_without_gitleaks", project_dir=project_dir)
+        if user_only and cfg.project_sync_settings():
+            raise ProjectSyncSettings(cfg.PROJECT_SYNC_REFUSAL)
+        lists = cfg.layer_values("sync", "exclude_projects")
+        flags = cfg.layer_values("sync", "allow_without_gitleaks")
     except cfg.ConfigError as exc:
         # the file path can hold a project name (a folder under the project layer): name the layer instead
         raise OutboundConfigError(f"sync config, {exc.label}: {exc.reason}") from exc
+    if user_only:
+        lists = [(level, v) for level, v in lists if level != "project"]
+        flags = [(level, v) for level, v in flags if level != "project"]
     values = [(f"sync.exclude_projects ({level} layer)", v) for level, v in lists]
     env = cfg.getenv("REFLECT_SYNC_EXCLUDE_PROJECTS")
     if env:
@@ -786,6 +796,12 @@ class Decision:
 
 def _held(kind: str, *reasons: str, **flags: bool) -> Decision:
     return Decision(False, list(reasons), "", kind, **flags)
+
+
+def read_capped(path: Path) -> tuple[str | None, str | None]:
+    """(text, None) or (None, hold reason): the gate's own bounded read, for callers that must not
+    open a file the gate would refuse (a pipe, a link, an oversized file)."""
+    return _read(path)
 
 
 def _read(path: Path) -> tuple[str | None, str | None]:

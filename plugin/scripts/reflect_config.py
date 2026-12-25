@@ -99,7 +99,7 @@ def _load_toml_strict(path: Path, *, required: bool = False, label: str = "confi
         raise fail(f"is not valid TOML {where.group(0)}" if where else "is not valid TOML", exc) from exc
 
 
-def layer_files(project_dir: Path | str | None = None) -> list[tuple[str, Path, bool]]:
+def layer_files() -> list[tuple[str, Path, bool]]:
     """(level, path, required) for every file layer, lowest priority first.
 
     Levels: "default" (the plugin file), "user" (the files named by
@@ -111,11 +111,13 @@ def layer_files(project_dir: Path | str | None = None) -> list[tuple[str, Path, 
     explicit_path = Path(explicit).expanduser() if explicit else None
     layers: list[tuple[str, Path, bool]] = [("default", _plugin_default_path(), False)]
     layers += [("user", p, p == explicit_path) for p in reversed(user_layer_paths())]
-    layers.append(("project", _project_override_path(project_dir), False))
+    project = _project_override_path()
+    if project is not None:
+        layers.append(("project", project, False))
     return layers
 
 
-def layer_values(*keys: str, project_dir: Path | str | None = None) -> list[tuple[str, Any]]:
+def layer_values(*keys: str) -> list[tuple[str, Any]]:
     """(level, value) of a key path in each file layer, lowest priority first.
 
     Layers without the key are skipped. Unlike load_config, a layer that cannot
@@ -124,7 +126,7 @@ def layer_values(*keys: str, project_dir: Path | str | None = None) -> list[tupl
     back to defaults.
     """
     found: list[tuple[str, Any]] = []
-    for level, path, required in layer_files(project_dir):
+    for level, path, required in layer_files():
         label = "REFLECT_CONFIG" if required else f"{level} layer"
         node: Any = _load_toml_strict(path, required=required, label=label)
         for depth, key in enumerate(keys):
@@ -166,8 +168,12 @@ def user_layer_paths() -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
-def _project_override_path(project_dir: Path | str | None = None) -> Path:
-    return (Path(project_dir) if project_dir else Path.cwd()) / ".reflect.toml"
+def _project_override_path() -> Path | None:
+    """./.reflect.toml, or None when the working folder no longer exists (there is no such file then)."""
+    try:
+        return Path.cwd() / ".reflect.toml"
+    except OSError:
+        return None
 
 
 def sync_enabled() -> bool:
@@ -185,6 +191,23 @@ def sync_enabled() -> bool:
         return on
     except Exception:  # noqa: BLE001
         return False
+
+
+PROJECT_SYNC_REFUSAL = "project-level sync settings are not used; put them in the user config"
+
+
+def project_sync_settings() -> bool:
+    """Does ./.reflect.toml set any sync.* key? Then sync commands refuse: a setting that depends on
+    the folder a write ran from would let the same note be shared or held by chance. A project file
+    that cannot be read counts as yes (fail closed); no working folder means no such file."""
+    project = _project_override_path()
+    if project is None:
+        return False
+    try:
+        table = _load_toml_strict(project, required=False, label="project layer")
+    except Exception:  # noqa: BLE001
+        return True
+    return isinstance(table, dict) and "sync" in table and (not isinstance(table["sync"], dict) or bool(table["sync"]))
 
 
 def split_exclude_names(raw: str) -> list[str]:
@@ -390,7 +413,9 @@ def load_config(*, force_reload: bool = False) -> dict[str, Any]:
     cfg = _deep_merge(cfg, _load_toml(_plugin_default_path()))
     for user_path in reversed(user_layer_paths()):
         cfg = _deep_merge(cfg, _load_toml(user_path))
-    cfg = _deep_merge(cfg, _load_toml(_project_override_path()))
+    project = _project_override_path()
+    if project is not None:
+        cfg = _deep_merge(cfg, _load_toml(project))
     cfg = _apply_env_overrides(cfg)
 
     _CONFIG_CACHE = cfg
