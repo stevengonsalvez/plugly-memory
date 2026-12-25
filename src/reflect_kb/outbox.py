@@ -332,6 +332,7 @@ def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any) -> Ou
     rel_note = _rel(kb, note)
     sidecar = _sidecar_of(note)
     rel_side = _rel(kb, sidecar)
+    existed = os.path.lexists(note)
     digest = _digest(note)
     d_note = outbound.gate(note, kb, policy=policy, scan=scan)
     if sidecar.is_file():
@@ -362,8 +363,8 @@ def _commit_note(repo: Path, kb: Path, note: Path, policy: Any, scan: Any) -> Ou
             git(repo, "commit", "-q", "-m", f"sync: {verb} {first}", "--", *rels)
             _update_state(commits=1)
             committed = True
-    gone = not os.path.lexists(note)               # a deleted note leaves no held or synced record behind
-    _record_held(rel_note, d_note, gone)
+    gone = not existed                             # gone before the gate: its removal is done, no record stays
+    _record_held(rel_note, d_note, gone)           # (deleted meanwhile: the record stays so status sees the lag)
     _record_synced(rel_note, None if gone else digest)
     return Outcome(committed, d_note.reasons)
 
@@ -411,6 +412,23 @@ def _attempt(repo: Path, kb: Path, note: Path, policy: Any, scan: Any, *, requeu
     return outcome
 
 
+_last_refusal = ""
+
+
+def _refuse(kind: str) -> str:
+    """Record that a write was not committed and why; the caller says so once."""
+    global _last_refusal
+    _last_refusal = kind
+    with contextlib.suppress(Exception):
+        _queue().record_refusal(kind)
+    return "refused"
+
+
+def refusal_notice() -> str:
+    """The sentence a writer prints (once) after commit_on_write returned "refused"."""
+    return _queue().notice(_last_refusal or "config")
+
+
 def commit_on_write(kb: Path, note: Path, *, policy: Any = None, scan: Any = None) -> str:
     """Gate a note that was just written and commit its shared copy. Never raises.
 
@@ -430,13 +448,14 @@ def commit_on_write(kb: Path, note: Path, *, policy: Any = None, scan: Any = Non
             _rel(kb, note)
         except ValueError:
             return "outside"
-        ours = True
         try:
             if policy is None:
                 policy = outbound.load_policy(user_only=True)
-        except outbound.ProjectSyncSettings:
-            ours = False
-            return "refused"                           # fail closed, and queue nothing new
+        except outbound.SyncSettingsRefused as exc:
+            return _refuse(exc.kind)                   # fail closed, and queue nothing new
+        except (outbound.OutboundConfigError, ImportError):
+            return _refuse("config")                   # a broken config leaves no marker either
+        ours = True
         with _locked(repo):
             outcome = _attempt(repo, kb, note, policy, scan)
             if outcome is None:
@@ -510,6 +529,15 @@ def commit_existing(kb: Path, *, policy: Any = None, scan: Any = None) -> dict[s
                     failed += 1
                 else:
                     removed += outcome.committed
+            held_rec = _read_json(sync_dir() / "held.json", {})
+            synced_rec = _read_json(sync_dir() / "synced.json", {})
+            for rel in sorted((set(held_rec) | set(synced_rec)) - seen):   # records of notes that are gone
+                if not os.path.lexists(kb / rel):
+                    _record_held(rel, outbound.Decision(False), True)
+                    _record_synced(rel, None)
+            if not failed:
+                with contextlib.suppress(Exception):
+                    _queue().clear_refusal()           # a full reconcile under a valid policy catches up
     return {"notes": len(notes), "committed": committed, "held_notes": held_notes, "removed": removed,
             "held_by_reason": dict(sorted(held.items())), "failed": failed + unreadable}
 
@@ -560,6 +588,7 @@ def status() -> dict[str, Any]:
         "initialised": repo is not None,
         "shared": {"notes": _count(docs, ".md"), "sidecars": _count(docs, outbound.SIDECAR_SUFFIX)},
         "held": {"total": len(held), "by_reason": dict(sorted(by_reason.items()))},
+        "refused": _queue().read_refusal(),
         "pending": len(queued),
         "queue_corrupt": sum(1 for note in queued if note is None),
         "stale": _stale(bound_kb()) if repo else None,

@@ -779,7 +779,8 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool, por
         except Exception as e:
             console.print(f"[yellow]Warning: Auto-extraction failed: {e}[/yellow]")
 
-    outbox.commit_on_write(repo, dest)     # never raises; a no-op unless sync.enabled
+    if outbox.commit_on_write(repo, dest) == "refused":     # never raises; a no-op unless sync.enabled
+        click.echo(outbox.refusal_notice(), err=True)
 
     # Insert into graph. The reindex lock keeps a concurrent reindex's final
     # swap from replacing the cache under us and dropping this doc; if a

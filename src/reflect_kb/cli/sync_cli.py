@@ -42,9 +42,8 @@ def sync_check(kb: Path | None, as_json: bool):
         policy = outbound.load_policy()
         for warning in policy.warnings:
             click.echo(f"warning: {warning}", err=True)
-        cfg = plugin_module("reflect_config")
-        if cfg.project_sync_settings():     # the report still holds more for it; the commit paths refuse
-            click.echo(f"warning: {cfg.PROJECT_SYNC_REFUSAL}", err=True)
+        if refusal := plugin_module("reflect_config").sync_refusal():   # the report holds more for it; commits refuse
+            click.echo(f"warning: {refusal[1]}", err=True)
         report = outbound.scan_kb(root, policy=policy)
     except outbound.OutboundConfigError as exc:
         click.echo(f"sync config error, nothing would be shared: {exc}", err=True)
@@ -76,10 +75,10 @@ def sync_check(kb: Path | None, as_json: bool):
 
 
 def _project_sync_refused() -> bool:
-    """True (after saying why) when ./.reflect.toml sets a sync.* key: commit paths refuse then."""
-    cfg = plugin_module("reflect_config")
-    if cfg.project_sync_settings():
-        click.echo(cfg.PROJECT_SYNC_REFUSAL, err=True)
+    """True (after saying why) when a per-folder or per-process sync setting exists: commit paths refuse then."""
+    refusal = plugin_module("reflect_config").sync_refusal()
+    if refusal is not None:
+        click.echo(refusal[1], err=True)
         return True
     return False
 
@@ -157,6 +156,9 @@ def sync_status(as_json: bool):
     click.echo(f"held back: {report['held']['total']} notes")
     for reason, n in report["held"]["by_reason"].items():
         click.echo(f"  held: {reason}: {n}")
+    if report["refused"]:
+        click.echo(f"refused: {report['refused']['count']} writes not committed ({report['refused']['reason']} setting); "
+                   "fix the setting, then run sync init --commit-existing")
     click.echo(f"pending: {report['pending']}" + (f" ({report['queue_corrupt']} unreadable)" if report["queue_corrupt"] else ""))
     if report["stale"]:
         click.echo(f"stale: {report['stale']} notes changed since they were last committed "
