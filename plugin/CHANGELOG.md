@@ -13,6 +13,8 @@ versioning.
   between `~/.reflect/reflect.toml` and `./.reflect.toml`. The engine loader
   already did; both now take the paths from `user_layer_paths()`.
 
+## [6.1.0] - 2026-12-23
+
 ### Model daemon CPU
 
 The daemon caches embeddings per text (bounded LRU + TTL), caps torch and

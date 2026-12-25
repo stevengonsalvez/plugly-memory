@@ -211,11 +211,13 @@ def _inside(docs_dir: Path, path: Path) -> bool:
 
 
 def _find_uid(docs_dir: Path, uid: str) -> Optional[Path]:
-    """The note carrying exactly this uid. A note that cannot be read could be it: TombstoneWriteError."""
-    for path, text in _notes(docs_dir, strict=True):
-        if uid in text and _keys_of(path, text).get("uid") == uid:
-            return path
-    return None
+    """The one note carrying exactly this uid (None when none; several is UnresolvedNote). A note that
+    cannot be read could be it: TombstoneWriteError."""
+    found = [path for path, text in _notes(docs_dir, strict=True)
+             if uid in text and _keys_of(path, text).get("uid") == uid]
+    if len(found) > 1:
+        raise UnresolvedNote("several notes carry this uid, so none is the one meant")
+    return found[0] if found else None
 
 
 def _carrying(docs_dir: Path, key: str) -> int:
@@ -252,6 +254,8 @@ def _note_for_row(row: sqlite3.Row, docs_dir: Path, bound_uid: str = "") -> Opti
                 raise UnresolvedNote("several notes carry this id, so none is the one meant")
             if bound_uid and uid != bound_uid:
                 raise UnresolvedNote(f"{artifact.name} is not the note this retirement was made for")
+            if _find_uid(docs_dir, uid) is None:      # exactly one note may carry it (several raises)
+                raise UnresolvedNote(f"{artifact.name} is not found by its uid")
             return artifact.resolve()
     if okf_profile.is_uid(wanted):
         return _find_uid(docs_dir, wanted)

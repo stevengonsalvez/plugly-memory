@@ -119,9 +119,13 @@ def test_drainer_cascade_skip_is_free(tmp_path):
                     "trigger": "stop", "cwd": "/"}) + "\n"
     )
     import os
+    engine = tmp_path / "reflect"       # the drain checks the engine before it prepares an entry
+    engine.write_text('#!/bin/sh\n[ "$2" = "--help" ] && echo "  --porcelain"\nexit 0\n')
+    engine.chmod(0o755)
     env = dict(os.environ)
     env.update({
         "REFLECT_STATE_DIR": str(state),
+        "REFLECT_DRAIN_REFLECT_BIN": str(engine),
         # A skip never reaches claude, so a live run is safe here. (A dry run
         # deliberately leaves the queue and the cost ledger untouched.)
         "REFLECT_DRAIN_DRY_RUN": "0",

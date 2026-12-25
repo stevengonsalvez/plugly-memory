@@ -8,6 +8,7 @@ using nano-graphrag for vector + graph-based retrieval.
 
 import json
 import os
+import re
 import hashlib
 import shutil
 import subprocess
@@ -135,8 +136,34 @@ def _existing_keys(note: Path, how: str) -> dict[str, str]:
 
 def _refuse_ambiguous(what: str, matches: list[Path]) -> None:
     console.print(
-        f"[red]Error: {len(matches)} notes already carry this {what}; the add is refused, --force does not "
-        f"change that. Give the file the exact uid of the note to edit.[/red]")
+        f"[red]Error: {len(matches)} notes already carry this {what} ({', '.join(p.name for p in matches)}); "
+        f"the add is refused, --force does not change that. Give the file the exact uid of the note to "
+        f"edit.[/red]")
+    sys.exit(2)
+
+
+def _check_in_place_copies(docs_dir: Path, source: Path, uid: str) -> None:
+    """An in-place add leaves two notes with one uid when another file carries it (cp, a sync-conflict
+    copy, a template, a hard link: a replace gives the edited file a new inode, so a link is a separate
+    carrier too). The note is the file named `<slug>-<uid8>.md`: adding it passes, with a warning naming
+    the other carriers; adding any other carrier is refused, naming the note."""
+    here = source.resolve()
+    carriers = note_identity.find_by_uid(docs_dir, uid)
+    others = [p for p in carriers if p.resolve() != here]
+    if not others:
+        return
+    owners = [p for p in carriers if p.stem.endswith("-" + okf.uid8(uid))]
+    if len(owners) == 1 and owners[0].resolve() == here:
+        console.print(
+            f"[yellow]Warning: {', '.join(p.name for p in others)} also carry this uid: copies of "
+            f"{source.name}. Remove the uid line from each copy.[/yellow]")
+        return
+    names = ", ".join(p.name for p in carriers)
+    which = (f"{owners[0].name} is the note" if len(owners) == 1
+             else "the note is the one named <slug>-<uid8>.md")
+    console.print(
+        f"[red]Error: {names} carry the same uid, so {source.name} may be a copy; nothing was written. "
+        f"{which}: remove the uid line from the copy, then add again.[/red]")
     sys.exit(2)
 
 
@@ -168,11 +195,16 @@ def _resolve_note_target_unchecked(
     try:
         if source.resolve().parent == docs_dir.resolve():
             existing, how = source, "self"
+            if src_uid:      # an in-place add of a copy would leave two notes with one uid for good
+                _check_in_place_copies(docs_dir, source, src_uid)
     except OSError:
         pass
     if existing is None and src_uid:
-        existing = note_identity.find_by_uid(docs_dir, src_uid)
-        how = "uid" if existing is not None else ""
+        by_uid = note_identity.find_by_uid(docs_dir, src_uid)
+        if len(by_uid) > 1:
+            _refuse_ambiguous("uid", by_uid)
+        if by_uid:
+            existing, how = by_uid[0], "uid"
     if existing is None and note_id:
         by_id = note_identity.find_by_id(docs_dir, note_id)
         if len(by_id) > 1:
@@ -181,7 +213,7 @@ def _resolve_note_target_unchecked(
             existing, how = by_id[0], "id"
     if existing is None:
         legacy = docs_dir / f"{generate_document_id(frontmatter['title'], body)}.md"
-        if legacy.exists():
+        if note_identity.is_plain_note(legacy):     # a symlink is never a target
             existing, how = legacy, "name"
         else:
             same = note_identity.find_same_text(docs_dir, str(frontmatter["title"]), body)
@@ -210,13 +242,28 @@ def _write_note_under_lock(
     """
     uid, dest, how = _resolve_note_target(repo / DOCUMENTS_DIR, source, frontmatter, body)
     content = raw.decode("utf-8")
+    if how == "self" and note_identity.read_bytes(source) != raw:
+        # The source was read before the lock; an edit got in while this add waited. Storing the old
+        # snapshot would overwrite it.
+        console.print(f"[red]Error: {source.name} changed while this add waited for the notes lock; "
+                      f"nothing was written. Run the add again.[/red]")
+        sys.exit(2)
     _confirm_overwrite(dest, how, force)
 
     for _attempt in range(5):
+        # What the replacement is made from, taken for the target found NOW (a retry may find another):
+        # the file itself for an in-place edit, else the target's bytes. A target that cannot be read
+        # is never overwritten.
+        expect = _expected_bytes(dest, how, raw)
         stored = _stored_text(raw, source, dest, uid, how, frontmatter, restore)
         if how != "new":
             if stored is not raw or source.resolve() != dest.resolve():
-                note_identity.write_note(dest, stored)  # bytes: no newline translation, CRLF survives
+                try:
+                    # bytes: no newline translation, CRLF survives
+                    note_identity.write_note(dest, stored, expect=expect)
+                except note_identity.NoteChanged as exc:
+                    console.print(f"[red]Error: {exc}; nothing was written. Run the add again.[/red]")
+                    sys.exit(2)
                 if source.resolve() != dest.resolve():
                     shutil.copymode(source, dest)
             break
@@ -235,6 +282,18 @@ def _write_note_under_lock(
         content = stored.decode("utf-8")
 
     return content, dest, uid, how
+
+
+def _expected_bytes(dest: Path, how: str, raw: bytes) -> Optional[bytes]:
+    if how == "new":
+        return None
+    if how == "self":
+        return raw
+    current = note_identity.read_bytes(dest)
+    if current is None:
+        console.print(f"[red]Error: {dest.name} cannot be read, so it is not overwritten.[/red]")
+        sys.exit(2)
+    return current
 
 
 def _confirm_overwrite(dest: Path, how: str, force: bool) -> None:
@@ -294,7 +353,27 @@ def _stored_text(
         except (UnicodeDecodeError, ValueError) as e:
             console.print(f"[red]Error: {dest.name} is tombstoned and this edit cannot keep that: {e}[/red]")
             sys.exit(2)
+    # A note's uid is permanent: never store a uid line that is not the selected uid. A note that has no
+    # uid line and cannot take one is stored as it is, with the migrate-ids warning (no uid is reported).
+    if _stored_uid(stored) != uid:
+        if _has_uid_line(stored) or okf.is_uid(old.get("uid")):    # a uid that exists is never lost
+            console.print(f"[red]Error: this edit cannot keep the uid of {dest.name} ({uid}); "
+                          f"nothing was written. Fix the file's uid line by hand.[/red]")
+            sys.exit(2)
+        console.print(f"[yellow]Warning: {dest.name} has no uid and none could be written, run "
+                      f"'reflect migrate-ids'.[/yellow]")
     return stored
+
+
+def _stored_uid(stored: bytes) -> Optional[str]:
+    try:
+        return okf.read_keys(stored.decode("utf-8"), "uid").get("uid")
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _has_uid_line(stored: bytes) -> bool:
+    return re.search(rb"(?m)^uid[ \t]*:", stored.split(b"\n---", 1)[0]) is not None
 
 
 def iter_documents(errors: Optional[List[str]] = None):
@@ -618,7 +697,11 @@ def embed(query: str):
     "--restore", is_flag=True, default=False,
     help="Let this file's status/superseded_by replace a retired or superseded note's tombstone.",
 )
-def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
+@click.option(
+    "--porcelain", is_flag=True, default=False,
+    help="Also print one JSON line {\"uid\", \"path\"} on stdout for the stored note (for scripts).",
+)
+def add(file_path: str, entities: Optional[str], force: bool, restore: bool, porcelain: bool = False):
     """Add a learning document to the knowledge base.
 
     The document should have YAML frontmatter with at least:
@@ -656,6 +739,11 @@ def add(file_path: str, entities: Optional[str], force: bool, restore: bool):
         content, dest, uid, how = _write_note_under_lock(repo, source, raw, frontmatter, body, force, restore)
     finally:
         note_identity.release_kb_write_lock(lock)
+    if porcelain:     # machine-readable, on stdout: the human report (stderr) wraps and colours
+        if _stored_uid(content.encode("utf-8")) == uid:     # only a uid the stored note carries
+            click.echo(json.dumps({"uid": uid, "path": str(dest)}), nl=True)
+        else:
+            console.print("[yellow]Warning: --porcelain reports nothing: the stored note has no such uid.[/yellow]")
 
     # Load or auto-generate entity sidecar
     entities_formatted = None

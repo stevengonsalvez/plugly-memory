@@ -161,13 +161,16 @@ def is_tombstoned(keys: dict[str, str]) -> bool:
     return okf.is_tombstone(keys.get("status"), keys.get("superseded_by"))
 
 
-def find_by_uid(docs_dir: Path, uid: str) -> Path | None:
-    """The note carrying exactly this `uid`; None when there is none. NoteUnreadable when a note that
-    mentions it cannot be read with certainty."""
-    for path, text in iter_notes(docs_dir):
-        if _keys_if_mentions(path, text, uid).get("uid") == uid:
-            return path
-    return None
+def find_by_uid(docs_dir: Path, uid: str) -> list[Path]:
+    """Every note carrying exactly this `uid` (one, unless a note was copied: the caller refuses then).
+    NoteUnreadable when a note that mentions it cannot be read with certainty."""
+    return [path for path, text in iter_notes(docs_dir)
+            if _keys_if_mentions(path, text, uid).get("uid") == uid]
+
+
+def is_plain_note(path: Path) -> bool:
+    """A regular file that is not a symlink: the only thing a note write may replace."""
+    return path.is_file() and not path.is_symlink()
 
 
 def find_by_id(docs_dir: Path, note_id: str) -> list[Path]:

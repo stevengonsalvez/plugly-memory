@@ -182,6 +182,8 @@ CASCADE_ENABLED="${REFLECT_DRAIN_CASCADE:-1}"   # W4: gate+slice before /reflect
 # is fixed at (baseline + slice), so it cannot grow into that wall at all.
 # Set REFLECT_DRAIN_WRITER=agentic to opt back into the legacy loop.
 DRAIN_WRITER="${REFLECT_DRAIN_WRITER:-extract}"
+RUN_FAULT="an unresolved plugin command"                # why the run stopped, for the abort line
+ENGINE_CHECKED=0                                   # set once the engine check passed in this run
 DRAIN_CWD="${REFLECT_DRAIN_CWD:-$HOME}"          # W5: neutral cwd for claude -p
 INVALID_THRESHOLD="${REFLECT_DRAIN_INVALID_THRESHOLD:-3}"  # M2: writer-drift breaker
 QUOTA_GATE_ENABLED="${REFLECT_QUOTA_GATE:-1}"    # M3: subscription-quota gate
@@ -648,6 +650,25 @@ process_entry() {
     # skill_refresh entries (R13) bypass it: a SKILL.md is not a transcript and
     # the gate would always skip it as no-signal.
     local reflect_target="$transcript" slice_path=""
+    # Once per run, before `prepare` records chunk hashes and before any slice exists: an install that cannot
+    # be drained into (engine older than the plugin, engine and drain on different KB folders, no engine)
+    # must leave the transcript replayable, and a replay is dropped as an already-seen chunk once prepared.
+    if [[ "$DRAIN_WRITER" == "extract" && "$trigger" != "skill_refresh" \
+          && "$DRY_RUN" != "1" && "$ENGINE_CHECKED" != "1" && -f "$EXTRACT_SCRIPT" ]]; then
+        local check_msg check_rc
+        check_msg=$(cd "$DRAIN_CWD" && _to 60 python3 "$EXTRACT_SCRIPT" --check --reflect-bin "$REFLECT_BIN" 2>>"$LOG_FILE")
+        check_rc=$?
+        if [[ "$check_rc" -ne 0 ]]; then
+            check_msg=$(printf '%s' "$check_msg" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("error",""))' 2>/dev/null || echo "")
+            RUN_FAULT="${check_msg:-the engine check failed (rc=$check_rc)}"
+            log "    INSTALL FAULT: ${RUN_FAULT}; nothing sliced, drained or written; queue left intact"
+            # rc 4 is a probe timeout: transient, so only logged; every other failure is raised (a lasting one
+            # such as a bad REFLECT_DRAIN_CWD would otherwise stop every run with only a log line)
+            [[ "$check_rc" -ne 4 ]] && emit_error error drain_install_fault "${RUN_FAULT}" "$transcript"
+            return 3
+        fi
+        ENGINE_CHECKED=1
+    fi
     if [[ "$CASCADE_ENABLED" == "1" && -f "$CASCADE_SCRIPT" && "$trigger" != "skill_refresh" ]]; then
         local prep_json prep_action prep_reason prep_slice
         # prepare exits 0=reflect / 1=skip but ALWAYS prints valid JSON to
@@ -779,6 +800,9 @@ When done, summarize what you captured. Do NOT touch the queue file — the drai
     # stderr goes to a temp capture first (M3: the quota store scans it for
     # 429/529 markers) and is then appended to the drain log as before.
     stderr_tmp=$(mktemp)
+    local install_fault=0 install_fault_msg=""
+    local -a extract_checked_flag=()
+    [[ "$ENGINE_CHECKED" == "1" ]] && extract_checked_flag=(--engine-checked)
 
     # W7: single-shot extraction path. Runs one tool-free claude -p call
     # (inside drain_extract.py) and reshapes its summary into the SAME envelope
@@ -802,9 +826,16 @@ When done, summarize what you captured. Do NOT touch the queue file — the drai
             --timeout "$extract_model_timeout" \
             --claude-bin "$CLAUDE_BIN" \
             --reflect-bin "$REFLECT_BIN" \
+            ${extract_checked_flag[@]+"${extract_checked_flag[@]}"} \
             2>"$stderr_tmp")
         exit_code=$?
         cat "$stderr_tmp" >> "$LOG_FILE" 2>/dev/null || true
+        # An engine that cannot be drained into (see the pre-loop check) is an install-level fault (rc 3 below).
+        if printf '%s' "$extract_json" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("install_fault") else 1)' 2>/dev/null; then
+            install_fault=1
+            install_fault_msg=$(printf '%s' "$extract_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("error",""))' 2>/dev/null)
+            RUN_FAULT="$install_fault_msg"
+        fi
         # Reshape drain_extract's summary into the agentic envelope
         # (is_error/result/num_turns/usage/total_cost/rate_limit_info). is_error
         # keys on drain_extract's retryable_failure signal, NOT the capture
@@ -849,6 +880,16 @@ print(json.dumps({
 
     # Slice is consumed — remove it regardless of how the run turns out.
     [[ -n "$slice_path" ]] && rm -f "$slice_path"
+
+    # The engine cannot be drained into (the pre-loop check normally catches this first): no model call was
+    # made and nothing was written. Like an unresolved plugin command this is not the transcript's fault, so
+    # no retry is charged and the run stops with the queue intact.
+    if [[ "$install_fault" == "1" ]]; then
+        log "    INSTALL FAULT: ${install_fault_msg}"
+        emit_error error drain_install_fault "${install_fault_msg}" "$transcript"
+        record_cost_event 1 "$transcript" "fail_install_fault" 0 0 0 "" 0 0 0 0 ""
+        return 3
+    fi
 
     # We expect a JSON object on stdout regardless of exit code (claude -p
     # writes the result envelope even on max_turns / errors).
@@ -1163,7 +1204,7 @@ main() {
                 # against until the install is repaired). Same shape as the
                 # quota-gate defer above.
                 fail=$((fail + 1))
-                log "aborting run: unresolved plugin command is an install-level fault, not a transcript fault; queue left intact for replay once the install is fixed"
+                log "aborting run: install-level fault, not a transcript fault (${RUN_FAULT}); queue left intact for replay once the install is fixed"
                 break
                 ;;
             *)
