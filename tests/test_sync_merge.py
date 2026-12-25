@@ -800,3 +800,135 @@ def test_a_cleanup_that_raises_still_marks_the_outbox_stuck(machines, monkeypatc
     assert not result.ok and result.reason == "cleanup"
     assert outbox_merge.stuck(repo) is True and (repo / ".git" / "MERGE_HEAD").exists()
     assert machines.pull("b", "a").ok and outbox_merge.stuck(repo) is False
+
+
+# ================================================================ round 6
+
+
+def test_a_note_with_a_private_span_is_not_taken_and_the_text_is_not_rewritten(machines):
+    machines.write("a", "documents/p.md", note({"uid": "P" * 26, "tag": "x"}, "open\n<private>hidden words</private>\nend\n"))
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped_by_reason == {"private_span": 1}
+    assert "documents/p.md" not in machines.tracked("b")
+    assert "hidden words" not in run(machines.repos["b"], "log", "-p", "--first-parent", "-m", check=False)
+
+
+def test_a_shared_note_with_a_session_id_is_taken_unchanged(machines):
+    shared = outbound.gate(
+        _write_tmp_note(machines.tmp, note({"uid": "S" * 26, "session_id": "sess-123", "source_path": "/home/x/p/a.py"})),
+        machines.tmp / "kbtmp", policy=POLICY, scan=no_scan, home=Path("/home/x")).text
+    machines.write("a", "documents/s.md", shared)
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped == 0
+    assert machines.text("b", "documents/s.md") == shared            # the gate re-hashes a session id: that alone is not a rewrite
+
+
+def _write_tmp_note(tmp: Path, text: str) -> Path:
+    path = tmp / "kbtmp" / "documents" / "n.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def test_a_nested_mapping_written_in_another_order_gives_the_same_text_on_both_machines():
+    a = note({"meta": {"x": 1, "y": 2}, "updated": "2026-02-01T00:00:00Z"})
+    b = note({"meta": {"y": 2, "x": 1}, "updated": "2026-03-01T00:00:00Z"})
+    assert sync_merge.merge_note(BASE, a, b, "documents/n.md").text == sync_merge.merge_note(BASE, b, a, "documents/n.md").text
+
+
+def test_a_losing_edit_is_not_lost_when_the_record_grows_past_the_size_cap(machines):
+    big = "z" * (outbound.MAX_NOTE_BYTES * 6 // 10)
+    for i, (oa, ob) in enumerate((("A1", "B1"), ("A2", "B2"))):
+        ch = "zq"[i]
+        machines.write("b", "documents/n.md", note({"tag": ob, "updated": f"2026-02-0{i*2+1}T00:00:00Z"},
+                                                   "mine %d " % i + big.replace("z", ch) + "\n"))
+        machines.write("a", "documents/n.md", note({"tag": oa, "updated": f"2026-02-0{i*2+2}T00:00:00Z"}, "theirs %d\n" % i))
+        mine = machines.text("b", "documents/n.md")
+        result = machines.pull("b", "a")
+        assert result.ok
+        rec = machines.repos["b"] / f"conflicts/{UID}.yaml"
+        kept = rec.exists() and ("mine %d " % i) in rec.read_text()
+        assert kept or machines.text("b", "documents/n.md") == mine, f"edit {i} is lost"
+        machines.pull("a", "b")
+
+
+def test_a_dropped_record_puts_back_the_notes_it_was_written_for_whatever_the_reason(machines, monkeypatch):
+    conflicting_notes(machines)
+    mine = machines.text("b", "documents/n.md")
+    real = outbound.read_capped
+
+    def unreadable_records(path):
+        return (None, "unreadable") if "conflicts" in str(path) else real(path)
+
+    monkeypatch.setattr(outbound, "read_capped", unreadable_records)
+    result = machines.pull("b", "a")
+    assert result.ok and machines.text("b", "documents/n.md") == mine and not record_exists(machines, "b")
+
+
+def test_a_record_that_cannot_be_read_back_is_not_treated_as_empty_when_extended(machines, monkeypatch):
+    conflicting_notes(machines)
+    assert machines.pull("b", "a").conflicts == 1
+    kept = machines.text("b", f"conflicts/{UID}.yaml")
+    machines.write("a", "documents/n.md", note({"tag": "from-a2", "updated": "2026-04-01T00:00:00Z"}))
+    machines.write("b", "documents/n.md", note({"tag": "from-b2", "updated": "2026-05-01T00:00:00Z"}))
+    mine = machines.text("b", "documents/n.md")
+    real = outbound.read_capped
+    calls = []
+
+    def first_read_fails(p):                                          # the read that extends the record: too large
+        if str(p).endswith(f"{UID}.yaml") and not calls:
+            calls.append(1)
+            return None, "too_large"
+        return real(p)
+
+    monkeypatch.setattr(outbound, "read_capped", first_read_fails)
+    result = machines.pull("b", "a")
+    assert result.ok
+    assert machines.text("b", f"conflicts/{UID}.yaml") == kept       # the old record is untouched, not rewritten from nothing
+    assert machines.text("b", "documents/n.md") == mine              # and the edit it could not record stays put
+
+
+def test_an_earlier_record_that_cannot_be_read_ends_the_merge_as_an_error(machines, monkeypatch):
+    conflicting_notes(machines)
+    assert machines.pull("b", "a").conflicts == 1
+    machines.write("a", f"conflicts/{UID}.yaml", rec(["documents/n.md"], "more"), force=True)
+    before = run(machines.repos["b"], "rev-parse", "HEAD")
+    real = outbox_merge.git
+
+    def failing(repo, *args, **kw):
+        if args[:1] == ("cat-file",):
+            return subprocess.CompletedProcess(args, 128, "", "fatal")      # git could not read the blob
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_merge, "git", failing)
+        result = machines.pull("b", "a")
+    assert not result.ok and result.reason == "error"
+    assert run(machines.repos["b"], "rev-parse", "HEAD") == before and clean(machines.repos["b"])
+
+
+def test_a_record_written_before_a_failed_add_is_removed_by_the_cleanup(machines, monkeypatch):
+    conflicting_notes(machines)
+    real = outbox_merge.git
+
+    def add_fails(repo, *args, **kw):
+        if args[:1] == ("add",) and any(str(a).startswith("conflicts/") for a in args):
+            raise outbox.OutboxError("git add failed")
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_merge, "git", add_fails)
+        result = machines.pull("b", "a")
+    assert not result.ok and result.reason == "error"
+    assert not (machines.repos["b"] / f"conflicts/{UID}.yaml").exists()     # nothing untracked is left behind
+    assert clean(machines.repos["b"])
+    again = machines.pull("b", "a")
+    assert again.ok and again.conflicts == 1
+
+
+def test_a_note_the_gate_would_rewrite_is_not_taken_as_it_arrived(machines):
+    home = Path.home()
+    machines.write("a", "documents/r.md", note({"uid": "R" * 26, "project": "app", "source_path": f"{home}/work/app/x.py"}))
+    result = machines.pull("b", "a")
+    assert result.ok and result.dropped_by_reason == {"rewritten": 1}
+    assert "documents/r.md" not in machines.tracked("b")
