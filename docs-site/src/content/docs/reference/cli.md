@@ -17,7 +17,7 @@ There is exactly one console script, `plugly-memory` (`plugly-memory = "reflect_
 
 | Group | Commands | Needs `[graph]` extra |
 |---|---|---|
-| [Write](#write-commands) | `init`, `add`, `generate-sidecars`, `reindex` | `reindex` only |
+| [Write](#write-commands) | `init`, `add`, `generate-sidecars`, `reindex`, `migrate-ids` | `reindex` only |
 | [Read](#read-commands) | `search`, `stats`, `critical-patterns` | `search` only |
 | [Recall helpers](#recall-helpers) | `rerank`, `embed` | `embed` (hard), `rerank` (degrades) |
 | [Observe](#observe-commands) | `metrics stats`, `errors count/ack/append`, `timeline` | no |
@@ -65,7 +65,7 @@ Create the KB layout and a git repo at the KB root.
 plugly-memory init
 ```
 
-Creates `documents/` and `nano_graphrag_cache/`. If the root is not already a git repo it runs `git init`, writes a `.gitignore` (`.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`) if missing, and makes an initial commit. Idempotent. No flags. Default root is `~/.learnings` (older docs said `~/.claude/global-learnings`; that is wrong for 0.3.0).
+Creates `documents/` and `nano_graphrag_cache/`. If the root is not already a git repo it runs `git init`, writes a `.gitignore` (`.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`, `.notes-write.lock`) if missing, and makes an initial commit. Idempotent. No flags. Default root is `~/.learnings` (older docs said `~/.claude/global-learnings`; that is wrong for 0.3.0).
 
 ### `plugly-memory add FILE_PATH`
 
@@ -74,7 +74,9 @@ Add one note. The file needs YAML frontmatter with at least `title`, `category`,
 | Flag | Default | Effect |
 |---|---|---|
 | `-e, --entities PATH` | none | Use this `.entities.yaml` sidecar instead of auto-extracting. Copied next to the note. |
-| `-f, --force` | off | Overwrite an existing note with the same generated id without prompting. |
+| `-f, --force` | off | Overwrite an existing note without prompting. |
+| `--restore` | off | Let this file's `status` / `superseded_by` replace a retired or superseded note's tombstone. Without it an edit never revives a note. |
+| `--porcelain` | off | Also print one JSON line `{"uid", "path"}` for the stored note on stdout, only when the stored note carries that uid. The human report goes to stderr and wraps and colours with the terminal, so scripts (the drain) read this line instead. |
 
 ```bash
 plugly-memory add ./my-solution.md
@@ -84,11 +86,27 @@ plugly-memory add --force ./my-solution.md      # required in scripts and CI
 
 Behaviour:
 
-- Destination is `documents/<slug>-<hash6>.md`. The id is `slug(title)[:50]` plus the first 6 hex chars of `sha256(title + "\n" + body)`. Same title and same body gives the same id (idempotent re-add); same title with a different body gives a different file.
-- If the id exists: with `--force` it overwrites; on a TTY it asks; with no TTY it exits **2** with an instruction to use `--force`.
+- A new note is written to `documents/<slug>-<uid8>.md` with a freshly minted `uid` in its frontmatter (`slug(title)[:50]`, `uid8` = last 8 chars of the ULID, lowercase). A `uid` already in the source is kept.
+- A note you edit where it lives (inside `documents/`) is just updated. A file from elsewhere updates an existing note only through that note's exact `uid`: with `--force` it proceeds; on a TTY it asks; with no TTY it exits **2**. A file with no uid that matches an existing note only by the old shared frontmatter `id`, the pre-`uid` name `<slug>-<hash6>.md` (`sha256(title + "\n" + body)`) or the same title and body is never a prompt: it exits **2** unless `--force` is given. When more than one note carries that `id` (or that text) the add exits **2** even with `--force`. A `superseded_by` link is never followed: a tombstone is only ever edited if it is the one note matched.
+- An edit keeps the tombstone (`status: superseded` / `retired`, `superseded_by`) whatever the source says; only `--restore` removes it. New notes are created exclusively, so a name that appeared meanwhile is never overwritten.
 - Without `--entities`, a heuristic sidecar (no LLM) is written when at least one entity is found.
 - Then it inserts into the graph (needs `[graph]`; failure is a warning and the note is still saved), then runs `qmd update` and `qmd embed` if a `qmd` binary is on `PATH` (30 s and 120 s timeouts).
 - Missing frontmatter or required fields: prints an error and exits **0** without writing.
+
+### `plugly-memory migrate-ids`
+
+One-time migration of an existing KB to stable ids. **Dry run unless `--apply`.**
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--kb DIR` | required | KB home, the directory that holds `documents/`. |
+| `--apply` / `--dry-run` | `--dry-run` | `--apply` writes; the dry run changes nothing. |
+| `--i-have-a-backup` | off | Required for the live KB (`~/.learnings`, `$GLOBAL_LEARNINGS_PATH`, or the hooks' `$REFLECT_LEARNINGS_DIR` parent), for a dry run too. Without it the command exits **2**. |
+| `--review-list FILE` | none | Also write the review list with titles and file names to `FILE`, a **new** file (mode 600, never inside a notes folder). The printed list has only `uid8/title-hash8`. |
+
+It adds a `uid` line to every note that has none and changes nothing else. A note whose keys cannot be read with certainty (a flow or block value, a duplicated `uid`, `id` or `status`) is left exactly as it is and counted under `skipped`: an existing uid is never replaced. Files that cannot be read at all, and symlinked notes, are left alone and have their own counts. A uid is shown in the printed list only once it is on disk. The report file (`--review-list`) is opened, exclusively, before the first change, so a report that cannot be made stops the run first. Close any editor that has notes open and take a backup (`plugly-memory export`) first: a note saved between the last read and the replace is left as it is, but a bad run cannot be undone. **No note is folded, superseded, retired, renamed or deleted**, so the file count is the same before and after. Live notes with the same frontmatter `id` and the same body after trimming (compared as written, no Unicode normalisation), the same `id` with another body, or the same normalised title in one `scope` and `project` are only **listed for you to decide**. Hook captures (`lrn-mini-*`, `lrn-perm-*`) are never listed.
+
+How a run is kept safe: it holds the KB write lock (`.notes-write.lock`, beside `documents/`) that `add` and the retire path also take: a second migration exits **2**, `add` waits up to 10 s and then exits **2** without writing, and a retire is kept and retried later. It re-reads each note right before writing and leaves it alone if it changed, and keeps each file's mtime. A run killed at any point is run again and ends right; a second run changes nothing. The report file is created exclusively, only after the run finished (it must not exist, may not be a symlink, and may not be inside a notes folder), so a refused run leaves none. The live-KB check also covers the folder the hooks use, read from the shell and from the `env` block of each Claude settings file on its own (a later file never hides an earlier one). Run `plugly-memory reindex --force` after applying: note text changed.
 
 ### `plugly-memory generate-sidecars`
 
@@ -279,7 +297,7 @@ Import fleet-lambda memory as quarantined learnings. Imported notes carry `quara
 | `--dry-run` | off | Parse and classify; write no files, ledger or index. |
 | `--no-reindex` | off | Skip the single post-import `reindex`. |
 
-Files read under `--root`: `patterns.jsonl`; `discoveries.jsonl` and `discoveries-archive.jsonl` (entries with `retracted: true` are skipped); `corrections.md` and `pending-corrections.jsonl`. Prints an `imported / deduped / skipped / errors` table to stderr, then (unless dry-run or `--no-reindex`, and only if something was imported) runs one `reindex`. Dedupe is by content hash through the ledger, so re-importing bumps an occurrence count instead of erroring. Exits 1 if `errors > 0`.
+Files read under `--root`: `patterns.jsonl`; `discoveries.jsonl` and `discoveries-archive.jsonl` (entries with `retracted: true` are skipped); `corrections.md` and `pending-corrections.jsonl`. Prints an `imported / deduped / skipped / errors` table to stderr, then (unless dry-run or `--no-reindex`, and only if something was imported) runs one `reindex`. Dedupe is by content hash through the ledger, so re-importing bumps an occurrence count instead of erroring; the count is read and recorded in the same notes lock as the rewrite, dot-named notes count like any other, and a note that cannot be read or keeps changing fails that document with the reason instead of getting a second note. Exits 1 if `errors > 0`.
 
 **`plugly-memory fleet status`** prints ledger counts: documents, occurrences, promotion candidates (entries seen at least 3 times), and the ledger path (`<state dir>/fleet-ledger.json`).
 

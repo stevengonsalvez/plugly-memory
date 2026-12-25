@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -256,6 +257,9 @@ def test_user_prompt_recall_captures_mini_learning_on_correction(tmp_path):
     files = list(learnings_dir.glob("lrn-mini-*-sess-cor*.md"))
     assert len(files) == 1
     body = files[0].read_text()
+    uid = re.search(r'^uid: "?([0-7][0-9A-HJKMNP-TV-Z]{25})"?$', body, re.M).group(1)
+    assert files[0].stem.endswith("-" + uid[-8:].lower())  # <slug>-<uid8>
+    assert "id: lrn-mini-" in body  # the legacy id key is kept
     assert "confidence: low" in body
     assert "Bash" in body
     assert "--insecure" in body  # the user's correction text appears
@@ -309,3 +313,60 @@ def test_user_prompt_recall_writes_dedupe_state_only_on_real_inject(tmp_path):
     _run(USER_PROMPT_HOOK, payload, tmp_path, extra_env={"PATH": ""})
     # No uv/recall subprocess → no hits → no state file written.
     assert not (tmp_path / "session-injected" / "sess-nohits.json").exists()
+
+
+# --- a new note is complete or absent (concertmaster round 2) ----------------
+
+
+def _load_user_prompt_hook():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("user_prompt_submit_recall_under_test", USER_PROMPT_HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_hook_note_is_never_visible_half_written_and_never_replaces_another(tmp_path, monkeypatch):
+    hook = _load_user_prompt_hook()
+    path = tmp_path / "lrn-mini-1-aaaaaaaa.md"
+
+    def dies_while_writing(fd):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "fsync", dies_while_writing)
+    with pytest.raises(KeyboardInterrupt):
+        hook._create_whole(path, "x" * 100_000)
+    monkeypatch.undo()
+    assert not path.exists() and list(tmp_path.iterdir()) == []
+
+    hook._create_whole(path, "whole")
+    assert path.read_text() == "whole"
+    with pytest.raises(FileExistsError):
+        hook._create_whole(path, "other")
+    assert path.read_text() == "whole" and [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_a_hook_note_follows_the_umask(tmp_path):
+    hook = _load_user_prompt_hook()
+    old = os.umask(0o022)
+    try:
+        path = tmp_path / "lrn-perm-1-aaaaaaaa.md"
+        hook._create_whole(path, "text")
+    finally:
+        os.umask(old)
+
+    assert path.stat().st_mode & 0o777 == 0o644
+
+
+def test_the_hook_without_hard_links_fails_instead_of_publishing_a_partial_note(tmp_path, monkeypatch):
+    import errno
+
+    hook = _load_user_prompt_hook()
+    monkeypatch.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no links")))
+    path = tmp_path / "lrn-mini-3-cccccccc.md"
+
+    with pytest.raises(OSError):
+        hook._create_whole(path, "whole text")
+
+    assert not path.exists() and list(tmp_path.iterdir()) == []

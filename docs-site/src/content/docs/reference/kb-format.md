@@ -43,10 +43,10 @@ Overrides:
 | Variable | Effect |
 |---|---|
 | `GLOBAL_LEARNINGS_PATH` | Replaces `~/.learnings` as the KB root for the CLI and recall. |
-| `REFLECT_LEARNINGS_DIR` | Directory the mini-learning and permission hooks write to (default `~/.learnings/documents`). |
+| `REFLECT_LEARNINGS_DIR` | Directory the mini-learning and permission hooks write to (default `~/.learnings/documents`). Hooks get it from the Claude settings `env`; a CLI shell may not have it, so the hooks and `plugly-memory` can point at different directories. Set it in both places, or leave it unset. |
 
 :::note
-`plugly-memory init` creates `documents/` and `nano_graphrag_cache/`, runs `git init`, and writes `.gitignore` with `.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`. Notes are meant to be committed; the index is not.
+`plugly-memory init` creates `documents/` and `nano_graphrag_cache/`, runs `git init`, and writes `.gitignore` with `.venv/`, `__pycache__/`, `*.pyc`, `nano_graphrag_cache/`, `.notes-write.lock` (the write lock beside `documents/`; an existing KB's `.gitignore` is not rewritten, add it by hand). Notes are meant to be committed; the index is not.
 :::
 
 ## Ids and file names
@@ -55,11 +55,24 @@ One note can carry up to three names, and they are not the same string.
 
 | Writer | File name in `documents/` | `id` in frontmatter |
 |---|---|---|
-| `plugly-memory add` (any source) | `<slug>-<hash6>.md`: slug = lowercased title, alphanumerics and single hyphens, max 50 chars; `hash6` = first 6 hex of `sha256(title + "\n" + body)` | whatever the source note carries |
+| `plugly-memory add` (new note) | `<slug>-<uid8>.md`: slug = lowercased title, alphanumerics and single hyphens, max 50 chars; `uid8` = last 8 chars of the note's `uid`, lowercase | whatever the source note carries |
 | Drain single-shot writer | as above (it indexes through `plugly-memory add --force`) | `lrn-<slug>-<hash6>`: slug max 60 chars; `hash6` = `sha1(title + rule)[:6]` |
-| Mini-learning hook | `lrn-mini-<unix-ts>-<session8>.md` | same string |
-| Permission-reply hook | `lrn-perm-<unix-ts>-<session8>.md` | same string |
-| Fleet importer | content-addressed doc id | `name:` carries the doc id (no `id:`) |
+| Mini-learning hook | `lrn-mini-<unix-ts>-<session8>-<uid8>.md` | `lrn-mini-<unix-ts>-<session8>` |
+| Permission-reply hook | `lrn-perm-<unix-ts>-<session8>-<uid8>.md` | `lrn-perm-<unix-ts>-<session8>` |
+| Fleet importer | `<slug>-<uid8>.md` | `name:` carries the file stem (no `id:`) |
+
+Notes written before `uid` existed keep their file names (`<slug>-<hash6>.md`); a name never changes.
+
+### `uid`: the identity of a note
+
+Every write path puts a `uid` in frontmatter: a ULID (26 characters, Crockford base32, first 48 bits the creation time in ms) minted once and never changed. The file name is a label; the `uid` is the identity.
+
+- **An edit rewrites the same file.** Adding a note that is already in `documents/` edits it where it lives. A file from elsewhere updates an existing note only through that note's exact `uid`; a match by the old shared `id`, the pre-`uid` file name or the same text needs `--force`, and several notes with one `id` are refused even then. Several notes carrying one `uid` are refused too, and so is an in-place add of any file but the note when another file carries its uid (a copy, a sync-conflict copy, a template, a hard link, which a replace would leave behind as a second carrier). The note is the file named `<slug>-<uid8>.md`: adding it passes, with a warning naming the other carriers; adding a copy is refused, naming the note and telling you to remove the uid line from the copy. For notes with an older name the engine cannot tell which carrier is the note, so every carrier is named and the add is refused until the copies lose their uid line. A replace always compares the target's bytes right before it, recomputed for the target found on the current attempt, and a target that cannot be read is not overwritten. An overwrite that cannot end with the destination's own uid in the stored bytes is refused (an overwrite never erases a uid the note already has; a note that has no uid line at all and cannot take one is stored as it is, with a warning to run `migrate-ids`, and `--porcelain` reports nothing for it), and an in-place add whose file changed while it waited for the lock is refused, not overwritten with the stale snapshot. A symlink is never a target, also by its pre-`uid` name. A `superseded_by` link is never followed to pick the note. A new `<slug>-<uid8>.md` is made only when nothing matches, and it appears whole or not at all (written aside and synced, then published with a hard link that never replaces anything; on a filesystem without hard links the add fails instead). What `add` parses is exactly what it stores (the file is read once). Symlinked notes in `documents/` are never rewritten (that would turn the link into a plain file): lookups and the migration skip them and the migration reports how many.
+- **A tombstone keeps the file.** Retiring or superseding a note writes `status: retired`, or `status: superseded` plus `superseded_by: <uid of the live note>`, into its frontmatter. No file is deleted. Recall skips tombstoned notes. An `add` edit keeps a tombstone the source does not carry.
+- **A retirement is not lost, and it hits one note.** The DB writes the retirement request into `note_tombstone_pending` in the same transaction as the retirement, then writes the note, then clears the request only if it is still the same one. The request, the learning's status and the note are read inside one lock plus one database write transaction, so an approval cannot slip in between the check and the write, and the folder is synced after the rename before the request is cleared. A note that an editor saved between the last read and the replace is not overwritten and the retirement stays pending. A kill at any point loses nothing. Only the note whose exact `uid` is known for the learning is tombstoned: the note at its `artifact_path` (inside the selected notes folder, a regular file, carrying the learning's id and a `uid`; when the row names it by an old id or hash, exactly one note in the folder may carry that id, and the `uid` found when the retirement was recorded must still be the one at the path), or the note whose `uid` is the learning's `content_hash` (the drain records the uid and path of the first valid `reflect add --porcelain` line, which must name a note inside the KB's `documents/` that carries that uid, and fails loudly when it cannot; once per run, before the cascade records any chunk hash or slices a transcript (with the cascade off too, and the extractor then does not probe again), it checks that the engine can be run, has `--porcelain` and writes into the folder the drain looks in (`GLOBAL_LEARNINGS_PATH` for the engine, `REFLECT_LEARNINGS_DIR` first for the drain), and otherwise stops the run with the queue left intact and no retry charged (run `uv tool upgrade plugly-memory`, or point both at one folder); a probe that times out is retried later; the stored path is the resolved note; it never falls back to the legacy id; a uid carried by two notes stays pending, also through `artifact_path`). Copies sharing the old `id` are not touched, `superseded_by` is not followed, and no `uid` is minted for the replacing note. Anything else stays pending and is listed (`python plugin/scripts/note_lifecycle.py pending`): no note of a known uid, a note that has no uid yet (run `migrate-ids`), a note whose keys cannot be read with certainty, a folder that is missing or cannot be listed, a failed write, or a busy notes lock. A pending row acts only on the folder it was made for and that is the current one (stored as an absolute path); one that came with a restored or copied database for another folder is set aside, never written to, until the owner runs `pending --rebind`. A pending row that found no note of a known uid is not looked at again (no folder read, no lock) until the folder changes; `pending --retry` forces a look and `pending --drop <learning id>` gives the retirement up. A learning that was approved again before its pending write ran gets no tombstone and its row is cleared. If the request cannot be written into the DB, the retirement itself is rolled back.
+- **reflect.db follows the notes.** The notes carry the lifecycle; the DB keeps the volatile counters. `kb_import` re-derives the restored DB's lifecycle from the notes, and `python plugin/scripts/note_lifecycle.py rebuild` does the same on demand. A DB-only retirement from before tombstones existed is never undone.
+
+Known limit: the graph index does not drop the old text of an edited note until `plugly-memory reindex --force` (incremental reindex with deletes is a later slice).
 
 Resolution rules in the readers:
 
@@ -124,7 +137,9 @@ The example is invented. The field set mirrors `plugin/assets/learning_template.
 | Field | Type | Req | Meaning |
 |---|---|---|---|
 | `type` | string | no | `learning` (also `observation`, `episode`). Recall does not read it; `plugly-memory serve` falls back to it for a type label. |
-| `id` | string | no | Stable id, see [Ids](#ids-and-file-names). |
+| `uid` | ULID string | no | Stable identity of the note, written by every writer; see [`uid`](#uid-the-identity-of-a-note). Notes written before it existed gain one from `plugly-memory migrate-ids`. |
+| `id` | string | no | Legacy id, see [Ids](#ids-and-file-names). Kept for compatibility. |
+| `status` | string | no | `draft`, `stable`, `deprecated`; tombstones are `superseded` and `retired`. Absent means stable. |
 | `created` | ISO timestamp | schema | Capture time. Templates and the drain write a full timestamp. |
 | `updated` | ISO timestamp | no | Real content edits only. Ranking never touches it. |
 | `scope` | string | no | Free text. The drain writes `global`; `plugly-memory serve` shows `unscoped` when absent. |
@@ -145,7 +160,7 @@ The example is invented. The field set mirrors `plugin/assets/learning_template.
 | `causal_relations` | list of `{source, target, type}` | no | Cause to effect edges. The drain accepts the 14 relationship types below and collapses anything else to `relates_to`. |
 | `links` | list | no | The template writes `[]`. No reader found in the code. |
 | `source_episodes` | list of string | no | Episode ids that produced the note. The template writes it; no reader found in the code. |
-| `superseded_by` | string or null | no | Id of the replacing note. Recall drops a note where this is set, see [Supersession](#archive-forget-and-supersession). |
+| `superseded_by` | string or null | no | `uid` of the replacing note (older notes may hold an id). Recall drops a note where this is set, see [Supersession](#archive-forget-and-supersession). |
 | `forget_after` | ISO timestamp or null | no | TTL. The hourly forget sweep archives the note after this instant. `null` is permanent. Unparseable values are treated as permanent. |
 | `provenance` | mapping | no | `source_tool` (`claude`, `codex`, `copilot`, `gemini`), `source_path`, `content_hash`, `detected_at`, `source_memory_ids` (unique), `proof_count` (starts at 1, update increments). Recall reads `provenance.proof_count` when the top-level field is absent. |
 | `language`, `framework` | string | no | Primary language or runtime. Written by the `/plugly-memory` skill when known. |
@@ -292,7 +307,7 @@ Notes for each:
 
 - Archiving drops the note from the file-based recall corpus at once. The graph cache still returns it until `plugly-memory reindex`, which `plugly-memory serve` flags with `graph_index_stale: true`, but `recall.py` drops any candidate whose id matches a note in `archived/` or `documents/.forgotten/`, so a stale cache does not put it back in front of the model. `plugly-memory search` warns when `documents/` is newer than the graph cache.
 - `archived/` (serve soft-delete) and `.forgotten/` (sweep) are deliberately separate; the sweep has its own DB accounting.
-- Supersession is recorded in the database (`is_latest`, `superseded_by_learning_id`, `supersedes_learning_id`). Nothing rewrites frontmatter `superseded_by` (S9, notes stay immutable), but you can set it by hand or from a tool. `recall.py` drops a candidate that has `superseded_by` set, a `status` of `superseded` or `archived`, an id found in `archived/` or `.forgotten/`, or a matching ledger row with `is_latest = 0` (or status `superseded` or `archived`). The ledger match goes through the note at the row's `artifact_path` or a shared `content_hash`; a row with neither cannot be linked to a note file. `REFLECT_RECALL_INCLUDE_SUPERSEDED=1` disables the filter. See [Index and storage](/plugly-memory/concepts/index-and-storage/).
+- Supersession is recorded in the database (`is_latest`, `superseded_by_learning_id`, `supersedes_learning_id`). When the DB supersedes (contradiction) or retires (belief-revision DELETE) a learning, it also writes the tombstone into the note (`status`, `superseded_by: <uid>`; `note_lifecycle.tombstone_learning`), so the note carries its own lifecycle. `recall.py` drops a candidate that has `superseded_by` set, a `status` of `superseded`, `retired` or `archived`, an id found in `archived/` or `.forgotten/`, or a matching ledger row with `is_latest = 0` (or status `superseded` or `archived`). The ledger match goes through the note at the row's `artifact_path` or a shared `content_hash`; a row with neither cannot be linked to a note file. `REFLECT_RECALL_INCLUDE_SUPERSEDED=1` disables the filter. See [Index and storage](/plugly-memory/concepts/index-and-storage/).
 - Ledger statuses (`learnings.status`): `detected`, `pending`, `proposed`, `approved`, `materialized`, `indexed`, `recalled`, `superseded`, `reverted`, `rejected`, `archived`.
 - Updates to `/plugly-memory` project notes keep the previous form in an append-only `<slug>.history.yaml` (`snapshot_at`, `reason`, `content_hash`, `previous` as a literal block), so a git diff shows one added entry per update. Database-side history goes to `learning_history`.
 

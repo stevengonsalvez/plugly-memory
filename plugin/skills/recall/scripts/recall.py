@@ -2153,7 +2153,7 @@ def filter_by_confidence(learnings: list[Learning], threshold: str) -> list[Lear
 # No ledger / no archive dirs just means fewer signals, never an error.
 # REFLECT_RECALL_INCLUDE_SUPERSEDED=1 turns the whole filter off (debugging).
 INCLUDE_SUPERSEDED_ENV = "REFLECT_RECALL_INCLUDE_SUPERSEDED"
-RETIRED_STATUSES = frozenset({"superseded", "archived"})
+RETIRED_STATUSES = frozenset({"superseded", "archived", "retired"})
 _EMPTY_MARKERS = frozenset({"", "null", "none", "~", "false"})
 
 
@@ -2176,6 +2176,8 @@ def _note_keys(lrn: Learning) -> set[str]:
     ``Learning.id``) and content hashes. A name never matches another note's id."""
     fm = lrn.frontmatter
     keys = {_retire_key(fm.get("id") or fm.get("name"))}
+    if fm.get("uid"):
+        keys.add(f"uid:{fm['uid']}")
     prov = fm.get("provenance")
     for h in (fm.get("content_hash"), prov.get("content_hash") if isinstance(prov, dict) else None):
         if h:
@@ -2206,11 +2208,17 @@ def _hash_tail(key: str) -> str:
 
 
 def _may_be_candidate(stem_key: str, want: set[str], tails: set[str]) -> bool:
-    return stem_key in want or _hash_tail(stem_key) in tails
+    # `tails` holds only candidates' own tails: hash6 for old names, uid8 for <slug>-<uid8>.
+    return stem_key in want or stem_key.rsplit("-", 1)[-1] in tails
 
 
 def _fm_id_key(fm: dict[str, Any]) -> str:
     return _retire_key(fm.get("id") or fm.get("name"))
+
+
+def _fm_keys(fm: dict[str, Any]) -> set[str]:
+    """The id key plus the uid key: what a retired note answers to."""
+    return {_fm_id_key(fm), f"uid:{fm['uid']}" if fm.get("uid") else ""}
 
 
 def _archived_dir_keys(docs_root: Path, want: set[str], tails: set[str]) -> set[str]:
@@ -2239,7 +2247,7 @@ def _archived_dir_keys(docs_root: Path, want: set[str], tails: set[str]) -> set[
                 fm, _ = parse_frontmatter(path.read_text())
             except (OSError, UnicodeDecodeError):
                 continue
-            keys.add(_fm_id_key(fm))
+            keys |= _fm_keys(fm)
     keys.discard("")
     return keys
 
@@ -2288,7 +2296,7 @@ def _ledger_retired_keys(want: set[str], tails: set[str]) -> set[str]:
                     fm, _ = parse_frontmatter(note.read_text())
                 except (OSError, UnicodeDecodeError):
                     fm = {}
-                keys.add(_fm_id_key(fm))
+                keys |= _fm_keys(fm)
         if content_hash:
             keys.add(f"hash:{content_hash}")
     keys.discard("")
@@ -2315,6 +2323,7 @@ def filter_superseded(
     cand_keys = [_note_keys(lrn) for lrn in live]
     want = set().union(*cand_keys)
     tails = {t for k in want if (t := _hash_tail(k))}
+    tails |= {k[-8:].lower() for k in want if k.startswith("uid:")}
     retired = _ledger_retired_keys(want, tails)
     if docs_root is not None:
         retired |= _archived_dir_keys(docs_root, want, tails)

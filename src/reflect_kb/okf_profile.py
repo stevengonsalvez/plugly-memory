@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import time
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -24,7 +26,8 @@ from typing import Any
 
 OKF_VERSION = "0.2"
 DEFAULT_TYPE = "learning"
-STATUSES = ("draft", "stable", "deprecated")
+# `superseded` and `retired` are the tombstone states (set_top_level_keys / tombstone_text).
+STATUSES = ("draft", "stable", "deprecated", "superseded", "retired")
 # Rule S9 carve-out: the ONLY frontmatter keys that may be rewritten after write.
 LIFECYCLE_KEYS = ("status", "verified", "stale_after")
 DESCRIPTION_MAX = 200
@@ -210,6 +213,165 @@ def to_okf(fm: Mapping[str, Any], body: str = "", *, actor: str, now: Any = None
     """A new frontmatter dict: `type` first, every reflect key kept, OKF keys added."""
     merged = {**fm, **okf_additions(fm, body, actor=actor, now=now)}
     return {"type": merged.pop("type"), **merged}
+
+
+# ---------------------------------------------------------------------------
+# Stable note identity: `uid` (ULID) and the `<slug>-<uid8>` file stem
+# ---------------------------------------------------------------------------
+
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_UID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+
+
+def new_uid(at_ms: int | None = None) -> str:
+    """A ULID: 48-bit millisecond time then 80 random bits, 26 Crockford chars.
+
+    `at_ms` back-dates the time part so a migrated note sorts by its own age.
+    """
+    ms = int(time.time() * 1000) if at_ms is None else max(0, int(at_ms))
+    n = ((ms & ((1 << 48) - 1)) << 80) | int.from_bytes(os.urandom(10), "big")
+    return "".join(_CROCKFORD[(n >> (5 * i)) & 31] for i in range(25, -1, -1))
+
+
+def is_uid(value: Any) -> bool:
+    return isinstance(value, str) and bool(_UID.match(value))
+
+
+def uid8(uid: str) -> str:
+    """The random tail of a ULID, lowercase: the file-name suffix (the head is the clock)."""
+    return uid[-8:].lower()
+
+
+def title_slug(title: str, limit: int = 50) -> str:
+    s = "".join(c if c.isalnum() or c == " " else "" for c in title.lower())
+    return "-".join(s.split())[:limit]
+
+
+def note_stem(title: str, uid: str) -> str:
+    """File stem of a new note: `<slug>-<uid8>`."""
+    return f"{title_slug(title).strip('-') or 'note'}-{uid8(uid)}"
+
+
+# ---------------------------------------------------------------------------
+# Surgical top-level key writes (stdlib; the plugin hooks and DB code use this)
+# ---------------------------------------------------------------------------
+
+
+def _frontmatter_lines(text: str) -> tuple[list[str], int]:
+    """(lines, index of the closing fence); ValueError when there is no closed frontmatter block."""
+    lines = text.split("\n")
+    if not lines or not re.match(r"^---\s*(?:#.*)?$", lines[0].rstrip()):
+        raise ValueError("note has no frontmatter block")
+    end = next((i for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") == "---"), None)
+    if end is None:
+        raise ValueError("frontmatter is not closed")
+    return lines, end
+
+
+def _key_line(fm: list[str], key: str) -> "tuple[int, re.Match] | None":
+    """The one line that sets top-level `key` (ValueError when several or a value spans lines)."""
+    head = re.compile(rf"""^(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')\s*:(\s|$)""")
+    hits = [i for i, line in enumerate(fm) if head.match(line)]
+    if len(hits) > 1:
+        raise ValueError(f"duplicate frontmatter key {key!r}")
+    if hits and hits[0] + 1 < len(fm) and fm[hits[0] + 1][:1] in (" ", "\t", "-"):
+        raise ValueError(f"frontmatter key {key!r} spans several lines")
+    return (hits[0], head.match(fm[hits[0]])) if hits else None
+
+
+def _plain_scalar(raw: str, key: str) -> str:
+    """The value of one single-line scalar ('' for null, ~ or nothing); ValueError for anything else."""
+    value = raw.strip()
+    if not value or value in ("null", "~") or value.startswith("#"):   # nothing, or a comment only
+        return ""
+    if value[0] in "\"'":
+        quote, i = value[0], 1
+        while i < len(value):
+            if quote == '"' and value[i] == "\\":
+                i += 2
+                continue
+            if value[i] == quote:
+                if quote == "'" and value[i + 1 : i + 2] == "'":
+                    i += 2
+                    continue
+                break
+            i += 1
+        else:
+            raise ValueError(f"frontmatter key {key!r} has an unterminated quote")
+        rest = value[i + 1 :].strip()
+        if rest and not rest.startswith("#"):
+            raise ValueError(f"frontmatter key {key!r} is not a single scalar")
+        inner = value[1:i]
+        if quote == "'":
+            return inner.replace("''", "'")
+        try:
+            return json.loads('"' + inner + '"')
+        except ValueError as exc:
+            raise ValueError(f"frontmatter key {key!r} has an escape that is not read here") from exc
+    if value[0] in "|>[{&*!%@`":
+        raise ValueError(f"frontmatter key {key!r} is not a plain single-line scalar")
+    return value.split(" #", 1)[0].rstrip()
+
+
+def read_top_level_keys(text: str, *keys: str) -> dict[str, str]:
+    """Single-line scalar values of top-level frontmatter `keys` (absent keys are left out, '' for null).
+
+    The one reader of lifecycle keys (`uid`, `id`, `status`, `superseded_by`, ...) for the engine and the
+    plugin alike, built on the same key-line rule as set_top_level_keys. It raises ValueError for a note
+    it cannot read with certainty (no or unclosed frontmatter, a duplicated key, a block, flow or
+    multi-line value), so a caller keeps its work pending instead of guessing.
+    """
+    lines, end = _frontmatter_lines(text)
+    fm = [line.rstrip("\r") for line in lines[1:end]]
+    out: dict[str, str] = {}
+    for key in keys:
+        hit = _key_line(fm, key)
+        if hit is not None:
+            i, head = hit
+            out[key] = _plain_scalar(fm[i][head.end() :], key)
+    return out
+
+
+def set_top_level_keys(text: str, updates: Mapping[str, Any]) -> str:
+    """Set single-line top-level frontmatter keys, touching no other line.
+
+    Raises ValueError when the note has no closed frontmatter block, a key is
+    duplicated, or a key's value spans several lines (never guess at those).
+    `uid` lands right after `type` so it reads first.
+    """
+    lines, end = _frontmatter_lines(text)
+    eol = "\r" if lines[0].endswith("\r") else ""
+    fm = lines[1:end]
+    for key, value in updates.items():
+        hit = _key_line(fm, key)
+        new = f"{key}: {yaml_value(value)}{eol}"
+        if hit is not None:
+            i = hit[0]
+            fm[i] = new
+        elif key == "uid":
+            at = next((i + 1 for i, line in enumerate(fm) if re.match(r"^type\s*:", line)), 0)
+            fm.insert(at, new)
+        else:
+            fm.append(new)
+    return "\n".join([lines[0], *fm, *lines[end:]])
+
+
+def is_tombstone(status: Any, superseded_by: Any) -> bool:
+    """The one definition of "this note is retired": a tombstone status, or a replacing link that is a
+    valid uid (anything else in `superseded_by`, a comment or an old id, retires nothing)."""
+    s = str(status or "").strip().lower()
+    return s in ("superseded", "retired") or is_uid(str(superseded_by or "").strip())
+
+
+def tombstone_text(text: str, *, status: str, superseded_by: str | None = None) -> str:
+    """Mark a note retired (`status: retired`) or replaced (`status: superseded`
+    plus `superseded_by: <uid of the live note>`). The note stays on disk."""
+    if status not in ("superseded", "retired"):
+        raise ValueError(f"tombstone status must be superseded or retired, got {status!r}")
+    updates: dict[str, Any] = {"status": status}
+    if superseded_by:
+        updates["superseded_by"] = superseded_by
+    return set_top_level_keys(text, updates)
 
 
 # ---------------------------------------------------------------------------

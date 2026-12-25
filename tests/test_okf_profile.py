@@ -491,7 +491,10 @@ def test_reflect_add_copies_conformant_note_bytes_and_mode(kb_env, tmp_path):
     src.write_bytes(conformant.replace("id: lrn", "category: memories\r\nid: lrn").encode())
     src.chmod(0o640)
     stored = _reflect_add(src)
-    assert stored.read_bytes() == src.read_bytes()
+    # The only change is the `uid` line `reflect add` mints; every other byte (CRLF too) is the source's.
+    kept = [ln for ln in stored.read_bytes().split(b"\r\n") if not ln.startswith(b"uid: ")]
+    assert b"\r\n".join(kept) == src.read_bytes()
+    assert len(stored.read_bytes().split(b"\r\n")) == len(kept) + 1
     assert stored.stat().st_mode & 0o777 == 0o640
 
 
@@ -992,3 +995,73 @@ def test_serve_archive_stays_live_when_a_stale_marker_cannot_be_cleared(tmp_path
         kb.archive("lrn-legacy-abc123")
     assert live.read_text() == original
     assert not (marker.parent / live.name).exists()
+
+
+# ── one frontmatter reader (concertmaster round 2, fix 6) ──────────────────
+
+_READABLE = [
+    ("plain", "status: retired\n", "retired"),
+    ("double quoted", 'status: "retired"\n', "retired"),
+    ("single quoted", "status: 'retired'\n", "retired"),
+    ("trailing comment", "status: retired # why\n", "retired"),
+    ("quoted with a hash", 'status: "re #tired"\n', "re #tired"),
+    ("quoted key", '"status": retired\n', "retired"),
+    ("single quoted key", "'status': retired\n", "retired"),
+    ("null", "status: null\n", ""),
+    ("tilde", "status: ~\n", ""),
+    ("empty", "status:\n", ""),
+    ("extra spaces", "status:    retired   \n", "retired"),
+]
+
+
+@pytest.mark.parametrize("name,line,expected", _READABLE, ids=[r[0] for r in _READABLE])
+def test_the_one_reader_agrees_with_yaml_on_readable_shapes(name, line, expected):
+    for eol in ("\n", "\r\n"):
+        text = ("---" + eol + line.replace("\n", eol) + "title: t" + eol + "---" + eol + "body" + eol)
+        assert okf_profile.read_top_level_keys(text, "status", "title") == {"status": expected, "title": "t"}
+        assert str(yaml.safe_load(text.split("---")[1]).get("status") or "") == expected
+
+
+_UNREADABLE = [
+    ("duplicate key", "---\nstatus: stable\nstatus: retired\n---\nb\n"),
+    ("value on the next line", "---\nstatus:\n  retired\n---\nb\n"),
+    ("block scalar", "---\nstatus: |\n  retired\n---\nb\n"),
+    ("flow value", "---\nstatus: [retired]\n---\nb\n"),
+    ("alias", "---\nstatus: *x\n---\nb\n"),
+    ("unclosed", "---\nstatus: retired\nb\n"),
+    ("no frontmatter", "status: retired\n"),
+    ("bad escape", '---\nstatus: "re\\qtired"\n---\nb\n'),
+]
+
+
+@pytest.mark.parametrize("name,text", _UNREADABLE, ids=[r[0] for r in _UNREADABLE])
+def test_the_one_reader_refuses_what_it_cannot_read_instead_of_guessing(name, text):
+    with pytest.raises(ValueError):
+        okf_profile.read_top_level_keys(text, "status")
+
+
+def test_the_reader_and_the_writer_agree_on_which_key_line_is_meant():
+    text = '---\n"status": stable\ntitle: t\n---\nb\n'
+    written = okf_profile.set_top_level_keys(text, {"status": "retired"})
+    assert okf_profile.read_top_level_keys(written, "status") == {"status": "retired"}
+    assert written.count("status") == 1
+
+
+# ── concertmaster final list: item 4 ───────────────────────────────────────
+
+
+@pytest.mark.parametrize("line", ["superseded_by: # optional", "superseded_by:   # optional, a uid", "superseded_by: ''"])
+def test_a_comment_only_superseded_by_is_empty_and_retires_nothing(line):
+    text = f"---\nstatus: stable\n{line}\n---\nb\n"
+    keys = okf_profile.read_top_level_keys(text, "status", "superseded_by")
+
+    assert keys["superseded_by"] == ""
+    assert okf_profile.is_tombstone(keys["status"], keys["superseded_by"]) is False
+    assert yaml.safe_load(text.split("---")[1]).get("superseded_by") in (None, "")
+
+
+def test_only_a_valid_uid_link_implies_a_retirement():
+    assert okf_profile.is_tombstone("stable", "01ARZ3NDEKTSV4RRFFQ69G5FAV") is True
+    assert okf_profile.is_tombstone("stable", "# optional") is False
+    assert okf_profile.is_tombstone("stable", "lrn-some-old-id") is False
+    assert okf_profile.is_tombstone("retired", "") is True and okf_profile.is_tombstone("superseded", None) is True

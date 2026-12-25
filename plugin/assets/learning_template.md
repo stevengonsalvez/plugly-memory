@@ -18,6 +18,10 @@
 # reflect derives on write. Every other key is a reflect extension key.
 # Timestamps carry an explicit offset (e.g. `Z`).
 type: learning
+# uid: ULID minted once at first write, never changed; the file name of a new
+# note is <slug>-<last 8 chars of uid, lowercase>.md. An edit rewrites the note
+# that carries this uid. `id` below stays for compatibility.
+uid: {{ULID}}
 id: lrn-{{SLUG}}-{{HASH6}}
 created: {{ISO_TIMESTAMP}}
 updated: {{ISO_TIMESTAMP}}
@@ -58,6 +62,9 @@ causal_relations:                       # cause -> effect chains ([] when none)
     type: caused_by                     # or causes | enables | prevents (S2 typed links)
 links: []
 source_episodes: [{{EPISODE_ID}}]
+# Tombstone: when a newer note replaces this one, `status: superseded` and
+# superseded_by: <uid of the live note> are written here; retiring writes
+# `status: retired`. The file is never deleted.
 superseded_by: null
 # A3: per-row TTL. ISO timestamp after which the hourly forget sweep archives
 # this learning; null = permanent. Set ONLY for clearly time-bounded knowledge
@@ -66,8 +73,9 @@ superseded_by: null
 forget_after: null
 # OKF lifecycle: absolute instant mirroring forget_after (omit when null).
 # stale_after: "{{ISO_TIMESTAMP}}"
-# OKF lifecycle (S9 carve-out, mutable): draft | stable | deprecated; absent
-# means stable. `reflect serve` archive sets deprecated, restore clears it.
+# OKF lifecycle (S9 carve-out, mutable): draft | stable | deprecated | superseded |
+# retired; absent means stable. `reflect serve` archive sets deprecated, restore
+# clears it; superseded/retired are the tombstone states.
 # status: stable
 # OKF trust (S9 carve-out, mutable): who confirmed the note, newest last.
 # verified: [{by: "human:{{USER_ID}}", at: "{{ISO_TIMESTAMP}}"}]
