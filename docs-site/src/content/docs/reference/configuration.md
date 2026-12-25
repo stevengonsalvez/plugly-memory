@@ -21,13 +21,13 @@ Used by ingest, discovery, the DB layer, the mode loader, the signal detector, t
 |---|---|---|
 | 1 | Built-in defaults | hard-coded in `_BUILTIN_DEFAULTS` |
 | 2 | Plugin default | `reflect.toml` next to the plugin (`plugin/reflect.toml`) |
-| 3 | User override | `~/.reflect/reflect.toml` |
+| 3 | User override | `~/.reflect/reflect.toml`, then `$REFLECT_STATE_DIR/reflect.toml`, then `$REFLECT_CONFIG` (each later one wins) |
 | 4 | Project override | `./.reflect.toml` in the current working directory |
 | 5 | Environment variables | the 17 `REFLECT_*` names in [Config overlay variables](#config-overlay-variables) |
 
 A missing or malformed file is skipped silently (an empty table). Values from the environment are cast to the key's type: lists split on commas, booleans are false for `0`, `false`, `no`, `off` or empty, ints and floats are parsed (a malformed number raises). The result is cached per process.
 
-The user override path is fixed at `~/.reflect/reflect.toml`; it does **not** follow `$REFLECT_STATE_DIR`.
+The user-level paths come from one function, `user_layer_paths()`, which the engine-side loader below also uses, so both loaders see the same files. The outbound gate reads these layers strictly: see [`[sync]`](#sync).
 
 ### Engine-side loader (`src/reflect_kb/reflect_config.py`)
 
@@ -159,6 +159,13 @@ Calibrated per-arm out-of-domain floors (`plugly-memory calibrate-thresholds`). 
 | `enabled` | bool | `true` | reserved | Nothing reads it. |
 | `log_level` | string | `"info"` | reserved | Nothing reads it. Env `REFLECT_LOG_LEVEL`. |
 
+### `[sync]`
+
+| Key | Type | Default | Status | Effect |
+|---|---|---|---|---|
+| `exclude_projects` | list of string | `[]` | live | Projects whose notes the outbound gate holds back (`plugly-memory sync check`). Matches, case-insensitively, a note's `project` or `project_id` (string, list or path), or any folder under `documents/` on its path. The union of every layer: a project layer cannot remove a user entry. A non-list value or an unparseable layer stops `sync check`. Env `REFLECT_SYNC_EXCLUDE_PROJECTS` adds to it. See [What leaves the machine](/plugly-memory/reference/kb-format/#what-leaves-the-machine). |
+| `allow_without_gitleaks` | bool | `false` | live | Without `gitleaks` on `PATH` the gate holds every note (`no_scanner`). `true` accepts the built-in secret patterns alone. **Read from user-level layers only** (`$REFLECT_CONFIG`, `$REFLECT_STATE_DIR/reflect.toml`, `~/.reflect/reflect.toml`; the highest one that sets it wins). A `./.reflect.toml` value is ignored and `sync check` prints a warning, because that file belongs to whatever folder the command runs in. |
+
 ### Tables read by code but not in the shipped file
 
 | Table | Loader | Keys | Effect |
@@ -194,6 +201,7 @@ Plugin-side only. These overwrite the matching `reflect.toml` key after all file
 | `REFLECT_PROVIDERS` | comma list | `discovery.enabled_providers` |
 | `REFLECT_STALENESS_DAYS` | int | `discovery.staleness_days` (reserved) |
 | `REFLECT_LOG_LEVEL` | string | `telemetry.log_level` (reserved) |
+| `REFLECT_SYNC_EXCLUDE_PROJECTS` | list | adds to `sync.exclude_projects`; split on commas, semicolons and line breaks |
 | `REFLECT_RETENTION_DAYS` | int | `policies.retention_days` (reserved) |
 | `REFLECT_AUTO_APPROVE` | float | `policies.auto_approve_threshold` (reserved) |
 | `REFLECT_RECALL_CE_ENABLED` | bool | `recall.cross_encoder.enabled` (reserved) |

@@ -25,7 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from reflect_kb.identity import getenv
+from reflect_kb.plugin_scripts import plugin_module
 
 _CONFIG_NAME = "reflect.toml"
 
@@ -33,15 +33,8 @@ _CONFIG_NAME = "reflect.toml"
 def _candidate_paths() -> list[Path]:
     candidates: list[Path] = []
 
-    override = getenv("REFLECT_CONFIG")
-    if override:
-        candidates.append(Path(override).expanduser())
-
-    state_dir = getenv("REFLECT_STATE_DIR")
-    if state_dir:
-        candidates.append(Path(state_dir).expanduser() / _CONFIG_NAME)
-
-    candidates.append(Path.home() / ".reflect" / _CONFIG_NAME)
+    # One resolution of the user-level files, shared with the plugin cascade.
+    candidates.extend(plugin_module("reflect_config").user_layer_paths())
 
     # Walk up from this file looking for plugin/reflect.toml so an editable
     # repo checkout picks up the bundled defaults.

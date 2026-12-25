@@ -4,6 +4,28 @@ All notable changes to the **reflect** plugin. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic
 versioning.
 
+## [Unreleased]
+
+### Added
+
+- `reflect sync check` and the outbound gate (`reflect_kb.outbound`): a read-only
+  report of what would leave the machine and what is held back, with counts only.
+  Nothing is synced yet. Hard holds: secrets, `<private>` spans, `visibility`
+  other than shared or public, `sync.exclude_projects`, YAML that is not plain,
+  unreadable, oversized or linked files, and the never-shared file classes. Best
+  effort, never a hold: session ids hashed, source paths made relative or dropped,
+  home paths written as `~`. New config: `sync.exclude_projects`,
+  `sync.allow_without_gitleaks`, env `REFLECT_SYNC_EXCLUDE_PROJECTS`. Exit codes:
+  1 when a file hit `gate_error` or a folder could not be read, 2 for a config
+  error or a broken install. `reflect init` now writes an allow-first `.gitignore`.
+
+### Changed
+
+- `reflect_config.load_config` (the hooks' loader) now also reads
+  `$REFLECT_STATE_DIR/reflect.toml` and `$REFLECT_CONFIG` as user-level layers,
+  between `~/.reflect/reflect.toml` and `./.reflect.toml`. The engine loader
+  already did; both now take the paths from `user_layer_paths()`.
+
 ## [6.1.0] - 2026-12-23
 
 ### Model daemon CPU

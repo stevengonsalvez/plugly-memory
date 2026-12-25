@@ -306,3 +306,19 @@ def _audit(text: str) -> list[dict]:
                     }
                 )
     return findings
+
+
+# ── public accessors for callers that only need to *detect* ──────────────────
+
+HOME_PATH_RE = _HOME_PATH_RE
+
+
+def secret_kinds() -> frozenset[str]:
+    """Redaction kinds that are credentials (not emails, IPs, paths, UUIDs or hashes)."""
+    return frozenset({kind for _p, _r, kind in _SECRET_PATTERNS} | {"generic_secret"})
+
+
+def secret_hits(text: str) -> dict[str, int]:
+    """{kind: count} of credentials found in text; text is not changed."""
+    kinds = secret_kinds()
+    return {k: n for k, n in sanitize(text).redactions.items() if k in kinds}

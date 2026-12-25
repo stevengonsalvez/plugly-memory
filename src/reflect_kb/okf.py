@@ -130,6 +130,11 @@ def _legacy_glued_split(text: str) -> tuple[dict, str] | None:
     return (data, parts[2]) if isinstance(data, dict) else None
 
 
+def has_closing_fence(text: str) -> bool:
+    """True only when the block is closed by a line that is exactly `---` (no legacy glued fence)."""
+    return _closing_delimiter(text.split("\n")) is not None
+
+
 def has_frontmatter(text: str) -> bool:
     """True when `text` opens with a `---` fence and its block can be located."""
     lines = text.split("\n")
@@ -185,8 +190,13 @@ def _key_block(lines: list[str], key: str) -> tuple[int, int] | None:
     return None
 
 
-def _rewrite(fm_lines: list[str], updates: Mapping[str, Any], eol: str) -> list[str]:
+def _rewrite(
+    fm_lines: list[str], updates: Mapping[str, Any], eol: str, *, replace_only: bool = False,
+) -> list[str]:
     """Apply {key: value | _DELETE}; verify nothing else moved.
+
+    With replace_only, a key whose block cannot be found (an explicit `? key`
+    entry, say) raises instead of being appended as a second copy.
 
     `eol` is "\r" for CRLF notes (lines come from splitting on "\n"), so new
     lines match the file's existing line endings.
@@ -195,6 +205,8 @@ def _rewrite(fm_lines: list[str], updates: Mapping[str, Any], eol: str) -> list[
     out = list(fm_lines)
     for key, value in updates.items():
         block = _key_block(out, key)
+        if replace_only and not block:
+            raise ValueError(f"cannot locate key {key!r} to replace")
         new = [] if value is _DELETE else [f"{key}: {yaml_value(value)}{eol}"]
         if block:
             out[block[0]:block[1]] = new
@@ -214,13 +226,13 @@ def _rewrite(fm_lines: list[str], updates: Mapping[str, Any], eol: str) -> list[
     return out
 
 
-def _with_frontmatter(text: str, updates: Mapping[str, Any]) -> str:
+def _with_frontmatter(text: str, updates: Mapping[str, Any], *, replace_only: bool = False) -> str:
     lines = text.split("\n")
     end = _closing_delimiter(lines)
     if end is None:
         raise ValueError("note has no frontmatter block")
     eol = "\r" if lines[0].endswith("\r") else ""
-    new_fm = _rewrite(lines[1:end], updates, eol)
+    new_fm = _rewrite(lines[1:end], updates, eol, replace_only=replace_only)
     return "\n".join([lines[0], *new_fm, *lines[end:]])
 
 
