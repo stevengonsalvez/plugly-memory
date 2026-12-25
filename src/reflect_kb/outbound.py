@@ -215,6 +215,9 @@ def load_policy() -> Policy:
     for value in values:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise OutboundConfigError("sync.exclude_projects must be a list of strings")
+        for v in value:
+            if v.strip() and not _folders(v):
+                raise OutboundConfigError("sync.exclude_projects has an entry that is empty once normalised (a bare separator, zero-width text): it would match nothing")
         names |= {v.strip().casefold() for v in value if v.strip()}
     allow = False
     warnings: list[str] = []
@@ -504,9 +507,21 @@ def _tokens(value: str) -> list[str]:
     return [t for t in re.split(r"[^a-z0-9]+", value.casefold()) if t]
 
 
-def _in_a_row(want: Sequence[str], have: Sequence[str]) -> bool:
+_Alts = tuple[str, ...]
+
+
+def _alts(folder: str) -> _Alts:
+    """The folder, and without a trailing .git when it has one."""
+    return (folder, folder[:-4]) if folder.endswith(".git") and len(folder) > 4 else (folder,)
+
+
+def _same_folder(a: _Alts, b: _Alts) -> bool:
+    return a[0] == b[0] or (len(a) + len(b) > 2 and not set(a).isdisjoint(b))
+
+
+def _in_a_row(want: Sequence[_Alts], have: Sequence[_Alts]) -> bool:
     n = len(want)
-    return any(list(have[i:i + n]) == list(want) for i in range(len(have) - n + 1))
+    return any(all(_same_folder(w, have[i + j]) for j, w in enumerate(want)) for i in range(len(have) - n + 1))
 
 
 def _normalised(raw: str) -> str:
@@ -521,11 +536,12 @@ def _normalised(raw: str) -> str:
     return "".join(c for c in text if unicodedata.category(c) != "Cf").casefold()
 
 
-def _folders(raw: str) -> list[list[str]]:
-    """The value as folder lists: split on / \\ , : ; and also with a trailing .git taken off each folder."""
-    folders = [f.strip() for f in re.split(r"[\\/,:;]+", _normalised(raw))]
-    folders = [f for f in folders if f]
-    return [folders, [f[:-4] if f.endswith(".git") and len(f) > 4 else f for f in folders]]
+_FOLDER_SEPARATORS = re.compile(r"[\\/,:;=?&#\r\n]+")
+
+
+def _folders(raw: str) -> list[str]:
+    """The value split into folders (a trailing .git is handled when two folders are compared)."""
+    return [f for f in (p.strip() for p in _FOLDER_SEPARATORS.split(_normalised(raw))) if f]
 
 
 def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
@@ -538,17 +554,23 @@ def _names_excluded(strings: Iterable[str], excluded: frozenset[str]) -> bool:
     is prose: it only counts when a whole piece between separators equals the name. A name with no
     ASCII letter or digit has no words, so it matches by equality only.
     """
-    wanted = [(_folders(name)[0], _tokens(_normalised(name))) for name in excluded]
+    wanted = [([_alts(f) for f in _folders(name)], _tokens(_normalised(name))) for name in excluded]
     for raw in strings:
-        for folders in _folders(raw):
-            for want, words in wanted:
-                if want and _in_a_row(want, folders):
-                    return True
-                if words and any(
-                    "-" in f and not re.search(r"\s", f) and _in_a_row(words, _tokens(f)) for f in folders
-                ):
-                    return True
+        folders = _folders(raw)
+        have = [_alts(f) for f in folders]
+        for want, words in wanted:
+            if want and _in_a_row(want, have):
+                return True
+            if words and any(
+                "-" in f and not re.search(r"\s", f) and _in_a_row_words(words, _tokens(f)) for f in folders
+            ):
+                return True
     return False
+
+
+def _in_a_row_words(want: Sequence[str], have: Sequence[str]) -> bool:
+    n = len(want)
+    return any(list(have[i:i + n]) == list(want) for i in range(len(have) - n + 1))
 
 
 def _in_excluded_project(scalars: Iterable[str], rel_parts: tuple[str, ...], excluded: frozenset[str]) -> bool:
@@ -820,8 +842,12 @@ def _gate(
         out_fm, _ = okf.parse_note(text)
     except ValueError:
         return _held(kind, "frontmatter_broken_by_strip", private_stripped=stripped)
-    if not _output_is_clean(text, out_fm, home, _project_labels(fm)):
+    shared_scalars: list[str] = []
+    if not _output_is_clean(text, out_fm, home, _project_labels(fm), shared_scalars):
         return _held(kind, "rewrite_unverified", private_stripped=stripped)
+    # stripping a private span can leave exactly an excluded name behind, so judge the shared text too
+    if text != raw and _names_excluded(shared_scalars, policy.exclude_projects):
+        return _held(kind, "excluded_project", private_stripped=stripped)
     paths = rewritten != raw or home_changed
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=allow):
@@ -843,14 +869,16 @@ def _mappings(value: Any) -> Iterable[dict[Any, Any]]:
             stack.extend(node)
 
 
-def _output_is_clean(text: str, out_fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> bool:
+def _output_is_clean(
+    text: str, out_fm: dict[str, Any], home: Path | None, labels: frozenset[str], scalars: list[str] | None = None,
+) -> bool:
     """Re-check the shared frontmatter: plain YAML, and no private field holds anything but its rewritten form.
 
     The body is not checked: ids and paths in it are best effort (home paths become ~).
     """
     lines = text.split("\n")
     end = okf._closing_delimiter(lines)
-    if end is None or _yaml_shape_reason("\n".join(lines[1:end])) is not None:
+    if end is None or _yaml_shape_reason("\n".join(lines[1:end]), scalars) is not None:
         return False
     for m in _mappings(out_fm):
         for key, value in m.items():
@@ -928,9 +956,12 @@ def _gate_sidecar(path, kb, raw, home_re, policy, home, scan, notes) -> Decision
     if bad := _sidecar_reason(raw, scalars):
         return _held("sidecar", bad)
     text, stripped, home_changed = _shared_text(raw, home_re, _munged_home_pattern(home))
-    if _sidecar_reason(text) is not None:
+    shared_scalars: list[str] = []
+    if _sidecar_reason(text, shared_scalars) is not None:
         return _held("sidecar", "rewrite_unverified")
-    if _names_excluded(scalars, policy.exclude_projects):
+    if _names_excluded(scalars, policy.exclude_projects) or (
+        text != raw and _names_excluded(shared_scalars, policy.exclude_projects)
+    ):
         return _held("sidecar", "excluded_project")
     scanned = [raw] if text == raw else [raw, text]
     if secrets := secret_reasons(scanned, scan, allow_without_scanner=policy.allow_without_gitleaks):

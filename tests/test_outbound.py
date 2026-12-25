@@ -1736,3 +1736,86 @@ def test_prose_and_other_projects_stay_shared_after_normalising(kb, value):
     raw = _raw("project: pub\nsource_path: " + json.dumps(value) + "\nsummary: " + json.dumps(value) + "\n")
 
     assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).allowed
+
+
+# ---------------------------------------------------------------- codex-8
+
+
+def test_a_name_left_by_stripping_a_tag_in_a_sidecar_is_held(kb):
+    value = "secret <system-reminder>context</system-reminder>"
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: " + json.dumps(value) + "\n")
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+def test_a_name_left_by_stripping_a_tag_in_frontmatter_is_held(kb):
+    raw = _raw("project: " + json.dumps("secret <system-reminder>x</system-reminder>") + "\n")
+
+    assert run_gate(make_note(kb, raw=raw), kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("lines", [
+    "files: |\n  a.py\n  secret/b.py\n",
+    "project: |\n  alpha\n  secret\n",
+    'files: "a.py\\rsecret/b.py"\n',
+    'files: "a.py\\nsecret"\n',
+    "repo: 'https://x/?project=secret'\n",
+    "repo: 'https://x/a&b=secret'\n",
+    "repo: 'https://x/p#secret'\n",
+    "repo: 'https://x/p?q=1&secret'\n",
+])
+def test_more_separators_split_a_value_into_folders(kb, lines):
+    d = run_gate(make_note(kb, raw=_raw(lines)), kb, policy=EXCLUDE_SECRET)
+
+    assert d.reasons == ["excluded_project"]
+
+
+def test_a_block_scalar_line_in_a_sidecar_is_held(kb):
+    side = _sidecar(kb, "document_id: x\nentities:\n  - name: |\n      alpha\n      secret\n")
+
+    assert run_gate(side, kb, policy=EXCLUDE_SECRET).reasons == ["excluded_project"]
+
+
+@pytest.mark.parametrize("lines", [
+    "summary: |\n  alpha\n  secrets are kept\n",
+    "repo: 'https://x/?project=pub&q=1#top'\n",
+    "files: |\n  a.py\n  b/c.py\n",
+])
+def test_more_separators_do_not_hold_other_projects(kb, lines):
+    assert run_gate(make_note(kb, raw=_raw(lines)), kb, policy=EXCLUDE_SECRET).allowed
+
+
+@pytest.mark.parametrize("name", ["\u200b", "%2F", "/", " ; ", "\u00ad", "?&#"])
+def test_an_excluded_name_with_nothing_left_after_normalising_is_a_config_error(tmp_path, monkeypatch, kb, name):
+    user, _project = _config_env(tmp_path, monkeypatch)
+    user.write_text("[sync]\nexclude_projects = [" + json.dumps(name) + "]\n")
+
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.load_policy()
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.gate(make_note(kb), kb, scan=NO_GITLEAKS)
+
+
+def test_such_a_name_from_the_environment_is_a_config_error_too(tmp_path, monkeypatch):
+    _config_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("REFLECT_SYNC_EXCLUDE_PROJECTS", "ok,/")
+
+    with pytest.raises(outbound.OutboundConfigError):
+        outbound.load_policy()
+
+
+@pytest.mark.parametrize("name, value, held", [
+    ("code.git/secret", "/x/code.git/secret.git/a", True),
+    ("code/secret", "/x/code.git/secret.git/a", True),
+    ("code.git/secret.git", "/x/code/secret/a", True),
+    ("secret", "git@host:bob/code.git/secret.git", True),
+    ("code/secret", "/x/code.gitx/secret/a", False),
+    ("secret", "/home/bob/secret.github.io", False),
+    ("code/secret", "/x/codegit/secret.gitx", False),
+])
+def test_dot_git_is_compared_per_folder_in_both_forms(kb, name, value, held):
+    raw = _raw("project: pub\nsource_path: " + json.dumps(value) + "\n")
+    d = run_gate(make_note(kb, raw=raw), kb, policy=Policy(exclude_projects=frozenset({name})))
+
+    assert (d.reasons == ["excluded_project"]) == held
+    assert held or d.allowed
