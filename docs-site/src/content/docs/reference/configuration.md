@@ -201,7 +201,7 @@ Plugin-side only. These overwrite the matching `reflect.toml` key after all file
 | `REFLECT_PROVIDERS` | comma list | `discovery.enabled_providers` |
 | `REFLECT_STALENESS_DAYS` | int | `discovery.staleness_days` (reserved) |
 | `REFLECT_LOG_LEVEL` | string | `telemetry.log_level` (reserved) |
-| `REFLECT_SYNC_EXCLUDE_PROJECTS` | comma list | adds to `sync.exclude_projects` |
+| `REFLECT_SYNC_EXCLUDE_PROJECTS` | list | adds to `sync.exclude_projects`; split on commas, semicolons and line breaks |
 | `REFLECT_RETENTION_DAYS` | int | `policies.retention_days` (reserved) |
 | `REFLECT_AUTO_APPROVE` | float | `policies.auto_approve_threshold` (reserved) |
 | `REFLECT_RECALL_CE_ENABLED` | bool | `recall.cross_encoder.enabled` (reserved) |
