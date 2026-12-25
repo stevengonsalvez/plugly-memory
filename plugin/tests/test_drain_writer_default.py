@@ -173,7 +173,76 @@ def test_codex4_3_a_kb_folder_mismatch_stops_the_run_with_the_queue_intact(tmp_p
                **env)
 
     assert "INSTALL FAULT" in log and str(tmp_path / "plugin-kb" / "documents") in log
+    aborting = [line for line in log.splitlines() if "aborting run" in line]
+    assert aborting and "same folder" in aborting[0]                  # the abort line names the fault
     assert not called.exists()
+    assert (state / "pending_reflections.jsonl").read_text().strip()
+
+
+
+def _claude_with_no_actions(tmp_path: Path, called: Path) -> Path:
+    envelope = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+                "total_cost_usd": 0.01, "result": json.dumps({"actions": []}),
+                "usage": {"input_tokens": 900, "output_tokens": 10}}
+    stub = tmp_path / "bin" / "claude-noactions"
+    stub.parent.mkdir(parents=True, exist_ok=True)
+    stub.write_text(f"#!/usr/bin/env bash\ntouch {called}\ncat <<'EOF'\n{json.dumps(envelope)}\nEOF\n")
+    stub.chmod(0o755)
+    return stub
+
+
+def _flaky_engine(tmp_path: Path, ledger: Path) -> Path:
+    """`add --help` answers once, every later probe hangs; `errors ...` calls (emit_error) are logged."""
+    count = tmp_path / "probe-count"
+    stub = tmp_path / "bin" / "flaky-reflect"
+    stub.parent.mkdir(parents=True, exist_ok=True)
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "$1" = "errors" ]; then echo "$*" >> {ledger}; exit 0; fi\n'
+        'if [ "$2" = "--help" ]; then\n'
+        f'  n=$(cat {count} 2>/dev/null || echo 0); echo $((n+1)) > {count}\n'
+        '  [ "$n" -ge 1 ] && sleep 60\n'
+        '  echo "  --porcelain"; exit 0\n'
+        'fi\nexit 0\n')
+    stub.chmod(0o755)
+    return stub
+
+
+@pytest.mark.parametrize("cascade", ["1", "0"], ids=["cascade on", "cascade off"])
+def test_codex5_1_one_passing_check_per_run_is_enough_a_later_probe_is_never_made(tmp_path, cascade):
+    state = tmp_path / "state"
+    called = tmp_path / "claude-called"
+    claude = _claude_with_no_actions(tmp_path, called)
+    env = {**_replay_env(tmp_path), "REFLECT_DRAIN_CASCADE": cascade}
+
+    log = _run(state, claude, _big_transcript(tmp_path / "w.jsonl"),
+               REFLECT_DRAIN_REFLECT_BIN=_flaky_engine(tmp_path, tmp_path / "errors"), **env)
+
+    assert called.exists(), log
+    outcomes = [json.loads(line)["outcome"] for line in (state / "drain-cost.jsonl").read_text().splitlines() if line.strip()]
+    assert outcomes == ["ok"], (outcomes, log)
+    assert not (state / "pending_reflections.jsonl").read_text().strip()      # captured, not requeued
+
+
+def test_codex5_1_the_check_does_not_depend_on_the_cascade(tmp_path):
+    state = tmp_path / "state"
+    log = _run(state, _stub_claude(tmp_path), _big_transcript(tmp_path / "w.jsonl"),
+               REFLECT_DRAIN_REFLECT_BIN=_engine(tmp_path, porcelain=False),
+               **{**_replay_env(tmp_path), "REFLECT_DRAIN_CASCADE": "0"})
+
+    assert "INSTALL FAULT" in log and "bounded input" not in log      # stopped before anything was sliced
+    assert (state / "pending_reflections.jsonl").read_text().strip()
+
+
+def test_codex5_2_a_lasting_check_failure_is_raised_as_an_error_not_only_logged(tmp_path):
+    state = tmp_path / "state"
+    ledger = tmp_path / "errors"
+    log = _run(state, _stub_claude(tmp_path), _big_transcript(tmp_path / "w.jsonl"),
+               REFLECT_DRAIN_REFLECT_BIN=_flaky_engine(tmp_path, ledger),
+               **{**_replay_env(tmp_path), "REFLECT_DRAIN_CWD": str(tmp_path / "no-such-folder")})
+
+    assert "INSTALL FAULT" in log
+    assert "drain_install_fault" in (ledger.read_text() if ledger.exists() else ""), log
     assert (state / "pending_reflections.jsonl").read_text().strip()
 
 

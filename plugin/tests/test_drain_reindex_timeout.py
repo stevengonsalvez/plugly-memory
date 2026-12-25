@@ -47,7 +47,8 @@ def _drain_with_reindex_rc(tmp_path: Path, rc: int):
          f'if [[ "$*" == *" reindex"* ]]; then echo "$*" >> {seen}; exit {rc}; fi\n'
          f'exec {_REAL_TIMEOUT} "$@"\n')
     ledger = tmp_path / "errors-ledger"
-    reflect = _exe(tmp_path / "bin" / "reflect", f'echo "$*" >> {ledger}\nexit 0\n')
+    reflect = _exe(tmp_path / "bin" / "reflect",
+                   f'if [ "$2" = "--help" ]; then echo "  --porcelain"; exit 0; fi\necho "$*" >> {ledger}\nexit 0\n')
     # The drain's guards (graphml repair etc.) are best-effort; only the rc path matters.
     procgroup.run(["bash", str(Path(__file__).resolve().parents[1] / "hooks" / "reflect-drain-bg.sh")],
                    timeout=180, capture_output=True, check=False, env={

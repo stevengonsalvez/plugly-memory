@@ -414,3 +414,31 @@ def test_codex4_6_the_reported_note_is_the_resolved_file_not_a_link_to_it(tmp_pa
     link.symlink_to(real)
 
     assert drain_extract._reported_note(json.dumps({"uid": _U1, "path": str(link)}) + "\n") == (_U1, str(real.resolve()))
+
+
+# ---- codex round 5 ---------------------------------------------------------
+
+
+def test_codex5_1_a_run_told_the_engine_was_checked_does_not_probe_again(tmp_path):
+    slice_f = tmp_path / "slice.txt"
+    slice_f.write_text("# slice\nuser: x\n")
+    old_engine = _reflect_stub(tmp_path, tmp_path / "l", porcelain=False)   # a probe now would fail
+
+    summary = drain_extract.run(
+        slice_path=str(slice_f), transcript="/t.jsonl", session_id="s1", model="sonnet", timeout=30,
+        claude_bin=_claude_stub(tmp_path, _envelope({"actions": []})), reflect_bin=old_engine,
+        cwd=str(tmp_path), engine_checked=True)
+
+    assert summary["retryable_failure"] == 0 and summary["errors"] == []
+
+
+def test_codex5_3_the_mismatch_message_names_the_real_cause(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GLOBAL_LEARNINGS_PATH", "~/kb")             # the engine does not expand a literal ~
+    monkeypatch.delenv("REFLECT_LEARNINGS_DIR", raising=False)
+
+    with pytest.raises(drain_extract.KbMismatch) as err:
+        drain_extract.check_engine(_reflect_stub(tmp_path, tmp_path / "l"))
+
+    assert "literal ~" in str(err.value) and "not expanded" in str(err.value)
+    assert "REFLECT_LEARNINGS_DIR" not in str(err.value)             # it is not set
