@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -374,36 +375,63 @@ def _iter_docs(root: Path, kinds: list[str], result: ImportResult) -> Iterable[_
 # ── write path ───────────────────────────────────────────────────────────────
 
 
-def _bump_occurrences(dest: Path, occurrences: int) -> bool:
-    """Rewrite the ``occurrences`` frontmatter field on an existing doc; False when it could not be.
+def _next_count(content_hash: str, ledger_file: Optional[Path]) -> int:
+    entry = ledger_mod.load_ledger(ledger_file).get("entries", {}).get(content_hash, {})
+    return int(entry.get("count", 0)) + 1
 
-    The dedupe key (``content_hash``) is over title+body only, so touching a frontmatter field never
-    changes the hash. The rewrite compares the bytes it started from right before the replace and starts
-    over if an editor or another writer changed the note meanwhile; a note that is gone or unreadable is
-    reported to the caller (which then creates it again), never silently counted as imported.
+
+def _bump_occurrences(
+    dest: Path, content_hash: str, ledger_file: Optional[Path], *, must_carry_hash: bool = True,
+) -> tuple[str, str]:
+    """Count one more sighting of `content_hash` on the note `dest`: (status, reason).
+
+    status is "ok", "gone" (the file is truly absent), "changed" (it is another note now, or an editor
+    saved while we were building ours) or "unreadable" (reason says why). The count is read from the
+    ledger and the ledger entry is recorded inside the same notes lock as the rewrite, so two importers
+    can never leave the note and the ledger apart. The dedupe key (`content_hash`) is over title+body only,
+    so touching a frontmatter field never changes it; the replace compares the bytes it started from.
     """
-    for _attempt in range(3):
-        with note_identity.kb_write_lock(dest.parent, learnings_cli.WRITE_LOCK_WAIT_S):
-            raw = note_identity.read_bytes(dest)
-            if raw is None:
-                return False
-            try:
-                frontmatter, body = parse_frontmatter(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                return False
-            if not frontmatter:
-                return False
-            frontmatter["occurrences"] = occurrences
-            front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
-            try:
-                note_identity.write_note(
-                    dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"), expect=raw)
-                return True
-            except note_identity.NoteChanged:
-                continue
-            except OSError:
-                return False
-    return False
+    with note_identity.kb_write_lock(dest.parent, learnings_cli.WRITE_LOCK_WAIT_S):
+        raw = note_identity.read_bytes(dest)
+        if raw is None:
+            return ("unreadable", "the file cannot be read") if os.path.lexists(dest) else ("gone", "")
+        try:
+            frontmatter, body = parse_frontmatter(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return "unreadable", "its frontmatter cannot be read"
+        if not frontmatter:
+            return "unreadable", "its frontmatter cannot be read"
+        carried = frontmatter.get("content_hash")
+        if must_carry_hash and carried is not None and str(carried) != content_hash:
+            return "changed", ""                       # another note has this name now
+        frontmatter["occurrences"] = _next_count(content_hash, ledger_file)
+        front = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+        try:
+            note_identity.write_note(
+                dest, f"---\n{front}\n---\n\n{body.strip()}\n".encode("utf-8"), expect=raw)
+        except note_identity.NoteChanged:
+            return "changed", ""
+        except OSError as exc:
+            return "unreadable", f"it cannot be written ({exc})"
+        ledger_mod.record_occurrence(content_hash, dest.stem, path=ledger_file)
+        return "ok", ""
+
+
+_HASH_LINE = re.compile(r"(?m)^content_hash:[ \t]*['\"]?([^\s'\"#]+)")
+
+
+def _hash_in(text: str | None) -> str | None:
+    """The content_hash a note carries. A note whose keys cannot be read (mid-edit) still carries its
+    plain `content_hash:` line; seeing it keeps a re-import from making a second note for the same text."""
+    if not text or "content_hash" not in text:
+        return None
+    value = note_identity.identity(text).get("content_hash")
+    if value:
+        return value
+    if text.startswith("---"):
+        found = _HASH_LINE.search(text.split("\n---", 1)[0])
+        return found.group(1) if found else None
+    return None
 
 
 class _HashIndex:
@@ -450,7 +478,7 @@ class _HashIndex:
         except OSError:
             entries = []
         for entry in entries:
-            if not entry.name.endswith(".md") or entry.name.startswith("."):
+            if not entry.name.endswith(".md"):      # the same selection as note_identity.note_files()
                 continue
             try:
                 if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
@@ -463,8 +491,7 @@ class _HashIndex:
                 continue
             self._seen[entry.name] = stamp
             text = note_identity.read_text(Path(entry.path))
-            value = note_identity.identity(text).get("content_hash") if text and "content_hash" in text else None
-            self._remember(entry.name, value)
+            self._remember(entry.name, _hash_in(text))
         for gone in set(self._seen) - present:
             self._seen.pop(gone, None)
             self._forget(gone)
@@ -496,6 +523,52 @@ def _write_sidecar(dest: Path, content: str, frontmatter: dict) -> None:
             write_sidecar(dest, doc_entities)
     except Exception:  # noqa: BLE001 — sidecar generation is never fatal
         pass
+
+
+def _import_or_bump(
+    doc: _Doc, content_hash: str, legacy: Path, docs_dir: Path, index: _HashIndex, ledger_file: Optional[Path],
+) -> tuple[str, str] | None:
+    """None when a note already carrying this text took the sighting; else (doc_id, text) of the note made.
+
+    The existing note is found again after every change (another note may have taken its name, or it may
+    be gone); only a file that is truly absent is created again. A note that cannot be read, or that keeps
+    changing, fails this document with the reason: a second note for the same text is never the answer.
+    """
+    uid = okf.new_uid()
+    changed = 0
+    for _attempt in range(10):
+        indexed = index.get(content_hash)
+        dest = indexed or (legacy if note_identity.is_plain_note(legacy) else None)
+        if dest is not None:
+            status, why = _bump_occurrences(dest, content_hash, ledger_file, must_carry_hash=indexed is not None)
+            if status == "ok":
+                return None
+            if status == "unreadable":
+                raise OSError(f"{dest.name} cannot be read ({why}); the text was not imported again; "
+                              f"fix the note and run the import again")
+            if status == "changed":
+                changed += 1
+                if changed >= 3:
+                    raise OSError(f"{dest.name} changed {changed} times while it was being updated; "
+                                  f"run the import again")
+            index.drop(dest.name)       # re-read it (changed) or forget it (gone) before resolving again
+            index.refresh()
+            continue
+        doc_id = okf.note_stem(doc.title, uid)
+        target = docs_dir / f"{doc_id}.md"
+        try:
+            with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
+                index.refresh()          # reads only what another writer added or replaced
+                if index.get(content_hash) or note_identity.is_plain_note(legacy):
+                    continue             # imported meanwhile: that note takes the sighting
+                content = doc.render(doc_id, _next_count(content_hash, ledger_file), uid)
+                note_identity.create_note(target, content.encode("utf-8"))   # exclusive: never over another file
+                index.add(content_hash, target)
+                ledger_mod.record_occurrence(content_hash, doc_id, path=ledger_file)   # same lock as the create
+            return doc_id, content
+        except FileExistsError:
+            uid = okf.new_uid()
+    raise OSError("the notes kept changing while this text was imported; run the import again")
 
 
 def ingest(
@@ -534,47 +607,13 @@ def ingest(
                     result.new_doc_ids.append(okf.note_stem(doc.title, uid))
                 continue
 
-            prior = ledger_mod.load_ledger(ledger_file).get("entries", {}).get(hash_, {})
-            occurrences = int(prior.get("count", 0)) + 1
-            if dest is not None:
-                if _bump_occurrences(dest, occurrences):
-                    ledger_mod.record_occurrence(hash_, dest.stem, path=ledger_file)
-                    result.deduped += 1
-                    continue
-                index.drop(dest.name)       # gone or unreadable meanwhile: import it again, do not lose it
-                dest = None
-            uid = okf.new_uid()
-            doc_id = okf.note_stem(doc.title, uid)
-            taken_meanwhile = None
-            for _attempt in range(5):
-                dest = docs_dir / f"{doc_id}.md"
-                content = doc.render(doc_id, occurrences, uid)
-                try:
-                    with note_identity.kb_write_lock(docs_dir, learnings_cli.WRITE_LOCK_WAIT_S):
-                        # Whoever held the lock before us may have imported this very text.
-                        index.refresh()      # reads only what another writer added or replaced
-                        taken_meanwhile = index.get(hash_) or (
-                            legacy if note_identity.is_plain_note(legacy) else None)
-                        if taken_meanwhile is None:
-                            note_identity.create_note(dest, content.encode("utf-8"))  # exclusive: never over another file
-                            index.add(hash_, dest)       # recorded inside the lock that made it
-                    break
-                except FileExistsError:
-                    uid = okf.new_uid()
-                    doc_id = okf.note_stem(doc.title, uid)
-            else:
-                raise OSError("no free file name for the imported note")
-            if taken_meanwhile is not None:
-                if _bump_occurrences(taken_meanwhile, occurrences):
-                    ledger_mod.record_occurrence(hash_, taken_meanwhile.stem, path=ledger_file)
-                    result.deduped += 1
-                else:
-                    index.drop(taken_meanwhile.name)
-                    raise OSError(f"{taken_meanwhile.name} vanished while it was being updated; run the import again")
+            made = _import_or_bump(doc, hash_, legacy, docs_dir, index, ledger_file)
+            if made is None:
+                result.deduped += 1
                 continue
-            ledger_mod.record_occurrence(hash_, doc_id, path=ledger_file)
+            doc_id, content = made
             frontmatter, _ = parse_frontmatter(content)
-            _write_sidecar(dest, content, frontmatter or {})
+            _write_sidecar(docs_dir / f"{doc_id}.md", content, frontmatter or {})
             result.imported += 1
             result.new_doc_ids.append(doc_id)
         except Exception as exc:  # noqa: BLE001 — never let one doc abort the batch
