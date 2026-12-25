@@ -333,7 +333,9 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         from reflect_kb import outbox_merge
 
         outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
-        _write_state(sync_dir() / "config.json", json.dumps({"outbox": str(repo), "kb": str(kb_real)}))
+        config = _read_json(sync_dir() / "config.json", {})        # keep what other commands recorded (the hub)
+        config.update({"outbox": str(repo), "kb": str(kb_real)})
+        _write_state(sync_dir() / "config.json", json.dumps(config))
         if resolved is not None:
             _store_policy(resolved)
     return repo
