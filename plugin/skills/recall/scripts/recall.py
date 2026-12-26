@@ -699,7 +699,10 @@ class Learning:
 
     @property
     def id(self) -> str:
-        return self.frontmatter.get("id") or self.frontmatter.get("name") or "?"
+        raw = self.frontmatter.get("id") or self.frontmatter.get("name") or "?"
+        if _is_shared_copy(self) and not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", str(raw)):
+            return "?"                                        # another machine's text never goes in front of the label
+        return raw
 
     @property
     def title(self) -> str:
