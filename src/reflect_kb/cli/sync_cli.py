@@ -7,7 +7,7 @@ from pathlib import Path
 
 import click
 
-from reflect_kb import outbound, outbox, outbox_sync
+from reflect_kb import outbound, outbox, outbox_index, outbox_sync
 from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
@@ -183,7 +183,9 @@ def sync_policy(refresh: bool, kb: Path | None):
               help="The hub: a bare git repo in a local folder (path or file:// URL). Remembered after the first run.")
 @click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
               help="KB home: the directory that holds documents/ (default: the live KB)")
-def sync_now(hub: str | None, kb: Path | None):
+@click.option("--reindex", "reindex", is_flag=True,
+              help="Then bring the search index in line with the notes that came from other machines (needs the graph extra)")
+def sync_now(hub: str | None, kb: Path | None, reindex: bool):
     """Meet the other machines through a local hub: merge its main into this host's branch, then publish.
 
     Local only, no network: a hub that is not a local folder exits 2 ("remote sync arrives in
@@ -209,6 +211,15 @@ def sync_now(hub: str | None, kb: Path | None):
                 "held_list": "the held-back list is unreadable, nothing was published"}.get(result.reason, result.reason)
         click.echo(f"sync stopped: {said}", err=True)
         raise click.exceptions.Exit(1)
+    if reindex:
+        try:
+            done = outbox_index.update_index(_kb_root(kb))
+        except (outbox.OutboxError, ImportError) as exc:
+            click.echo(f"index: not updated ({exc})", err=True)
+            raise click.exceptions.Exit(1) from exc
+        if done is not None:
+            click.echo(f"index: {done.indexed} added; rebuilt: {'yes' if done.rebuilt else 'no'}; "
+                       f"{'complete' if done.complete else 'stopped early (' + str(done.stop_reason) + ')'}")
 
 
 @sync_group.command("status")

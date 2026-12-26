@@ -931,6 +931,27 @@ def reindex(force: bool, batch_size: Optional[int] = None, max_seconds: Optional
     repo = get_repo_path()
     live = repo / CACHE_DIR
     docs_dir = repo / DOCUMENTS_DIR
+    from reflect_kb import outbox, outbox_index
+
+    if outbox.outbox_repo() is not None and outbox._real(repo) == outbox.bound_kb():
+        # notes that came from other machines are indexed from the sync outbox: one job covers both
+        try:
+            done = outbox_index.update_index(
+                repo, force=force, batch_size=batch_size, max_seconds=max_seconds,
+                log=lambda m: console.print(f"[dim]{m}[/dim]"))
+        except reindex_job.ReindexBusy:
+            console.print("[yellow]Another reindex is running; skipping.[/yellow]")
+            return
+        except Exception as e:
+            console.print(f"\n[red]Indexing error: {e}[/red]")
+            sys.exit(1)
+        if done is not None:
+            console.print(f"\n[green]Indexed {done.indexed} new documents[/green] ({done.total} total)")
+            if done.indexed or done.rebuilt:
+                _sync_qmd()
+            if not done.complete:
+                sys.exit(REINDEX_INCOMPLETE_RC)
+            return
     if not any(docs_dir.glob("*.md")):
         console.print("[yellow]No documents to index.[/yellow]")
         return
