@@ -164,7 +164,8 @@ def test_a_time_budget_stops_the_update_and_keeps_the_record_of_what_is_indexed(
     synced_pair(fleet)
     result = update(fleet, "b", max_seconds=1e-9)
     assert result.complete is False
-    assert not (fleet.state("b") / "sync" / "incoming-indexed.json").exists()
+    tracked = json.loads((fleet.state("b") / "sync" / "incoming-indexed.json").read_text())
+    assert len(tracked) == 1                                                   # written before the run, so it is never behind the index
 
 
 def test_sync_now_can_update_the_index_and_reports_counts_only(fleet):
@@ -200,3 +201,59 @@ def test_reflect_reindex_covers_the_notes_from_other_machines_too(fleet):
     assert len(indexed_texts(fleet, "b")) == 1
     forced = CliRunner().invoke(cli, ["reindex", "--force"])                  # a forced rebuild keeps them
     assert forced.exit_code == 0 and len(indexed_texts(fleet, "b")) == 1
+
+
+# ================================================================ round 2: the label cannot be removed, the record cannot be lost
+
+
+def test_quoted_keys_cannot_take_the_label_off(fleet):
+    rel = synced_pair(fleet)
+    edit_as(fleet, "a", rel, lambda t: t.replace("\n---\n", '\n"shared_copy": false\n"source_host": ""\n---\n', 1))
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    update(fleet, "b")
+    keys = indexed_texts(fleet, "b")
+    assert keys
+    fm = yaml.safe_load(keys[0][len("doc-"):].split("---")[1])
+    assert fm["shared_copy"] is True and fm["source_host"] == host_of(fleet, "a")
+
+
+def test_a_note_whose_label_cannot_be_checked_is_not_indexed(fleet):
+    rel = synced_pair(fleet)
+    edit_as(fleet, "a", rel, lambda t: t.replace("\n---\n", "\nsource_host: x\nsource_host: y\n---\n", 1))   # repeated key
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    update(fleet, "b")
+    assert indexed_texts(fleet, "b") == []
+
+
+def test_a_lost_record_of_what_was_indexed_means_a_rebuild_so_a_retired_note_leaves(fleet):
+    rel = synced_pair(fleet)
+    fleet.add("a", "Second", body="gamma")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert update(fleet, "b").indexed == 2
+    (fleet.state("b") / "sync" / outbox_index.TRACKED).unlink()                   # the file is lost
+    edit_as(fleet, "a", rel, lambda t: t.replace("---\n", "---\nstatus: retired\n", 1))
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert update(fleet, "b").rebuilt is True
+    assert not any("alpha text" in k for k in indexed_texts(fleet, "b"))
+
+
+def test_a_run_that_stopped_early_does_not_hide_what_it_already_indexed(fleet):
+    rel = synced_pair(fleet)
+    fleet.add("a", "Second", body="gamma")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+
+    def stop_after_the_first_batch(n, cache):
+        raise KeyboardInterrupt
+
+    FakeEngine.on_batch = stop_after_the_first_batch
+    try:
+        update(fleet, "b", batch_size=1)
+    except BaseException:
+        pass
+    FakeEngine.on_batch = None
+    tracked = json.loads((fleet.state("b") / "sync" / outbox_index.TRACKED).read_text())
+    assert len(tracked) == 2                                                       # written before the run, a superset of what it did
+    edit_as(fleet, "a", rel, lambda t: t.replace("---\n", "---\nstatus: retired\n", 1))
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    update(fleet, "b")
+    assert not any("alpha text" in k for k in indexed_texts(fleet, "b"))
