@@ -29,7 +29,7 @@ from reflect_kb.outbox import OutboxError, git
 
 TRACKED = "incoming-indexed.json"
 _HOST_EMAIL = re.compile(r"^host-([0-9a-f]{16})@reflect-sync\.invalid$")
-_OURS = re.compile(r"(?i)^(source_host|shared_copy)\s*:")
+_OURS = re.compile(r"""(?i)^\s*["']?(source_host|shared_copy)["']?\s*:""")
 
 
 @dataclass
@@ -81,7 +81,19 @@ def label(text: str, host: str) -> str | None:
     if end is None:
         return None
     head = [line for line in lines[1:end] if not _OURS.match(line)]
-    return "\n".join([lines[0], f"source_host: {host}", "shared_copy: true", *head, *lines[end:]])
+    labelled = "\n".join([lines[0], *head, f"source_host: {host}", "shared_copy: true", *lines[end:]])
+    # The label is checked, not assumed: the text is read back and must be plain YAML (no repeated or escaped key
+    # that another reader could resolve differently) with our two keys at our values.
+    block = "\n".join([*head, f"source_host: {host}", "shared_copy: true"])
+    if outbound._yaml_shape_reason(block):
+        return None
+    try:
+        fm, _ = okf.parse_note(labelled)
+    except ValueError:
+        return None
+    if fm.get("source_host") != host or fm.get("shared_copy") is not True:
+        return None
+    return labelled
 
 
 def incoming_docs(repo: Path, kb: Path) -> list[dict]:
@@ -139,8 +151,14 @@ def update_index(
     incoming = incoming_docs(repo, kb)
     expected = {kit.doc_key(d["_full_content"]): d["_rel"] for d in incoming}
     path = outbox.sync_dir() / TRACKED
-    tracked = outbox._read_json(path, {})
-    leaving = bool(set(tracked) - set(expected))               # something this machine indexed is gone from its view
+    live = kb / "nano_graphrag_cache"
+    tracked = outbox._read_json(path, None)
+    if not isinstance(tracked, dict):                          # lost or unreadable: an index that may hold stale notes
+        tracked = {}
+        lost = bool(kit.indexed_keys(live))
+    else:
+        lost = False
+    leaving = lost or bool(set(tracked) - set(expected))       # something this machine indexed is gone from its view
     source_errors: list[str] = []
     if local_docs is None:
         from reflect_kb.cli import learnings_cli
@@ -148,13 +166,14 @@ def update_index(
         local_docs = learnings_cli.iter_documents(errors=source_errors)
     it = iter(local_docs)
     first = next(it, None)
-    live = kb / "nano_graphrag_cache"
     if first is None and not incoming:
         if leaving or force:
             kit.clear(live)                                    # nothing is left to index: the index must be empty too
         outbox._write_state(path, json.dumps({}))
         return IndexResult(rebuilt=leaving, total=0)
     docs = itertools.chain([] if first is None else [first], it, incoming)
+    # written BEFORE the run: whatever a stopped run indexed is on the list, so a later removal is still seen
+    outbox._write_state(path, json.dumps({**tracked, **expected}, sort_keys=True))
     result = reindex_job.run_reindex(
         live, docs, required_files=kit.required_files, source_errors=source_errors,
         text_of=lambda d: d["_full_content"],

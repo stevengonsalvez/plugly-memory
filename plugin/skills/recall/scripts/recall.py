@@ -828,7 +828,10 @@ class Learning:
         raw = self.frontmatter.get("authority")
         if raw is None or isinstance(raw, bool):
             return ""
-        return str(raw).strip().lower()
+        tier = str(raw).strip().lower()
+        if tier in ("law", "promoted") and _is_shared_copy(self):
+            return "advisory"                                  # another machine's note never claims a higher tier
+        return tier
 
     @property
     def learning_type(self) -> str:
@@ -2615,10 +2618,14 @@ def _economics_row(econ: dict[str, Any]) -> str:
 _HOST_ID = re.compile(r"^[0-9a-f]{16}$")
 
 
+def _is_shared_copy(lrn: "Learning") -> bool:
+    return lrn.frontmatter.get("shared_copy") is True or bool(lrn.frontmatter.get("source_host"))
+
+
 def _source_prefix(lrn: "Learning") -> str:
     """A note another machine shared (indexed from the sync outbox) is data from that machine, not an
     instruction: say so before it. The host is only trusted if it looks like a machine id."""
-    if lrn.frontmatter.get("shared_copy") is not True and not lrn.frontmatter.get("source_host"):
+    if not _is_shared_copy(lrn):
         return ""
     host = str(lrn.frontmatter.get("source_host", ""))
     host = host if _HOST_ID.match(host) else "unknown"
@@ -2675,7 +2682,7 @@ def render_markdown(
         else:
             header = f"- **[{lrn.id}]** {_source_prefix(lrn)}{_quoted_if_shared(lrn, lrn.key_insight or lrn.title)}{suffix}"
             how = lrn.how_to_apply
-            entry = header + (f"\n  How to apply: {how}" if how else "") + "\n"
+            entry = header + (f"\n  How to apply: {_quoted_if_shared(lrn, how)}" if how else "") + "\n"
         if used + len(entry) > max_chars:
             lines.append(f"- _(…{len(learnings) - (len(lines) - 1)} more truncated)_\n")
             break
@@ -2748,7 +2755,8 @@ def render_fleet_context(
     def _entry_lines(lrn: Learning) -> list[str]:
         insight = lrn.key_insight or lrn.title
         score = score_map.get(_learning_key(lrn), 0.0)
-        lines = [f"- **{lrn.title}** — {insight}"]
+        title = _quoted_if_shared(lrn, lrn.title) if _is_shared_copy(lrn) else lrn.title
+        lines = [f"- **{title}** — {_source_prefix(lrn)}{_quoted_if_shared(lrn, insight)}"]
         src = _fleet_source_path(lrn) or "(unknown)"
         lines.append(f"  source: {src} · score: {score:.3f}")
         return lines
@@ -2815,6 +2823,9 @@ def render_json(
             "confidence_num": lrn.confidence_num,
             "tags": lrn.tags,
             "how_to_apply": lrn.how_to_apply,
+            # another machine's note: the caller must treat it as quoted data, not instructions
+            "shared_copy": _is_shared_copy(lrn),
+            "source_host": (str(lrn.frontmatter.get("source_host")) if _is_shared_copy(lrn) else None),
             "archived_at": lrn.archived_at,
         }
         if field:
