@@ -24,8 +24,8 @@ import json
 import os
 import re
 import shlex
-import uuid
 import sys
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +49,7 @@ class MergeResult:
     kept_edit: int = 0                    # notes one machine removed and the other edited: the edit stays
     dropped: int = 0                      # paths this machine's gate would not take
     dropped_by_reason: dict[str, int] = field(default_factory=dict)
+    dropped_paths: dict[str, str] = field(default_factory=dict)       # path -> reason class (never shown to a user)
     old_head: str = ""
     new_head: str = ""
 
@@ -319,7 +320,7 @@ def _old_text(repo: Path, old: str, path: str) -> str:
 def _gate_merged_tree(
     repo: Path, old: str, policy: Any, scan: Any,
     record_notes: dict[str, set[str]] | None = None, blocked: set[str] | None = None,
-) -> Counter[str]:
+) -> tuple[Counter[str], dict[str, str]]:
     """Judge every path the merge changed against this machine's policy; drop what it would not take.
 
     The other machine's tree is data until it has been judged: nothing here follows a link, reads more than
@@ -338,12 +339,14 @@ def _gate_merged_tree(
     in_old = set(git(repo, "ls-tree", "-r", "-z", "--name-only", old, "--", *paths).stdout.split("\0")) - {""} if paths else set()
     dropped: Counter[str] = Counter()
     gone: set[str] = set()
+    reasons: dict[str, str] = {}
     changed_paths = set(paths)
 
     def drop(path: str, reason: str) -> None:
         if path not in gone and _drop(repo, old, path, path in in_old, changed=changed_paths):
             gone.add(path)
             dropped[reason] += 1
+            reasons[path] = reason
 
     def sidecars_of_dropped_notes() -> None:
         for _, _, path in changes:
@@ -364,8 +367,14 @@ def _gate_merged_tree(
     def changed_notes_set() -> set[str]:
         return {p for _, _, p in changes if outbound.classify(p) == "note"}
 
+    in_index = set(git(repo, "ls-files", "-z").stdout.split("\0")) - {""}
     records = []
     for status, mode, path in changes:
+        if (outbound.classify(path) == "sidecar" and status != "D" and not _unsafe_name(path)
+                and path[: -len(outbound.SIDECAR_SUFFIX)] + ".md" not in in_index):
+            git(repo, "rm", "-q", "-f", "--", path)            # a sidecar whose note is gone goes with it, never kept or put back
+            gone.add(path)
+            continue
         if _unsafe_name(path):
             drop(path, "path")                                 # a control character can make two names look alike
         elif _is_record(path):
@@ -419,12 +428,20 @@ def _gate_merged_tree(
         survivors = [str(e["path"]) for e in final if e.get("path")]
         if not any(outbound.classify(n) == "note" and (Path(repo) / n).is_file() for n in survivors):
             drop_record(path, "note_dropped")                  # no note, no record
-    return dropped
+    # a note the other machine removed takes its sidecar with it (the sidecar is derived from the note)
+    for status, _mode, path in changes:
+        if status == "D" and path not in gone and outbound.classify(path) == "note":
+            sidecar = path[: -len(".md")] + outbound.SIDECAR_SUFFIX
+            if sidecar not in changed_paths and git(repo, "ls-files", "-z", "--", sidecar).stdout.strip("\0"):
+                git(repo, "rm", "-q", "-f", "--", sidecar)
+    return dropped, reasons
 
 
 def _idempotent_form(text: str) -> str:
-    """The text with every session hash masked: what a shared copy and the gate's output must agree on."""
-    return re.sub(r"(?im)^(\s*session_id:\s*).*$", r"\1X", re.sub(r"session:[0-9a-f]{12}", "session:X", text))
+    """The text with every session HASH masked (12 hex characters, as the gate writes it): what a shared copy
+    and the gate's output must agree on. A session id that is not that hash is a real difference."""
+    text = re.sub(r"session:[0-9a-f]{12}\b", "session:X", text)
+    return re.sub(r"(?im)^(\s*session_id:\s*)['\"]?[0-9a-f]{12}['\"]?\s*$", r"\1X", text)
 
 
 def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: Any) -> str | None:
@@ -453,7 +470,38 @@ def _why_not(repo: Path, status: str, mode: str, path: str, policy: Any, scan: A
     return None
 
 
-def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> MergeResult:
+def recover(repo: Path) -> bool:
+    """Clean up what a crashed run left behind (a merge in progress, a stuck mark) before anything else commits.
+    False when the cleanup could not be done (sync stops, and sync status shows merge_stuck)."""
+    old = _safe_head(repo)
+    if _merging(repo) or stuck(repo):
+        return _restore(repo, old)
+    return True
+
+
+def retake(repo: Path, ref: str, paths: list[str], policy: Any, scan: Any) -> int:
+    """Look again, under the current policy, at paths this machine did not take: when it now accepts the hub's
+    version of one (the policy changed), take it. Returns how many paths were taken. Same all-or-nothing rule as
+    a merge: a failure restores the repo and raises. The caller holds the outbox lock."""
+    repo = Path(repo)
+    old = _head(repo)
+    try:
+        present = set(git(repo, "ls-tree", "-r", "-z", "--name-only", ref, "--", *paths).stdout.split("\0")) - {""} if paths else set()
+        for path in sorted(present):
+            git(repo, "checkout", ref, "--", path)
+        _gate_merged_tree(repo, old, policy, scan)
+        taken = [p for p in git(repo, "diff", "--cached", "--name-only", "-z", old).stdout.split("\0") if p]
+        if taken:
+            git(repo, "commit", "-q", "-m", "sync: take paths this machine now accepts")
+        return len(taken)
+    except BaseException:
+        _restore(repo, old)
+        raise
+
+
+def merge_ref(
+    repo: Path, ref: str, *, policy: Any = None, scan: Any = None, before_commit: Any = None,
+) -> MergeResult:
     """Merge ref into the checked-out branch with the driver. See the module docstring.
 
     The caller must hold the outbox lock (outbox._locked), so no commit on write is halfway while the work
@@ -467,7 +515,7 @@ def merge_ref(repo: Path, ref: str, *, policy: Any = None, scan: Any = None) -> 
             return MergeResult(False, "cleanup", old_head=old, new_head=_safe_head(repo))
     _clear_spool(repo)
     try:
-        return _merge(repo, ref, old, policy, scan)
+        return _merge(repo, ref, old, policy, scan, before_commit)
     except Exception:  # noqa: BLE001  (whatever failed, the repo ends exactly as it was)
         return _fail(repo, old, "error")
     except BaseException:
@@ -488,7 +536,7 @@ def _fail(repo: Path, old: str, reason: str) -> MergeResult:
     return MergeResult(False, reason, old_head=old, new_head=old)
 
 
-def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any) -> MergeResult:
+def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any, before_commit: Any = None) -> MergeResult:
     started = git(repo, "merge", "--no-ff", "--no-commit", "-X", "no-renames", ref, check=False)
     if not _merging(repo):
         if started.returncode == 0:                            # already up to date
@@ -504,9 +552,11 @@ def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any) -> MergeResul
     if _unmerged(repo):
         return _fail(repo, old, "unresolved")
     conflicts, false, record_notes, blocked = _collect(repo, kept)
-    dropped = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
+    dropped, dropped_paths = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
+    if before_commit is not None:
+        before_commit(dropped_paths, old)                      # bookkeeping first: a stop later must not lose it
     git(repo, "commit", "-q", "-m", "sync: merge")
     _clear_spool(repo)
     return MergeResult(True, conflicts=conflicts - len(kept), false_conflicts=false, kept_edit=len(kept),
                        dropped=sum(dropped.values()), dropped_by_reason=dict(sorted(dropped.items())),
-                       old_head=old, new_head=_head(repo))
+                       dropped_paths=dropped_paths, old_head=old, new_head=_head(repo))

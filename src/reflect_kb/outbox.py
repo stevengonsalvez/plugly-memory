@@ -55,7 +55,7 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
-    "cat-file",
+    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree",
 })
 
 # Every outbox starts from this one commit (empty tree, fixed author, fixed date, fixed message), so it has
@@ -164,6 +164,8 @@ def _update_state(**add: int) -> None:
         state[key] = int(state.get(key, 0)) + n
     if "commits" in add:
         state["last_commit"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    if "syncs" in add:
+        state["last_sync"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     _write_state(path, json.dumps(state))
 
 
@@ -231,6 +233,16 @@ def git(
     sub = next((a for a in args if not a.startswith("-")), "")
     if sub not in ALLOWED_GIT:
         raise OutboxError(f"git {sub or '(none)'} is not allowed in the outbox")
+    return _run_git(repo, args, check=check, env=env)
+
+
+def _run_git(
+    repo: Path, args: tuple[str, ...], *, check: bool = True, env: dict[str, str] | None = None,
+    extra: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Run git with the outbox's fixed configuration. Callers choose the subcommand: git() only allows the
+    local ones, outbox_sync._transfer is the one place that runs fetch and push, and only on a local path."""
+    sub = next((a for a in args if not a.startswith("-")), "")
     binary = shutil.which("git")
     if binary is None:
         raise OutboxError("git is not installed")
@@ -239,7 +251,7 @@ def git(
            "-c", f"core.attributesFile={os.devnull}", "-c", "commit.gpgsign=false",
            "-c", "core.symlinks=false",                 # git never makes a link in the outbox: a link becomes a plain file
            "-c", "user.name=reflect-sync", "-c", "user.email=reflect-sync@localhost",
-           "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *args]
+           "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *extra, *args]
     try:
         raw = subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S,
                              check=False, env={**_git_env(), **(env or {})})
@@ -321,7 +333,9 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         from reflect_kb import outbox_merge
 
         outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
-        _write_state(sync_dir() / "config.json", json.dumps({"outbox": str(repo), "kb": str(kb_real)}))
+        config = _read_json(sync_dir() / "config.json", {})        # keep what other commands recorded (the hub)
+        config.update({"outbox": str(repo), "kb": str(kb_real)})
+        _write_state(sync_dir() / "config.json", json.dumps(config))
         if resolved is not None:
             _store_policy(resolved)
     return repo
@@ -648,8 +662,9 @@ def _reconcile(repo: Path, kb: Path, policy: Any, scan: Any) -> dict[str, Any]:
     if not unreadable and not failed:              # only a complete walk proves a note is gone
         seen = {n.relative_to(kb).as_posix() for n in notes}
         failed_rels: set[str] = set()
+        own = set(_read_json(sync_dir() / "synced.json", {}))      # notes this machine gated: only these can be "deleted here"
         for rel in sorted(_head_notes(repo) - seen):
-            if os.path.lexists(kb / rel):
+            if os.path.lexists(kb / rel) or rel not in own:        # a note that came from another machine is not ours to remove
                 continue
             outcome = _attempt(repo, kb, kb / rel, policy, scan)
             if outcome is None:
@@ -709,6 +724,14 @@ def _current_policy() -> outbound.Policy | None:
         return outbound.load_policy(user_only=True)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _held_counts() -> tuple[int, int, bool]:
+    """(paths held back now, of those changed here since they were refused, whether the list is damaged)."""
+    from reflect_kb import outbox_sync
+
+    held, damaged = outbox_sync.held_list()
+    return len(held), sum(1 for e in held.values() if e.get("diverged")), damaged
 
 
 def _merge_stuck(repo: Path | None) -> bool:
@@ -784,4 +807,11 @@ def status() -> dict[str, Any]:
         "stale_locks_cleared": int(state.get("stale_locks_cleared", 0)),
         "commits": int(state.get("commits", 0)),
         "last_commit": state.get("last_commit"),
+        "sync": {
+            "syncs": int(state.get("syncs", 0)), "conflicts": int(state.get("conflicts", 0)),
+            "false_conflicts": int(state.get("false_conflicts", 0)), "kept_edit": int(state.get("kept_edit", 0)),
+            "dropped": _held_counts()[0], "diverged": _held_counts()[1], "held_list_damaged": _held_counts()[2],
+            "last_sync": state.get("last_sync"),
+            "hub": bool(_queue().read_config().get("hub")),
+        },
     }

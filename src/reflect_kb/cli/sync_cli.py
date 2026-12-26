@@ -7,7 +7,7 @@ from pathlib import Path
 
 import click
 
-from reflect_kb import outbound, outbox
+from reflect_kb import outbound, outbox, outbox_sync
 from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
@@ -178,6 +178,39 @@ def sync_policy(refresh: bool, kb: Path | None):
         raise click.exceptions.Exit(1)
 
 
+@sync_group.command("now")
+@click.option("--hub", "hub", type=str, default=None,
+              help="The hub: a bare git repo in a local folder (path or file:// URL). Remembered after the first run.")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_now(hub: str | None, kb: Path | None):
+    """Meet the other machines through a local hub: merge its main into this host's branch, then publish.
+
+    Local only, no network: a hub that is not a local folder exits 2 ("remote sync arrives in
+    slice 4"). Needs sync init first and the stored policy; refuses while a project-level sync
+    setting or REFLECT_SYNC_EXCLUDE_PROJECTS exists. Prints counts only.
+
+    Examples:
+        reflect sync now --hub ~/shared/kb-hub.git
+        reflect sync now
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    try:
+        result = outbox_sync.sync_now(_kb_root(kb), hub)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"conflicts: {result.conflicts}; false conflicts: {result.false_conflicts}; "
+               f"edits kept against a removal: {result.kept_edit}; not taken here: {result.not_taken}; "
+               f"retries: {result.retries}")
+    if not result.ok:
+        said = {"busy": "main kept moving (busy), try again",
+                "held_list": "the held-back list is unreadable, nothing was published"}.get(result.reason, result.reason)
+        click.echo(f"sync stopped: {said}", err=True)
+        raise click.exceptions.Exit(1)
+
+
 @sync_group.command("status")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
 def sync_status(as_json: bool):
@@ -218,6 +251,9 @@ def sync_status(as_json: bool):
     if report["stale_lock"]:
         click.echo("stale_lock: a git lock older than the git timeout is waiting to be cleared by the next write")
     click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")
+    s = report["sync"]
+    click.echo(f"syncs: {s['syncs']}; conflicts: {s['conflicts']}; false conflicts: {s['false_conflicts']}; "
+               f"not taken here: {s['dropped']}; last sync: {s['last_sync'] or 'never'}; hub: {'set' if s['hub'] else 'none'}")
     if _project_sync_refused():
         raise click.exceptions.Exit(2)
 
