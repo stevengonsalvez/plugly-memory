@@ -6,6 +6,10 @@ versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- The recall answer cache is invalidated by the configured KB (`GLOBAL_LEARNINGS_PATH`), not only by `~/.learnings`, so a saved answer no longer outlives an index change when another KB folder is used.
+
 ### Added
 
 - Sync slice 3b part 2a (#79): `reflect sync now --hub <folder>` merges a local hub's `main` into this machine's host branch with the merge driver, publishes the host branch and advances `main` (retried a few times if it moves), and `sync status` counts syncs, conflicts and false conflicts. Local folders only: any other hub exits 2 ("remote sync arrives in slice 4") before git runs; fetch and push exist in one function, on a local path, with network protocols and the hub's hooks off. A note this machine does not take (an exclusion, a secret, a refused edit) is put back on `main` as the hub has it, so one machine's setting never removes a note for the others. A note another machine removed takes its sidecar with it, and only a 12-character session hash is masked when judging a shared copy. Notes that came from other machines are indexed from the outbox (`sync now --reindex`, `reflect reindex`) with their source machine, leave the index when they are edited, removed, retired or held back here, and recall shows them as quoted data from that machine.

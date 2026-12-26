@@ -1039,8 +1039,10 @@ def _cache_dir() -> Path:
 
 
 def kb_last_modified() -> float:
-    """mtime of the GraphRAG cache dir — proxy for last KB write."""
-    kb = Path.home() / ".learnings" / "nano_graphrag_cache"
+    """mtime of the GraphRAG cache dir — proxy for last KB write. The KB is the configured one
+    ($GLOBAL_LEARNINGS_PATH), not always ~/.learnings: a saved answer must not outlive an index change."""
+    override = (getenv("GLOBAL_LEARNINGS_PATH") or "").strip()
+    kb = (Path(override) if override else Path.home() / ".learnings") / "nano_graphrag_cache"
     try:
         return kb.stat().st_mtime if kb.exists() else 0.0
     except OSError:
