@@ -15,7 +15,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from reflect_kb import outbox, outbox_merge, outbox_trust, sync_merge
+from reflect_kb import outbox, outbox_merge, outbox_sync, outbox_trust, sync_merge
 from reflect_kb.cli import learnings_cli
 from reflect_kb.cli.learnings_cli import cli
 
@@ -537,7 +537,9 @@ def test_a_refused_edit_does_not_put_this_machines_older_text_on_main(fleet):
         assert "version two" in text and "version one" not in text
 
 
-def test_a_note_another_machine_refuses_for_a_secret_stays_on_main(fleet):
+def test_a_note_another_machine_refuses_for_a_secret_stays_on_main(fleet, monkeypatch):
+    # the sender is a machine without the check before a push: this test is about what the receiver does
+    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
     two_machines(fleet)
     fleet.make("c")
     fleet.init("c")
@@ -576,7 +578,9 @@ def test_a_path_that_is_dropped_is_dropped_again_quietly_and_idle_syncs_make_no_
     assert (plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD"), plain_git(fleet.hub, "rev-parse", "main")) == heads
 
 
-def test_a_link_or_an_unsafe_name_is_not_put_back_on_main(fleet):
+def test_a_link_or_an_unsafe_name_is_not_put_back_on_main(fleet, monkeypatch):
+    # the sender is a machine without the check before a push: this test is about what the receiver does
+    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
     two_machines(fleet)
     fleet.add("a", "Good note")
     assert fleet.now("a").exit_code == 0
@@ -666,7 +670,9 @@ def shared_pair(fleet):
     return rel
 
 
-def test_a_refused_edit_with_an_accepted_older_copy_does_not_send_the_older_text(fleet):
+def test_a_refused_edit_with_an_accepted_older_copy_does_not_send_the_older_text(fleet, monkeypatch):
+    # the sender is a machine without the check before a push: this test is about what the receiver does
+    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
     rel = shared_pair(fleet)
     raw_edit(fleet, "a", rel, lambda t: t + "\nnew text v2 " + SECRET + "\n")        # v2 carries a secret: b refuses it
     assert fleet.now("a").exit_code == 0
@@ -678,7 +684,9 @@ def test_a_refused_edit_with_an_accepted_older_copy_does_not_send_the_older_text
     assert "v2" in plain_git(fleet.hub, "show", f"main:{rel}")                        # not after more syncs either
 
 
-def test_a_note_changed_here_since_the_refusal_is_held_back_and_counted_not_overwritten_silently(fleet):
+def test_a_note_changed_here_since_the_refusal_is_held_back_and_counted_not_overwritten_silently(fleet, monkeypatch):
+    # the sender is a machine without the check before a push: this test is about what the receiver does
+    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
     rel = shared_pair(fleet)
     raw_edit(fleet, "a", rel, lambda t: t + "\nnew text v2 " + SECRET + "\n")
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0

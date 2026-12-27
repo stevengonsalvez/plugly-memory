@@ -16,7 +16,7 @@ import yaml
 from click.testing import CliRunner
 from test_sync_now import Fleet, fleet, md, plain_git, signing, two_machines  # noqa: F401  (fleet is a fixture)
 
-from reflect_kb import outbox, outbox_hosts, outbox_trust
+from reflect_kb import outbox, outbox_hosts, outbox_sync, outbox_trust
 from reflect_kb.cli import sync_cli
 from reflect_kb.cli.learnings_cli import cli
 
@@ -1158,7 +1158,9 @@ def test_a_machine_confirmed_only_by_a_machine_that_is_no_longer_trusted_is_not_
     assert not outbox_trust._own_key_in(repo, "refs/sync/main", outbox_trust.trust_state(repo, ["refs/sync/main"]))
 
 
-def test_catching_up_with_the_own_branch_keeps_on_main_what_this_machine_does_not_take(fleet):
+def test_catching_up_with_the_own_branch_keeps_on_main_what_this_machine_does_not_take(fleet, monkeypatch):
+    # the sender is a machine without the check before a push: this test is about what the receiver does
+    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
     fleet.auto_trust = False
     fleet.make("a", exclude="secretproj")
     fleet.init("a")

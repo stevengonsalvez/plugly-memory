@@ -911,5 +911,6 @@ def status() -> dict[str, Any]:
             "dropped": _held_counts()[0], "diverged": _held_counts()[1], "held_list_damaged": _held_counts()[2],
             "last_sync": state.get("last_sync"),
             "hub": bool(_queue().read_config().get("hub")),
+            "remote": bool(_queue().read_config().get("remote")), "push_refused": int(state.get("push_refused", 0)),
         },
     }

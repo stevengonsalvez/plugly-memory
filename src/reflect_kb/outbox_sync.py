@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from reflect_kb import outbound, outbox, outbox_hosts, outbox_merge, outbox_trust
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_merge, outbox_remote, outbox_trust
 from reflect_kb.outbox import OutboxError, RemoteRefused, git
 
 RETRIES = 3                                   # how often main may move under us before we give up (busy)
@@ -43,6 +43,8 @@ class SyncResult:
     tip_host: str | None = None                # who wrote main's last commit (an id), when its key is known
     tip_fingerprint: str | None = None         # and the key that signed it (None: unsigned or not an ssh signature)
     unconfirmed: bool = False                  # this machine's key is not part of main yet: only its branch was pushed
+    removed_before_push: int = 0               # files the pre-push check removed (a count; never named)
+    push_refused: int = 0                      # 1 when a secret stopped the push
     tip_reason: str = ""                       # why main's tip was refused (see outbox_trust.Tip.reason)
     not_taken: int = 0                         # paths this machine holds back now
     old_head: str = ""
@@ -89,14 +91,21 @@ def _hub_has_main(hub: Path) -> bool:
     return git(hub, "rev-parse", "-q", "--verify", "refs/heads/main", check=False).returncode == 0
 
 
-def _transfer(repo: Path, op: str, hub: Path, *refspecs: str):
-    """The one place that fetches or pushes. op is "fetch" or "push"; hub is an absolute local folder.
-    Network protocols are off (only the file transport is allowed), the hub's hooks do not run (the
-    setting reaches the receiving process too), and there is no force: a "+" refspec is refused."""
-    if op not in ("fetch", "push") or not hub.is_absolute() or not hub.is_dir():
+def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: str):
+    """The one place that fetches or pushes. op is "fetch" or "push"; hub is an absolute local folder, or a Remote
+    (outbox_remote: only the protocol of that remote is allowed, no redirect, no credential helper, no prompt, and for
+    ssh only this machine's own key). For a local folder network protocols are off (only the file transport is allowed)
+    and the hub's hooks do not run (the setting reaches the receiving process too). There is no force: a "+" refspec
+    is refused, and so is anything that looks like an option."""
+    if op not in ("fetch", "push") or any(r.startswith("-") or (op == "push" and r.startswith("+")) for r in refspecs):
+        raise OutboxError("no forced push and no options in a refspec")
+    if isinstance(hub, outbox_remote.Remote) and hub.network:
+        extra, env = outbox_remote.transport(hub, outbox.signing_key())
+        return outbox._run_git(repo, (op, "-q", hub.spec, *refspecs), check=False, env=env, extra=extra)
+    if isinstance(hub, outbox_remote.Remote):
+        hub = Path(hub.spec)
+    if not hub.is_absolute() or not hub.is_dir():
         raise OutboxError("a transfer needs a local hub folder")
-    if any(r.startswith("+") for r in refspecs if op == "push"):
-        raise OutboxError("no forced push")
     binary = shutil.which("git")
     if binary is None:
         raise OutboxError("git is not installed")
@@ -329,6 +338,61 @@ def _catch_up_own_branch(repo: Path, branch: str, policy, scan, result: SyncResu
     return outbox_merge.merge_ref(repo, ref, policy=policy, scan=scan, before_commit=_remember(repo, result)).ok
 
 
+def _regated_path() -> Path:
+    return outbox.sync_dir() / "regated.json"
+
+
+def _regate_before_push(repo: Path, policy, scan, result: SyncResult) -> bool:
+    """The check at the boundary: every file in HEAD is judged by the stored policy just before anything is pushed. A file
+    this machine shared itself that is held now is removed in a signed commit; a secret stops the push (push_refused). A
+    file that came from another machine and is held now goes to the held-back list, so main keeps it. Blobs already
+    judged under this policy (here, or by the merge that took them) are not judged again. True when the push may go on."""
+    policy_hash = outbox._queue().read_policy()["hash"]
+    cache = outbox._read_json(_regated_path(), {})
+    judged = set(cache.get("ok", [])) if cache.get("policy") == policy_hash else set()
+    tree = {}
+    for line in filter(None, git(repo, "ls-tree", "-r", "-z", "HEAD", "--", "documents", "conflicts").stdout.split("\0")):
+        meta, _, path = line.partition("\t")
+        mode, _kind, blob = meta.split()
+        tree[path] = (mode, blob)
+    if outbox_trust._exists(repo, "refs/sync/main"):
+        for line in filter(None, git(repo, "ls-tree", "-r", "-z", "refs/sync/main", "--", "documents", "conflicts").stdout.split("\0")):
+            meta, _, path = line.partition("\t")
+            if path in tree and tree[path][1] == meta.split()[2]:
+                judged.add(meta.split()[2])               # the merge that took it judged it
+    bad: dict[str, str] = {}
+    for path, (mode, blob) in tree.items():
+        if blob in judged:
+            continue
+        if outbox_merge._is_record(path):
+            text, _why = outbound.read_capped(repo / path)
+            reason = outbox_merge._record_reason(text or "", policy, scan) if text is not None else "unreadable"
+        else:
+            reason = outbox_merge._why_not(repo, "M", mode, path, policy, scan)
+        if reason:
+            bad[path] = reason
+        else:
+            judged.add(blob)
+    outbox._write_state(_regated_path(), json.dumps({"policy": policy_hash, "ok": sorted(judged)}))
+    if not bad:
+        return True
+    own = set(outbox._read_json(outbox.sync_dir() / "synced.json", {}))
+    own |= {p[: -len(".md")] + outbound.SIDECAR_SUFFIX for p in own}
+    mine = sorted(p for p in bad if p in own or outbox_merge._is_record(p))
+    if mine:
+        git(repo, "rm", "-q", "-f", "--", *mine)
+        git(repo, "commit", "-q", "-m", "sync: remove what the gate holds before a push")
+        outbox._update_state(commits=1)
+    if any(p not in own and not outbox_merge._is_record(p) for p in bad):
+        hold_back_stricter(repo, policy, scan)
+    secret = any(r.startswith("secret") for r in bad.values())
+    result.removed_before_push += len(bad)
+    if secret:
+        outbox._update_state(push_refused=1)
+        result.push_refused += 1
+    return not secret
+
+
 def _fail(result: SyncResult, reason: str) -> SyncResult:
     result.ok, result.reason = False, reason
     return result
@@ -339,7 +403,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
     cfg = outbox._queue().read_config()
     spec = hub_spec if hub_spec is not None else cfg.get("hub")
     if not spec:
-        raise OutboxError("no hub given: run sync now --hub <folder> once")
+        raise OutboxError("no hub given: run sync now --hub <folder> once (a stored remote is not used yet: syncing with it comes in a later part)")
     hub = parse_hub(spec)                                  # refuses a URL before anything else runs
     repo = outbox.outbox_repo()
     if repo is None:
@@ -399,6 +463,8 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
                 outbox_trust.advance_accepted(repo, tip.sha)       # main moves forward from here
+            if not _regate_before_push(repo, policy, scan, result):
+                return _fail(result, "push_refused")      # a secret was about to leave: nothing was pushed
             publish = _publish_commit(repo, has_main) if member else None
             if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
                 return _fail(result, "push")

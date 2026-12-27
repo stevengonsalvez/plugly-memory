@@ -8,7 +8,7 @@ from pathlib import Path
 
 import click
 
-from reflect_kb import outbound, outbox, outbox_hosts, outbox_index, outbox_sync, outbox_trust
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_index, outbox_remote, outbox_sync, outbox_trust
 from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
@@ -213,7 +213,8 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
         said = {"busy": "main kept moving (busy), try again",
                 "held_list": "the held-back list is unreadable, nothing was published",
                 "untrusted_tip": _untrusted_tip_text(result),
-                "unsigned_tip": "the commit to publish is not signed by this machine's key, so it was not pushed to main"}.get(
+                "unsigned_tip": "the commit to publish is not signed by this machine's key, so it was not pushed to main",
+                "push_refused": "a secret was found in a file about to be pushed: nothing was pushed and the file was removed; sync again"}.get(
                     result.reason, result.reason)
         click.echo(f"sync stopped: {said}", err=True)
         raise click.exceptions.Exit(1)
@@ -281,7 +282,8 @@ def sync_status(as_json: bool):
     click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")
     s = report["sync"]
     click.echo(f"syncs: {s['syncs']}; conflicts: {s['conflicts']}; false conflicts: {s['false_conflicts']}; "
-               f"not taken here: {s['dropped']}; last sync: {s['last_sync'] or 'never'}; hub: {'set' if s['hub'] else 'none'}")
+               f"not taken here: {s['dropped']}; last sync: {s['last_sync'] or 'never'}; hub: {'set' if s['hub'] else 'none'}; "
+               f"remote: {'set' if s['remote'] else 'none'}; push refused: {s['push_refused']}")
     if _project_sync_refused():
         raise click.exceptions.Exit(2)
 
@@ -314,6 +316,38 @@ def _need_outbox() -> Path:
         click.echo("run reflect sync init first", err=True)
         raise click.exceptions.Exit(2)
     return repo
+
+
+@sync_group.group("remote")
+def sync_remote():
+    """The remote the machines of one owner share (stored in the sync config, never in a note)."""
+
+
+@sync_remote.command("set")
+@click.argument("url")
+def sync_remote_set(url: str):
+    """Store the remote address: ssh://host/path, user@host:path or https://host/path, without credentials.
+
+    A private repository that only your machines can write. This part only stores and checks the address (the address is
+    never shown again, not in sync status either); syncing with it comes in a later part. The deploy key of each
+    machine is its signing key (reflect sync status shows its fingerprint).
+
+    Examples:
+        reflect sync remote set git@github.com:me/kb.git
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    _need_outbox()
+    try:
+        outbox_remote.parse_remote(url)
+    except outbox.OutboxError as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    config = outbox._read_json(outbox.sync_dir() / "config.json", {})
+    config["remote"] = url
+    outbox._write_state(outbox.sync_dir() / "config.json", json.dumps(config))
+    click.echo("remote stored. Owner's checklist: a private repository, no collaborators, one deploy key per machine "
+               "(its signing key) with write access, no other keys or tokens on it, no CI that can push.")
 
 
 @sync_group.command("hosts")
