@@ -284,15 +284,40 @@ def cat_blobs(repo: Path, specs: list[str]) -> dict[str, bytes]:
     return found
 
 
+def blob_sizes(repo: Path, specs: list[str]) -> dict[str, int]:
+    """spec -> size in bytes for each object that exists (git cat-file --batch-check: nothing is read). A git failure raises."""
+    if not specs:
+        return {}
+    done = git(repo, "cat-file", "--batch-check", input="".join(f"{s}\n" for s in specs).encode(), check=False)
+    if done.returncode != 0:
+        raise OutboxError("git cat-file failed: nothing was checked")
+    sizes: dict[str, int] = {}
+    for spec, line in zip(specs, done.stdout.splitlines(), strict=False):
+        head = line.split()
+        if len(head) == 3 and head[2].isdigit():
+            sizes[spec] = int(head[2])
+    return sizes
+
+
 def signing_key() -> Path | None:
     """This machine's private signing key, once sync init made it."""
     key = sync_dir() / SIGNING_DIR / "key"
     return key if key.is_file() else None
 
 
+_REKEYING = False
+
+
+def rekey_pending() -> bool:
+    """A rekey stopped halfway: the key and id may be the new ones while the branch is still the old one."""
+    return (sync_dir() / "rekey.json").exists()
+
+
 def _signing_config(sub: str, args: tuple[str, ...]) -> tuple[str, ...]:
     """git settings that sign every commit with this machine's key. A commit that cannot be signed is refused
     (it is queued and retried like any failed commit): nothing is ever committed unsigned by accident."""
+    if sub in ("commit", "commit-tree") and rekey_pending() and not _REKEYING and NO_SIGN not in args:
+        raise OutboxError("a rekey did not finish: run reflect sync rekey")
     key = signing_key()
     if key is not None:
         return ("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "-c", "commit.gpgsign=true")

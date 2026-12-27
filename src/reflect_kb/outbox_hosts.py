@@ -6,7 +6,9 @@ so a run that failed halfway is finished by running it again."""
 from __future__ import annotations
 
 import contextlib
+import json
 import re
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,56 +18,116 @@ from reflect_kb import outbound, outbox
 from reflect_kb.outbox import OutboxError, git
 from reflect_kb.outbox_trust import (
     CONFIRM_KEY, HOST_REFS, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, _folder, _is_ancestor,
-    _rev_list, _save_trust, _seen_hosts, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
+    PUSHED_REFS, _rev_list, _save_trust, _seen_hosts, _trust_path, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
     parse_host_file, public_key, trust_state,
 )
 
 
-def rekey(repo: Path) -> tuple[str, str, str]:
-    """A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key. Its tree
-    is this machine's current tree (notes not yet shared stay) and its parent is the last accepted main (the shared
-    root when there is none), so no commit of the old key is below it. The old id and branch stay as they are: the owner
-    trusts the new id and revokes the old one. A lost trust list is the same: it starts again with an empty list. Caller holds the outbox lock.
-    Returns (old id, new id, new fingerprint)."""
+class PendingDecisionsError(TrustError):
+    """A trust or revoke decision of this machine was not published yet: after a rekey nobody would ever get it."""
+
+
+def _rekey_journal() -> Path:
+    return outbox.sync_dir() / "rekey.json"
+
+
+def _unpublished_decisions(repo: Path) -> list[str]:
+    """Commits on this branch with a Sync-Confirm or Sync-Revoke line that neither the hub's copy of this machine's branch (what
+    it pushed) nor the main it accepted has."""
+    revs = ["HEAD"]
+    for ref in (f"{PUSHED_REFS}/{outbox.host_id()}", accepted_main() if _try_accepted() else None):
+        if ref and _exists(repo, ref):
+            revs.append(f"^{ref}")
+    return _rev_list(repo, revs, "-E", f"--grep=^({CONFIRM_KEY}|{REVOKE_KEY}): ")
+
+
+def _try_accepted() -> bool:
     try:
-        accepted, lost = accepted_main(), False
-    except OutboxError:                                        # a lost trust list: this machine starts again as a new one
-        accepted, lost = None, True
-    old_id, old_fp = outbox.host_id(), own_fingerprint()
-    revoked_by_me = {fp: h for signer, h, fp, _s in _trailers(repo, ["HEAD"])[1] if signer == old_fp}    # #104: kept as advice
-    parent = accepted if accepted and _exists(repo, accepted) else git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
-    folder = _folder()
-    aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old_fp[len("SHA256:"):])[:12])
-    aside.mkdir(mode=0o700, exist_ok=True)
-    for name in ("key", "key.pub"):
-        (folder / name).replace(aside / name)
-    (outbox.sync_dir() / "host-id").replace(outbox.sync_dir() / f"host-id.{old_id}")
-    new_id = outbox.host_id()                                  # made on first use
-    ensure_key(new_id)
-    if lost:
-        start_trust_list()                                     # empty: nothing is trusted until the owner types a fingerprint
-    if revoked_by_me:                                          # not trust: only a warning when a key it revoked comes back (see confirm_host)
-        data = load_trust()
-        data["advisory"] = {**data.get("advisory", {}), **revoked_by_me}
-        _save_trust(data)
-    rel = f"{HOSTS_DIR}/{new_id}.yaml"
-    scratch = outbox.sync_dir() / "rekey.index"
-    env = {"GIT_INDEX_FILE": str(scratch)}
+        return accepted_main() is not None
+    except OutboxError:
+        return False
+
+
+def rekey(repo: Path, *, anyway: bool = False) -> tuple[str, str, str]:
+    """A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key. Its tree is this
+    machine's current tree (notes not yet shared stay) and its parent is the last accepted main (the shared root when there is
+    none), so no commit of the old key is below it. The old id and branch stay as they are: the owner trusts the new id and
+    revokes the old one. A lost trust list is the same: it starts again with an empty list. Refused while a trust or revoke
+    decision of this machine is unpublished (run sync now first; anyway skips that). The steps are written to a journal first, so
+    a run that stopped can be run again: it finishes the same rotation (the same new id, the same old id) and never starts
+    another. Caller holds the outbox lock. Returns (old id, new id, new fingerprint)."""
+    journal = _rekey_journal()
+    state = outbox._read_json(journal, None)
+    if not (isinstance(state, dict) and all(isinstance(state.get(k), str) for k in ("old_id", "old_fp", "new_id", "parent"))):
+        try:
+            accepted, lost = accepted_main(), False
+        except OutboxError:                                    # a lost trust list: this machine starts again as a new one
+            accepted, lost = None, True
+        if not anyway and _unpublished_decisions(repo):
+            raise PendingDecisionsError("a trust or revoke decision of this machine has not been published: run reflect sync now first "
+                                        "(or rekey with --anyway, and repeat the decision from the new machine)")
+        old_fp = own_fingerprint()
+        state = {
+            "old_id": outbox.host_id(), "old_fp": old_fp, "new_id": secrets.token_hex(8), "lost": lost,
+            "parent": accepted if accepted and _exists(repo, accepted) else git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0],
+            "revoked": {fp: h for signer, h, fp, _s in _trailers(repo, ["HEAD"])[1] if signer == old_fp},    # #104: kept as advice
+        }
+        outbox._write_state(journal, json.dumps(state))
+    old_id, old_fp, new_id = state["old_id"], state["old_fp"], state["new_id"]
+    outbox._REKEYING = True
     try:
-        git(repo, "read-tree", "HEAD", env=env)
-        blob = git(repo, "hash-object", "-w", "--stdin", input=yaml.safe_dump({"id": new_id, "key": public_key()}, sort_keys=True).encode(),
-                   env=env).stdout.strip()
-        git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}", env=env)
-        tree = git(repo, "write-tree", env=env).stdout.strip()
+        folder = _folder()
+        aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old_fp[len("SHA256:"):])[:12])
+        host_file = outbox.sync_dir() / "host-id"
+        if (folder / "key").exists() and own_fingerprint() == old_fp:                     # each step checks first, so a rerun skips what is done
+            aside.mkdir(mode=0o700, exist_ok=True)
+            for name in ("key", "key.pub"):
+                if (folder / name).exists():
+                    (folder / name).replace(aside / name)
+        if host_file.exists() and host_file.read_text(encoding="utf-8").strip() == old_id:
+            host_file.replace(outbox.sync_dir() / f"host-id.{old_id}")
+        if not host_file.exists():
+            outbox._write_state(host_file, new_id + "\n")
+        if outbox.host_id() != new_id:
+            raise OutboxError("this machine's id is not the one the rekey made: nothing was changed further")
+        ensure_key(new_id)
+        if state.get("lost") and not state.get("trust_made"):
+            try:
+                load_trust()
+            except OutboxError:                                # still unreadable: the damaged file is set aside, then a new empty list
+                damaged = _trust_path()
+                if damaged.exists():
+                    damaged.replace(damaged.with_name(f"trust.json.damaged-{old_id}"))
+                start_trust_list()                             # empty: nothing is trusted until the owner types a fingerprint
+            state["trust_made"] = True                         # a rerun never empties a list this rekey already made
+            outbox._write_state(journal, json.dumps(state))
+        if state.get("revoked"):                               # not trust: only a warning when a key it revoked comes back (see confirm_host)
+            data = load_trust()
+            data["advisory"] = {**data.get("advisory", {}), **state["revoked"]}
+            _save_trust(data)
+        branch = f"{outbox.BRANCH_PREFIX}{new_id}"
+        if not _exists(repo, f"refs/heads/{branch}"):
+            rel = f"{HOSTS_DIR}/{new_id}.yaml"
+            scratch = outbox.sync_dir() / "rekey.index"
+            env = {"GIT_INDEX_FILE": str(scratch)}
+            try:
+                git(repo, "read-tree", "HEAD", env=env)
+                blob = git(repo, "hash-object", "-w", "--stdin", input=yaml.safe_dump({"id": new_id, "key": public_key()}, sort_keys=True).encode(),
+                           env=env).stdout.strip()
+                git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}", env=env)
+                tree = git(repo, "write-tree", env=env).stdout.strip()
+            finally:
+                scratch.unlink(missing_ok=True)
+            sha = git(repo, "commit-tree", "-S", tree, "-p", state["parent"], "-m", "sync: new key").stdout.strip()
+            git(repo, "update-ref", f"refs/heads/{branch}", sha)
+            outbox._update_state(commits=1)
+        git(repo, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        git(repo, "reset", "-q", "--hard", "HEAD")
+        result = (old_id, new_id, own_fingerprint())
+        journal.unlink(missing_ok=True)
     finally:
-        scratch.unlink(missing_ok=True)
-    sha = git(repo, "commit-tree", "-S", tree, "-p", parent, "-m", "sync: new key").stdout.strip()
-    branch = f"{outbox.BRANCH_PREFIX}{new_id}"
-    git(repo, "update-ref", f"refs/heads/{branch}", sha)
-    git(repo, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
-    git(repo, "reset", "-q", "--hard", "HEAD")
-    outbox._update_state(commits=1)
-    return old_id, new_id, own_fingerprint()
+        outbox._REKEYING = False
+    return result
 
 
 def stage_host_file(repo: Path) -> str | None:

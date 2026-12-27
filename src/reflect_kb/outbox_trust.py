@@ -41,12 +41,14 @@ CONFIRM_KEY, REVOKE_KEY = "Sync-Confirm", "Sync-Revoke"
 HOST_PATH = re.compile(r"hosts/([0-9a-f]{16})\.yaml")
 FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+REPLACE_KEY = "Sync-Replace"
 RECLAIM_KEY = "Sync-Reclaim"
 NO_MAIN = "0" * 40                                          # the bad sha of a reclaim when the hub had no main
 _RECLAIM = re.compile(rf"{RECLAIM_KEY}: ([0-9a-f]{{40}}|[0-9a-f]{{64}}) ([0-9a-f]{{16}}|SHA256:[A-Za-z0-9+/]{{43}}|unknown)")
 _TRAILER = re.compile(r"(Sync-Confirm|Sync-Revoke): ([0-9a-f]{16}) (SHA256:[A-Za-z0-9+/]{43})")
 MAX_HOST_FILE, MAX_HOST_FILES, MIN_GIT, _BATCH = 1024, 256, (2, 34), 100
 _ED25519 = struct.pack(">I", 11) + b"ssh-ed25519"
+PUSHED_REFS = "refs/sync/pushed"                           # the last tip of its own branch this machine pushed (set only by this machine)
 HOST_REFS = "refs/sync/hosts"                                 # other machines' branches, fetched as data only
 
 
@@ -191,7 +193,7 @@ def load_trust() -> dict:
             raise ValueError("accepted")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise OutboxError("the trust list is missing or unreadable: no sync runs until it is restored "
-                          "(reflect sync init makes a new one from the history; pinned keys must be typed again)") from exc
+                          "(restore it, or run reflect sync rekey to start again as a new machine; pinned keys must be typed again)") from exc
     return data
 
 
@@ -496,24 +498,33 @@ def _own_key_in(repo: Path, ref: str, state: TrustState) -> bool:
 
 def _writers(repo: Path) -> tuple[dict[str, str], dict[str, str]]:
     """(path -> the commit that first added it, path -> the newest commit that wrote it), in one walk of the history. A
-    merge writes nothing and a rename adds nothing. Record boundaries carry a random token, so a path cannot fake one."""
+    merge writes nothing, except a replacement commit (it stands for commits of this machine that were never pushed, and
+    carries the line Sync-Replace): what it wrote is what differs from all its parents. A rename adds nothing. Record
+    boundaries carry a random token, so a path cannot fake one."""
     token = secrets.token_hex(8)
     start, end = f"S{token}", f"E{token}"
-    out = git(repo, "log", "--no-merges", "-M", "--name-status", "-z", f"--format=%x00{start}%x00%H%x00{end}", "HEAD").stdout
+    out = git(repo, "log", "-M", "-c", "--name-status", "-z",
+              f"--format=%x00{start}%x00%H%x00%P%x00%(trailers:key={REPLACE_KEY},valueonly)%x00{end}", "HEAD").stdout
     adds: dict[str, str] = {}
     last: dict[str, str] = {}
     for chunk in out.split(f"\0{start}\0")[1:]:                # newest first
-        sha, _, rest = chunk.partition(f"\0{end}")
+        head, _, rest = chunk.partition(f"\0{end}")
+        sha, _, tail = head.partition("\0")
+        parents, _, replaces = tail.partition("\0")
         if not _SHA.fullmatch(sha):
             continue
+        counts = len(parents.split())
+        counted = counts <= 1 or bool(replaces.strip())          # a plain merge writes nothing
         tokens = iter(rest.lstrip("\0\n").split("\0"))
         for status in tokens:
             if not status:
                 continue
-            names = [next(tokens, "") for _ in range(2 if status[0] in "RC" else 1)]
-            if status[0] != "D":
+            names = [next(tokens, "") for _ in range(2 if status[0] in "RC" and counts <= 1 else 1)]
+            if not counted:
+                continue
+            if status[0] != "D" and "D" not in status:
                 last.setdefault(names[-1], sha)
-            if status[0] == "A":
+            if status[0] == "A" and set(status) == {"A"}:
                 adds[names[0]] = sha                           # the oldest add is the one left at the end
     return adds, last
 

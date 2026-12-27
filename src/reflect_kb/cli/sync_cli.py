@@ -575,13 +575,17 @@ def sync_trust(host: str, kb: Path | None):
 @sync_group.command("rekey")
 @click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
               help="KB home: the directory that holds documents/ (default: the live KB)")
-def sync_rekey(kb: Path | None):
+@click.option("--anyway", "anyway", is_flag=True, help="Rekey although a trust or revoke decision of this machine was not published")
+def sync_rekey(kb: Path | None, anyway: bool):
     """Give this machine a new id and a new key. This is how a revoked machine comes back.
 
     A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key, whose tree
     is this machine's current tree and whose parent is the last main this machine accepted. The old id and branch stay.
     The owner trusts the new id on a machine that is trusted (reflect sync trust <new id>, typing the fingerprint
-    printed here) and revokes the old id there. Run it yourself in a terminal.
+    printed here) and revokes the old id there. Run it yourself in a terminal. It is refused while a trust or revoke decision of
+    this machine is unpublished (run sync now first). A rekey that stopped can be run again: it finishes the same rotation. The
+    old private key is kept in a private old-* folder of the state folder (nothing needs it any more; remove it by hand once
+    the old id is revoked everywhere).
 
     Examples:
         reflect sync rekey
@@ -593,7 +597,7 @@ def sync_rekey(kb: Path | None):
         raise click.exceptions.Exit(2)
     _need_outbox()
     try:
-        old_id, new_id, fingerprint = outbox_sync.rekey_machine(_kb_root(kb))
+        old_id, new_id, fingerprint = outbox_sync.rekey_machine(_kb_root(kb), anyway=anyway)
     except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
