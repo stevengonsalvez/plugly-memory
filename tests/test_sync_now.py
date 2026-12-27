@@ -320,8 +320,9 @@ def test_neighbouring_key_edits_are_counted_as_false_conflicts(fleet):
     assert fleet.sync("a", "init", "--commit-existing").exit_code == 0
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
     uid = yaml.safe_load(fleet.note("a", "Shared note").read_text().split("---")[1])["uid"]
-    fleet.add("a", "Shared note", tag="changed-on-a", owner="x", uid=uid)
-    fleet.add("b", "Shared note", tag="start", owner="changed-on-b", uid=uid)
+    stamp = "2026-01-01T00:00:00Z"                                    # one fixed time: the edits' own generated.at (the source file's mtime) would differ when a second ticks over
+    fleet.add("a", "Shared note", tag="changed-on-a", owner="x", uid=uid, created=stamp)
+    fleet.add("b", "Shared note", tag="start", owner="changed-on-b", uid=uid, created=stamp)
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
     report = fleet.status("b")["sync"]
     assert report["false_conflicts"] == 1 and report["conflicts"] == 0 and report["syncs"] == 2

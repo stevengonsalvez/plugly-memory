@@ -185,7 +185,7 @@ def test_status_shows_pushes_pulls_refusals_and_the_remote(fleet):
     assert "refused" not in str(shown["last_push"])
 
 
-def test_a_machine_that_published_on_the_old_hub_after_the_others_moved_is_told_why(fleet):
+def test_a_machine_that_synced_with_the_old_hub_after_the_others_moved_can_still_move(fleet):
     settled(fleet)
     new = new_remote(fleet)
     for n in "cb":
@@ -193,8 +193,87 @@ def test_a_machine_that_published_on_the_old_hub_after_the_others_moved_is_told_
     fleet.add("c", "On the new remote")
     assert fleet.sync("c", "now").exit_code == 0
     fleet.add("a", "On the old hub")
-    assert fleet.now("a").exit_code == 0                                                              # a keeps working with the old hub
+    assert fleet.now("a").exit_code == 0                                       # its agents kept syncing until the owner got there
     done = move(fleet, "a", new)
-    assert done.exit_code == 2 and "does not continue the main this machine accepted" in done.output
+    assert done.exit_code == 0 and "two mains were joined" in done.output, done.output
+    for n in "acbacb":
+        again = fleet.sync(n, "now")
+        assert again.exit_code == 0, (n, again.output)
+    assert [len(md(fleet, n)) for n in "abc"] == [5, 5, 5]
+
+
+def test_setting_the_same_remote_again_keeps_who_is_still_missing(fleet):
+    settled(fleet)
+    new = new_remote(fleet)
+    assert move(fleet, "a", new).exit_code == 0
+    first = status(fleet, "a")["sync"]["previous_hub"]
+    assert move(fleet, "a", new).exit_code == 0
+    assert status(fleet, "a")["sync"]["previous_hub"] == first == {"pending": 2}
+
+
+def test_a_second_move_right_after_the_first_loses_nothing(fleet):
+    settled(fleet)
+    one, two = new_remote(fleet, "one.git"), new_remote(fleet, "two.git")
+    fleet.add("a", "Na")
+    assert move(fleet, "a", one).exit_code == 0 and fleet.sync("a", "now").exit_code == 0
+    fleet.add("b", "Nb")
+    assert move(fleet, "b", two).exit_code == 0                                # b was given another address by mistake
+    assert fleet.sync("b", "now").exit_code == 0
+    done = move(fleet, "b", one)
+    assert done.exit_code == 0, done.output
+    assert move(fleet, "c", one).exit_code == 0
+    for n in "abcabc":
+        again = fleet.sync(n, "now")
+        assert again.exit_code == 0, (n, again.output)
+    assert [len(md(fleet, n)) for n in "abc"] == [5, 5, 5]
+
+
+def test_a_sibling_main_with_a_revoked_writer_in_it_is_refused(fleet):
+    settled(fleet)
+    cid, _ = machine(fleet, "c")
+    assert fleet.now("a").exit_code == 0
+    before = plain_git(fleet.hub, "rev-parse", "main").strip()
+    assert fleet.sync("a", "revoke", cid, "--anyway").exit_code == 0
+    assert fleet.now("a").exit_code == 0                                       # a's accepted main carries the revoke
+    tree = plain_git(fleet.hub, "rev-parse", f"{before}^{{tree}}").strip()
+    by_c = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", before, "-m", "from the revoked machine").strip()
+    sibling = plain_git(fleet.hub, *signing(fleet, "b"), "commit-tree", "-S", tree, "-p", by_c, "-m", "b carries it").strip()
+    new = new_remote(fleet)
+    plain_git(fleet.hub, "push", "-q", str(new), f"{sibling}:refs/heads/main")
+    done = move(fleet, "a", new)
+    assert done.exit_code == 2 and "does not continue" in done.output
     assert "remote" not in json.loads((fleet.state("a") / "sync" / "config.json").read_text())
-    assert len(md(fleet, "a")) == 4                                                                   # and nothing of its own was lost
+
+
+def test_a_machine_that_holds_back_a_project_follows_a_machine_that_shares_it_all(fleet):
+    fleet.make("a")
+    fleet.make("b", exclude="secretproj")
+    for n in "ab":
+        fleet.init(n)
+    fleet.add("a", "Held on b", project="secretproj")
+    fleet.add("a", "Open")
+    for n in "abab":
+        assert fleet.now(n).exit_code == 0
+    new = new_remote(fleet)
+    first = move(fleet, "b", new)
+    assert first.exit_code == 2 and "shares every project moves first" in first.output
+    assert "remote" not in json.loads((fleet.state("b") / "sync" / "config.json").read_text()) and refs(new) == []
+    assert move(fleet, "a", new).exit_code == 0
+    assert move(fleet, "b", new).exit_code == 0                                                       # it follows
+    for n in "abab":
+        assert fleet.sync(n, "now").exit_code == 0, n
+
+
+def test_a_stranger_is_not_waited_for(fleet):
+    settled(fleet)
+    fleet.now("x")                                                                                    # x pushes its branch: a host nobody trusts
+    for n in "abc":
+        assert fleet.now(n).exit_code == 0
+    new = new_remote(fleet)
+    assert move(fleet, "a", new).exit_code == 0
+    assert status(fleet, "a")["sync"]["previous_hub"] == {"pending": 2}                               # b and c, not x
+    for n in "cb":
+        assert move(fleet, n, new).exit_code == 0
+    for n in "abcabc":
+        assert fleet.sync(n, "now").exit_code == 0, n
+    assert status(fleet, "a")["sync"]["previous_hub"] is None

@@ -363,6 +363,9 @@ def sync_remote_set(url: str, allow_local: bool, kb: Path | None):
                "(its signing key) with write access, no other keys or tokens on it, no CI that can push.")
     if moved.pushed:
         click.echo("this machine's accepted main and its branch are on the new remote")
+    if moved.joined:
+        click.echo("two mains were joined: the new remote's main and the one this machine accepted were merged, both sides' notes "
+                   "are kept; the next sync publishes the result")
     if moved.waiting:
         click.echo(f"{moved.waiting} machine(s) of the set have not been seen on the new remote yet: run the same command there "
                    "(reflect sync status shows how many are left)")

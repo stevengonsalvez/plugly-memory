@@ -302,6 +302,20 @@ def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = Fals
 class MoveResult:
     pushed: bool = False                       # this machine put its accepted main on the new remote
     waiting: int = 0                           # machines of the set not seen on the new remote yet
+    joined: bool = False                       # the new remote's main and the one this machine accepted were two mains: both were merged
+
+
+def _two_mains_can_be_joined(repo: Path, tip: str, accepted: str) -> bool:
+    """For remote set only (the owner runs it by hand): the new remote's main, signed by a key this machine trusts, does not
+    continue the main this machine accepted, but both are children of a commit this machine accepted (they share one), and the
+    new commits of both sides pass the revoked-key check with the revokes of both counted."""
+    base = git(repo, "merge-base", tip, accepted, check=False).stdout.strip()
+    if not base:
+        return False
+    state = outbox_trust.trust_state(repo, [tip])
+    named = outbox_trust._embedded_keys(repo, outbox_trust._rev_list(repo, [tip, accepted, f"^{base}"]))
+    return not any(key in state.revoked and not any(outbox_trust._is_ancestor(repo, sha, r) for r in state.revoked_at.get(key, []))
+                   for sha, key in named.items())
 
 
 def move_remote(kb: Path, url: str, *, allow_local: bool = False) -> MoveResult:
@@ -338,27 +352,40 @@ def move_remote(kb: Path, url: str, *, allow_local: bool = False) -> MoveResult:
                     if _transfer(repo, "fetch", hub, f"+refs/heads/main:{QUARANTINE}").returncode != 0:
                         raise OutboxError("could not read main from the new remote: nothing was changed")
                     tip = outbox_trust.judge_tip(repo, QUARANTINE)
-                    if not tip.trusted:
+                    if not tip.trusted and tip.reason == "rewrite" and _two_mains_can_be_joined(repo, tip.sha, accepted):
+                        git(repo, "update-ref", "refs/sync/main", tip.sha)          # two mains: merge it like any main, both sides' notes stay
+                        _retake_if_policy_changed(repo, policy, None)
+                        merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=None,
+                                                        before_commit=_remember(repo, SyncResult(True)))
+                        if not merged.ok:
+                            raise OutboxError(f"the two mains could not be merged ({merged.reason or 'error'}): nothing was moved")
+                        outbox_trust.advance_accepted(repo, tip.sha)
+                        result.joined = True
+                        send_main = False
+                    elif not tip.trusted:
                         raise OutboxError("that remote's main does not continue the main this machine accepted (it was written without it): "
                                           "nothing was changed" if tip.reason == "rewrite" else
                                           "that remote already has a main this machine does not trust: nothing was changed")
-                    send_main = tip.sha != accepted and outbox_trust._is_ancestor(repo, tip.sha, accepted)   # it is behind this machine
+                    else:
+                        send_main = tip.sha != accepted and outbox_trust._is_ancestor(repo, tip.sha, accepted)   # it is behind this machine
             finally:
                 _drop_quarantine(repo)
             if send_main:
                 try:
                     sent = _send(repo, hub, accepted, "refs/heads/main", policy, None, SyncResult(True))
                 except OutboxError as exc:
-                    raise OutboxError("the accepted main holds content this machine would hold back now: nothing was moved "
-                                      "(sync policy --refresh, then try again)") from exc
+                    raise OutboxError("the accepted main holds notes this machine would hold back now (an excluded project that another "
+                                      "machine wrote), and a policy refresh cannot change a main others signed: nothing was moved. A machine "
+                                      "that shares every project moves first; this one follows it") from exc
                 if sent != "sent":
                     raise OutboxError("the new remote did not take the main: nothing was moved")
                 result.pushed = True
             if _send(repo, hub, "HEAD", f"refs/heads/{outbox.BRANCH_PREFIX}{outbox.host_id()}", policy, None, SyncResult(True)) != "sent":
                 raise OutboxError("the new remote did not take this machine's branch: run it again")
             if old is not None:
-                pending = [r["id"] for r in outbox_hosts.host_rows(repo) if r["state"] not in ("this machine", "revoked") and not r["retired"]]
-        _write_config(remote=url, previous_hub=({"kind": old, "pending": pending} if old and pending else None))
+                pending = [r["id"] for r in outbox_hosts.host_rows(repo) if r["state"] == "trusted" and not r["retired"]]     # a stranger is not waited for
+        keep = config.get("previous_hub") if config.get("remote") == url else None            # the same address again: who is missing stays
+        _write_config(remote=url, previous_hub=({"kind": old, "pending": pending} if old and pending else keep))
     result.waiting = len(pending)
     return result
 
