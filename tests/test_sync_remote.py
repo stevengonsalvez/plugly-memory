@@ -174,7 +174,7 @@ def test_a_secret_that_got_into_a_shared_copy_stops_the_push_and_is_removed(flee
         "".join((fleet.outbox_dir("a") / p).read_text() for p in fleet.tracked("a") if p.endswith(".md")))
     assert rel not in fleet.tracked("a")
     head = plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD").strip()
-    assert plain_git(fleet.outbox_dir("a"), "log", "-1", "--format=%s").strip() == "sync: remove what the gate holds before a push"
+    assert plain_git(fleet.outbox_dir("a"), "log", "-1", "--format=%s").strip().startswith("sync: replace commits that held a file")
     fleet.use("a")
     assert outbox_trust.own_commit_signed(fleet.outbox_dir("a"), head)           # the removal is a signed commit
     assert fleet.now("a").exit_code == 0 and fleet.hub_files()                  # the next sync is clean and pushes
@@ -242,3 +242,113 @@ def test_notes_taken_from_main_are_not_judged_a_second_time_by_the_check(fleet, 
     monkeypatch.setattr(outbox_merge, "_why_not", lambda *a, **k: (calls.append(a[3]) if inside else None) or real_why(*a, **k))
     assert fleet.now("a").exit_code == 0                                           # a takes b's four notes by merging them
     assert md(fleet, "a") and calls == []                                          # and the check at the boundary does not judge them again
+
+
+# ---------------------------------------------------------------- what the push would send is everything, not only the newest files
+
+KEY = "AKIA" + "Q3EGR7TZXW5LMNPB"
+
+
+def hub_text(fleet):
+    return plain_git(fleet.hub, "log", "-p", "--all", "--no-color", check=False)
+
+
+def put(fleet, name, text):
+    repo = fleet.outbox_dir(name)
+    rel = md(fleet, name)[0]
+    (repo / rel).write_text((repo / rel).read_text() + text)
+    plain_git(repo, "add", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "edit")
+    return rel
+
+
+def test_a_refused_secret_never_reaches_the_hub_by_the_next_sync(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
+    result = fleet.now("a")
+    assert result.exit_code == 1 and fleet.status("a")["sync"]["push_refused"] == 1
+    assert KEY not in hub_text(fleet)
+    assert fleet.now("a").exit_code == 0 and KEY not in hub_text(fleet)             # the next sync sends the clean commit
+    assert plain_git(fleet.outbox_dir("a"), "grep", "-l", KEY, "HEAD", check=False) == ""
+
+
+def test_a_secret_edited_away_before_the_sync_does_not_travel_in_the_history(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    rel = put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
+    repo = fleet.outbox_dir("a")
+    (repo / rel).write_text((repo / rel).read_text().replace(KEY, "removed"))
+    plain_git(repo, "add", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "clean")
+    result = fleet.now("a")                                                          # HEAD is clean, the history below it is not
+    assert result.exit_code == 1 and fleet.status("a")["sync"]["push_refused"] == 1
+    assert KEY not in hub_text(fleet)
+    assert fleet.now("a").exit_code == 0 and KEY not in hub_text(fleet)
+
+
+def test_a_file_held_for_another_reason_in_a_commit_nobody_pushed_is_replaced_and_the_sync_goes_on(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    fleet.use("a")
+    outbox._queue().write_policy(["projx"], True, [])
+    repo = fleet.outbox_dir("a")
+    rel = "documents/held-note.md"
+    (repo / rel).write_text("---\nuid: H1\ntitle: Held\nproject: projx\ncategory: patterns\nkey_insight: k\n---\n\nUNIQUEMARK body\n")
+    plain_git(repo, "add", "-f", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "added")
+    plain_git(repo, "rm", "-q", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "removed again")
+    result = fleet.now("a")
+    assert result.exit_code == 0, result.output                                      # not a secret: the sync goes on
+    assert "UNIQUEMARK" not in hub_text(fleet) and fleet.status("a")["sync"]["push_refused"] == 0
+
+
+def test_the_commit_that_replaces_the_unpushed_ones_keeps_their_confirmations(fleet):
+    fleet.auto_trust = True
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    fleet.trust_everyone(["a", "b"])                                                 # a's confirmation of b is an unpushed commit
+    fleet.add("a", "First")
+    put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
+    fleet.auto_trust = False
+    assert fleet.now("a").exit_code == 1
+    assert fleet.now("a").exit_code == 0
+    bid = (fleet.state("b") / "sync" / "host-id").read_text().strip()
+    assert f"Sync-Confirm: {bid}" in plain_git(fleet.hub, "log", "main", "--format=%b%n%B", check=False) and KEY not in hub_text(fleet)
+
+
+def test_a_held_file_that_was_pushed_before_is_said_to_stay_shared(fleet):
+    two(fleet)
+    fleet.add("a", "Project note", project="projx")
+    assert fleet.now("a").exit_code == 0
+    fleet.use("a")
+    outbox._queue().write_policy(["projx"], True, [])
+    result = fleet.now("a")
+    assert result.exit_code == 0 and "does not unshare" in result.output
+
+
+def test_a_rekeyed_machine_does_not_carry_the_unpushed_history_either(fleet, monkeypatch):
+    from click.testing import CliRunner
+
+    from reflect_kb.cli import sync_cli
+    from reflect_kb.cli.learnings_cli import cli
+
+    two(fleet)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    rel = put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
+    repo = fleet.outbox_dir("a")
+    (repo / rel).write_text((repo / rel).read_text().replace(KEY, "removed"))
+    plain_git(repo, "add", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "clean")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("a")
+    assert CliRunner().invoke(cli, ["sync", "rekey"]).exit_code == 0                 # one commit with the current tree
+    fleet.auto_trust = False
+    fleet.now("a")
+    assert KEY not in hub_text(fleet)

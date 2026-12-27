@@ -218,6 +218,9 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
                     result.reason, result.reason)
         click.echo(f"sync stopped: {said}", err=True)
         raise click.exceptions.Exit(1)
+    if result.already_on_hub:
+        click.echo(f"{result.already_on_hub} file(s) the policy holds now were pushed before: removing them here does not unshare "
+                   "them. A secret that was pushed must be changed at its source.")
     if result.unconfirmed:
         click.echo("this machine's key is not part of main yet: only its branch was pushed. On a machine you trust run "
                    f"'reflect sync trust {outbox.host_id()}' (type this machine's fingerprint), sync there, then sync here again")
