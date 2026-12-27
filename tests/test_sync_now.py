@@ -539,7 +539,7 @@ def test_a_refused_edit_does_not_put_this_machines_older_text_on_main(fleet):
 
 def test_a_note_another_machine_refuses_for_a_secret_stays_on_main(fleet, monkeypatch):
     # the sender is a machine without the check before a push: this test is about what the receiver does
-    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: {})
     two_machines(fleet)
     fleet.make("c")
     fleet.init("c")
@@ -580,7 +580,7 @@ def test_a_path_that_is_dropped_is_dropped_again_quietly_and_idle_syncs_make_no_
 
 def test_a_link_or_an_unsafe_name_is_not_put_back_on_main(fleet, monkeypatch):
     # the sender is a machine without the check before a push: this test is about what the receiver does
-    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: {})
     two_machines(fleet)
     fleet.add("a", "Good note")
     assert fleet.now("a").exit_code == 0
@@ -672,7 +672,7 @@ def shared_pair(fleet):
 
 def test_a_refused_edit_with_an_accepted_older_copy_does_not_send_the_older_text(fleet, monkeypatch):
     # the sender is a machine without the check before a push: this test is about what the receiver does
-    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: {})
     rel = shared_pair(fleet)
     raw_edit(fleet, "a", rel, lambda t: t + "\nnew text v2 " + SECRET + "\n")        # v2 carries a secret: b refuses it
     assert fleet.now("a").exit_code == 0
@@ -686,7 +686,7 @@ def test_a_refused_edit_with_an_accepted_older_copy_does_not_send_the_older_text
 
 def test_a_note_changed_here_since_the_refusal_is_held_back_and_counted_not_overwritten_silently(fleet, monkeypatch):
     # the sender is a machine without the check before a push: this test is about what the receiver does
-    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: {})
     rel = shared_pair(fleet)
     raw_edit(fleet, "a", rel, lambda t: t + "\nnew text v2 " + SECRET + "\n")
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0

@@ -174,6 +174,7 @@ def sync_policy(refresh: bool, kb: Path | None):
         raise click.exceptions.Exit(2) from exc
     click.echo(f"policy refreshed; notes: {counts['notes']}; committed: {counts['committed']}; "
                f"held back: {counts['held_notes']}; removed: {counts['removed']}; failed: {counts['failed']}")
+    click.echo("what was already pushed stays in the hub's history: what was shared once was shared")
     for reason, n in counts["held_by_reason"].items():
         click.echo(f"  held: {reason}: {n}")
     if counts["failed"]:
@@ -218,9 +219,6 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
                     result.reason, result.reason)
         click.echo(f"sync stopped: {said}", err=True)
         raise click.exceptions.Exit(1)
-    if result.already_on_hub:
-        click.echo(f"{result.already_on_hub} file(s) the policy holds now were pushed before: removing them here does not unshare "
-                   "them. A secret that was pushed must be changed at its source.")
     if result.unconfirmed:
         click.echo("this machine's key is not part of main yet: only its branch was pushed. On a machine you trust run "
                    f"'reflect sync trust {outbox.host_id()}' (type this machine's fingerprint), sync there, then sync here again")

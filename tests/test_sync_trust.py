@@ -1160,7 +1160,7 @@ def test_a_machine_confirmed_only_by_a_machine_that_is_no_longer_trusted_is_not_
 
 def test_catching_up_with_the_own_branch_keeps_on_main_what_this_machine_does_not_take(fleet, monkeypatch):
     # the sender is a machine without the check before a push: this test is about what the receiver does
-    monkeypatch.setattr(outbox_sync, "_regate_before_push", lambda *a, **k: True)
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: {})
     fleet.auto_trust = False
     fleet.make("a", exclude="secretproj")
     fleet.init("a")

@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from reflect_kb.outbox import RemoteRefused
+from reflect_kb.outbox import OutboxError, RemoteRefused, git
 
 _SCP = re.compile(r"([A-Za-z0-9._-]+)@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s/:-][^\s]*)")
-_USER = re.compile(r"[A-Za-z0-9._-]+")
+_USER = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 _REFUSED = "that remote address is not allowed: use ssh://host/path, user@host:path or https://host/path, without credentials"
 
@@ -44,7 +44,7 @@ def parse_remote(spec: str, *, allow_local: bool = False) -> Remote:
         if allow_local and (not text.lower().startswith("file://") or (url.netloc in ("", "localhost") and not url.query and not url.fragment)):
             return Remote("file", text)
         raise RemoteRefused(_REFUSED)
-    if _SCP.fullmatch(text):
+    if _SCP.fullmatch(text) and "?" not in text and "#" not in text:
         return Remote("ssh", text)
     try:
         url = urlparse(text)
@@ -71,3 +71,15 @@ def transport(remote: Remote, key: Path | None) -> tuple[tuple[str, ...], dict[s
         env["GIT_SSH_COMMAND"] = ("ssh -F " + os.devnull + " -i " + shlex.quote(str(key))
                                   + " -o IdentitiesOnly=yes -o BatchMode=yes -o IdentityAgent=none")
     return extra, env
+
+
+_FORBIDDEN_CONFIG = re.compile(r"url\..*|include.*|includeif\..*|core\.sshcommand|http\.proxy|remote\..*", re.IGNORECASE)
+
+
+def check_repo_config(repo: Path) -> None:
+    """Refuse a transfer when the outbox's own git config could send it somewhere else or run something: url rewrites
+    (insteadOf, pushInsteadOf), includes, a custom ssh command, a proxy, or a remote of its own. The proxy variables of
+    the environment are left alone (a company proxy needs them) and https and ssh check the other side themselves."""
+    keys = [k.partition("\n")[0] for k in git(repo, "config", "--local", "-z", "--list", check=False).stdout.split("\0") if k]
+    if any(_FORBIDDEN_CONFIG.fullmatch(k) for k in keys):
+        raise OutboxError("the outbox's git config rewrites or redirects transfers: remove those entries by hand")

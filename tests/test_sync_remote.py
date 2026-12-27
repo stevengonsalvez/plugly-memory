@@ -31,7 +31,7 @@ REFUSED = [
     "https://token@example.com/kb.git", "ssh://user:pw@example.com/kb.git", "http://example.com/kb.git", "git://example.com/kb.git",
     "ftp://example.com/kb", "example.com:kb.git", "ssh://example.com", "https://example.com", "https://example.com/kb?x=1",
     "https://example.com/kb#frag", "git@example.com:-oProxyCommand=x", "ssh://-oProxyCommand=x/kb", "https://exa mple.com/kb",
-    "https://example.com/kb\n--upload-pack=x", "/srv/kb.git", "file:///srv/kb.git", "./kb.git", "ssh://git@example.com:99999/kb",
+    "https://example.com/kb\n--upload-pack=x", "git@example.com:kb.git?x=1", "git@example.com:kb.git#frag", "/srv/kb.git", "file:///srv/kb.git", "./kb.git", "ssh://git@example.com:99999/kb",
 ]
 
 
@@ -129,14 +129,16 @@ def test_a_transfer_to_a_network_remote_runs_git_with_those_settings_and_never_f
 
     monkeypatch.setattr(outbox, "_run_git", capture)
     remote = outbox_remote.parse_remote("ssh://git@example.com/me/kb.git")
-    outbox_sync._transfer(fleet.outbox_dir("a"), "push", remote, "host/x:refs/heads/host/x")
-    (args, kw), = seen
-    assert args == ("push", "-q", "ssh://git@example.com/me/kb.git", "host/x:refs/heads/host/x")
+    head = plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD").strip()
+    outbox_sync._APPROVED.add(head)                                              # as _send does after judging this exact commit
+    outbox_sync._transfer(fleet.outbox_dir("a"), "push", remote, f"{head}:refs/heads/host/x")
+    (args, kw), = [c for c in seen if c[0][0] == "push"]
+    assert args == ("push", "-q", "ssh://git@example.com/me/kb.git", f"{head}:refs/heads/host/x")
     assert "protocol.ssh.allow=always" in kw["extra"] and "IdentitiesOnly=yes" in kw["env"]["GIT_SSH_COMMAND"]
-    for refspec in ("+host/x:refs/heads/host/x", "--upload-pack=x", "-f"):
+    for refspec in (f"+{head}:refs/heads/host/x", "--upload-pack=x", "-f", f"{'0' * 40}:refs/heads/host/x"):
         with pytest.raises(outbox.OutboxError):
             outbox_sync._transfer(fleet.outbox_dir("a"), "push", remote, refspec)
-    assert len(seen) == 1                                                       # the refused ones started nothing
+    assert len([c for c in seen if c[0][0] == "push"]) == 1                     # the refused ones started nothing
 
 
 def test_the_users_global_git_config_cannot_redirect_a_push(fleet, tmp_path_factory):
@@ -150,7 +152,13 @@ def test_the_users_global_git_config_cannot_redirect_a_push(fleet, tmp_path_fact
     assert fleet.hub_files()
 
 
-# ---------------------------------------------------------------- the check of every file before a push
+# ---------------------------------------------------------------- one function sends, and it judges exactly what the hub does not have yet
+
+KEY = "AKIA" + "Q3EGR7TZXW5LMNPB"
+
+
+def hub_text(fleet):
+    return plain_git(fleet.hub, "log", "-p", "--all", "--no-color", check=False)
 
 
 def edit_shared(fleet, name, rel, fn):
@@ -160,7 +168,13 @@ def edit_shared(fleet, name, rel, fn):
     plain_git(repo, "commit", "-q", "-m", "a writer that raced the policy")
 
 
-def test_a_secret_that_got_into_a_shared_copy_stops_the_push_and_is_removed(fleet):
+def put(fleet, name, text):
+    rel = md(fleet, name)[0]
+    edit_shared(fleet, name, rel, lambda t: t + text)
+    return rel
+
+
+def test_a_secret_that_got_into_a_shared_copy_stops_the_push_and_is_replaced(fleet):
     two(fleet)
     fleet.add("a", "Plain note")
     rel = md(fleet, "a")[0]
@@ -168,98 +182,13 @@ def test_a_secret_that_got_into_a_shared_copy_stops_the_push_and_is_removed(flee
     result = fleet.now("a")
     assert result.exit_code == 1 and "secret" in result.output
     assert plain_git(fleet.hub, "for-each-ref").strip() == ""                    # not a branch, not main
-    report = fleet.status("a")
-    assert report["sync"]["push_refused"] == 1
-    assert SECRET not in plain_git(fleet.outbox_dir("a"), "grep", "-l", SECRET, "HEAD", check=False) + (
-        "".join((fleet.outbox_dir("a") / p).read_text() for p in fleet.tracked("a") if p.endswith(".md")))
-    assert rel not in fleet.tracked("a")
-    head = plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD").strip()
-    assert plain_git(fleet.outbox_dir("a"), "log", "-1", "--format=%s").strip().startswith("sync: replace commits that held a file")
+    assert fleet.status("a")["sync"]["push_refused"] == 1
+    repo = fleet.outbox_dir("a")
+    assert plain_git(repo, "grep", "-l", SECRET, "HEAD", check=False) == "" and rel not in fleet.tracked("a")
+    assert plain_git(repo, "log", "-1", "--format=%s").strip().startswith("sync: replace commits that held a file")
     fleet.use("a")
-    assert outbox_trust.own_commit_signed(fleet.outbox_dir("a"), head)           # the removal is a signed commit
+    assert outbox_trust.own_commit_signed(repo, plain_git(repo, "rev-parse", "HEAD").strip())   # the replacement is signed
     assert fleet.now("a").exit_code == 0 and fleet.hub_files()                  # the next sync is clean and pushes
-
-
-def test_a_file_held_for_any_other_reason_is_removed_and_the_sync_goes_on(fleet):
-    two(fleet)
-    fleet.add("a", "Project note", project="projx")
-    fleet.add("a", "Other note")
-    assert len(md(fleet, "a")) == 2
-    fleet.use("a")
-    outbox._queue().write_policy(["projx"], True, [])                           # a stricter policy that a writer did not see
-    result = fleet.now("a")
-    assert result.exit_code == 0, result.output
-    assert len(md(fleet, "a")) == 1 and len([f for f in fleet.hub_files() if f.endswith(".md")]) == 1
-    assert fleet.status("a")["sync"]["push_refused"] == 0
-
-
-def test_a_note_from_another_machine_that_was_changed_here_to_hold_a_secret_is_held_back_not_pushed(fleet):
-    two(fleet)
-    fleet.add("b", "Note from b")
-    for n in "bab":
-        assert fleet.now(n).exit_code == 0
-    rel = md(fleet, "a")[0]
-    on_main = len([f for f in fleet.hub_files() if f.endswith(".md")])
-    edit_shared(fleet, "a", rel, lambda t: t + f"\ntoken {SECRET}\n")                # a's copy of b's note now holds a secret
-    result = fleet.now("a")
-    assert result.exit_code == 1 and fleet.status("a")["sync"]["push_refused"] == 1
-    assert md(fleet, "a") == []                                                    # a does not keep it ...
-    assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == on_main     # ... and main keeps b's own text
-    assert SECRET not in plain_git(fleet.hub, "grep", "-l", SECRET, "main", check=False)
-
-
-def test_files_already_judged_are_not_judged_again(fleet, monkeypatch):
-    two(fleet)
-    for n in range(5):
-        fleet.add("a", f"Note {n}")
-    assert fleet.now("a").exit_code == 0
-    calls = []
-    real = outbox_merge._why_not
-    monkeypatch.setattr(outbox_merge, "_why_not", lambda *a, **k: calls.append(1) or real(*a, **k))
-    assert fleet.now("a").exit_code == 0
-    assert calls == []
-    fleet.add("a", "A new note")
-    assert fleet.now("a").exit_code == 0
-    assert len(calls) <= 2                                                      # the new note and its sidecar, nothing else
-
-
-def test_notes_taken_from_main_are_not_judged_a_second_time_by_the_check(fleet, monkeypatch):
-    two(fleet)
-    for n in range(4):
-        fleet.add("b", f"B note {n}")
-    assert fleet.now("b").exit_code == 0
-    inside, calls = [], []
-    real_check, real_why = outbox_sync._regate_before_push, outbox_merge._why_not
-
-    def checked(*a, **k):
-        inside.append(1)
-        try:
-            return real_check(*a, **k)
-        finally:
-            inside.pop()
-
-    monkeypatch.setattr(outbox_sync, "_regate_before_push", checked)
-    monkeypatch.setattr(outbox_merge, "_why_not", lambda *a, **k: (calls.append(a[3]) if inside else None) or real_why(*a, **k))
-    assert fleet.now("a").exit_code == 0                                           # a takes b's four notes by merging them
-    assert md(fleet, "a") and calls == []                                          # and the check at the boundary does not judge them again
-
-
-# ---------------------------------------------------------------- what the push would send is everything, not only the newest files
-
-KEY = "AKIA" + "Q3EGR7TZXW5LMNPB"
-
-
-def hub_text(fleet):
-    return plain_git(fleet.hub, "log", "-p", "--all", "--no-color", check=False)
-
-
-def put(fleet, name, text):
-    repo = fleet.outbox_dir(name)
-    rel = md(fleet, name)[0]
-    (repo / rel).write_text((repo / rel).read_text() + text)
-    plain_git(repo, "add", "--", rel)
-    plain_git(repo, "commit", "-q", "-m", "edit")
-    return rel
 
 
 def test_a_refused_secret_never_reaches_the_hub_by_the_next_sync(fleet):
@@ -272,6 +201,7 @@ def test_a_refused_secret_never_reaches_the_hub_by_the_next_sync(fleet):
     assert KEY not in hub_text(fleet)
     assert fleet.now("a").exit_code == 0 and KEY not in hub_text(fleet)             # the next sync sends the clean commit
     assert plain_git(fleet.outbox_dir("a"), "grep", "-l", KEY, "HEAD", check=False) == ""
+    assert "First" in "".join(plain_git(fleet.hub, "show", f"main:{p}") for p in fleet.hub_files() if p.endswith(".md"))   # the older text stays
 
 
 def test_a_secret_edited_away_before_the_sync_does_not_travel_in_the_history(fleet):
@@ -279,14 +209,21 @@ def test_a_secret_edited_away_before_the_sync_does_not_travel_in_the_history(fle
     fleet.add("a", "First")
     assert fleet.now("a").exit_code == 0
     rel = put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
-    repo = fleet.outbox_dir("a")
-    (repo / rel).write_text((repo / rel).read_text().replace(KEY, "removed"))
-    plain_git(repo, "add", "--", rel)
-    plain_git(repo, "commit", "-q", "-m", "clean")
+    edit_shared(fleet, "a", rel, lambda t: t.replace(KEY, "removed"))
     result = fleet.now("a")                                                          # HEAD is clean, the history below it is not
     assert result.exit_code == 1 and fleet.status("a")["sync"]["push_refused"] == 1
     assert KEY not in hub_text(fleet)
     assert fleet.now("a").exit_code == 0 and KEY not in hub_text(fleet)
+
+
+def test_a_cleaned_working_copy_does_not_hide_a_committed_secret(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    rel = put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
+    path = fleet.outbox_dir("a") / rel
+    path.write_text(path.read_text().replace(KEY, "cleaned in the working copy only"))      # not committed
+    assert fleet.now("a").exit_code == 1 and KEY not in hub_text(fleet)
 
 
 def test_a_file_held_for_another_reason_in_a_commit_nobody_pushed_is_replaced_and_the_sync_goes_on(fleet):
@@ -307,8 +244,37 @@ def test_a_file_held_for_another_reason_in_a_commit_nobody_pushed_is_replaced_an
     assert "UNIQUEMARK" not in hub_text(fleet) and fleet.status("a")["sync"]["push_refused"] == 0
 
 
+def test_a_file_that_may_not_be_shared_at_all_is_refused_like_any_other(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    repo = fleet.outbox_dir("a")
+    (repo / "documents" / "odd.bin").write_bytes(b"not a note")
+    (repo / "elsewhere").mkdir()
+    (repo / "elsewhere" / "file.txt").write_text("not a note either")
+    plain_git(repo, "add", "-f", "-A")
+    plain_git(repo, "commit", "-q", "-m", "odd files")
+    result = fleet.now("a")
+    assert result.exit_code == 0, result.output
+    assert not [f for f in fleet.hub_files() if "odd.bin" in f or "elsewhere" in f]
+    assert "not a note" not in hub_text(fleet) and not [f for f in fleet.tracked("a") if "odd.bin" in f or "elsewhere" in f]
+
+
+def test_a_note_from_another_machine_that_was_changed_here_to_hold_a_secret_goes_back_to_the_hubs_text(fleet):
+    two(fleet)
+    fleet.add("b", "Note from b")
+    for n in "bab":
+        assert fleet.now(n).exit_code == 0
+    rel = md(fleet, "a")[0]
+    on_main = len([f for f in fleet.hub_files() if f.endswith(".md")])
+    edit_shared(fleet, "a", rel, lambda t: t + f"\ntoken {SECRET}\n")                # a's copy of b's note now holds a secret
+    result = fleet.now("a")
+    assert result.exit_code == 1 and fleet.status("a")["sync"]["push_refused"] == 1
+    assert SECRET not in (fleet.outbox_dir("a") / rel).read_text() and "Note from b" in (fleet.outbox_dir("a") / rel).read_text()
+    assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == on_main     # main keeps b's text, and nothing was deleted for all
+    assert SECRET not in hub_text(fleet)
+
+
 def test_the_commit_that_replaces_the_unpushed_ones_keeps_their_confirmations(fleet):
-    fleet.auto_trust = True
     for n in "ab":
         fleet.make(n)
         fleet.init(n)
@@ -322,14 +288,116 @@ def test_the_commit_that_replaces_the_unpushed_ones_keeps_their_confirmations(fl
     assert f"Sync-Confirm: {bid}" in plain_git(fleet.hub, "log", "main", "--format=%b%n%B", check=False) and KEY not in hub_text(fleet)
 
 
-def test_a_held_file_that_was_pushed_before_is_said_to_stay_shared(fleet):
+def test_the_refused_paths_to_the_hub_are_judged_too(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
+    tree = plain_git(fleet.hub, "rev-parse", "main^{tree}").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", plain_git(fleet.hub, "commit-tree", tree, "-m", "nobody signed this").strip())
+    result = fleet.now("a")                                                          # main's tip is not trusted: only the branch may go
+    assert result.exit_code == 1 and KEY not in hub_text(fleet)
+    plain_git(fleet.hub, "update-ref", "-d", "refs/heads/main")                      # and a deleted main: the same
+    assert fleet.now("a").exit_code == 1 and KEY not in hub_text(fleet)
+
+
+def test_nothing_is_pushed_that_was_not_judged_right_before(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    fleet.use("a")
+    repo = fleet.outbox_dir("a")
+    head = plain_git(repo, "rev-parse", "HEAD").strip()
+    plain_git(fleet.tmp, "init", "-q", "--bare", "-b", "main", str(fleet.hub))
+    outbox_sync._APPROVED.clear()
+    with pytest.raises(outbox.OutboxError):
+        outbox_sync._transfer(repo, "push", fleet.hub, f"{head}:refs/heads/x")
+    assert plain_git(fleet.hub, "for-each-ref").strip() == ""
+
+
+def test_what_the_hub_has_is_not_judged_again_and_no_verdict_is_remembered(fleet, monkeypatch):
+    two(fleet)
+    for n in range(3):
+        fleet.add("a", f"Note {n}")
+    assert fleet.now("a").exit_code == 0
+    calls = []
+    real = outbox_merge._why_not
+    monkeypatch.setattr(outbox_merge, "_why_not", lambda *a, **k: calls.append(a[3]) or real(*a, **k))
+    assert fleet.now("a").exit_code == 0 and calls == []                             # nothing new to send
+    fleet.add("a", "A new note")
+    assert fleet.now("a").exit_code == 0 and len(calls) == 1                         # only the new note
+    fleet.use("a")
+    repo = fleet.outbox_dir("a")
+    head = plain_git(repo, "rev-parse", "HEAD").strip()
+    hits = []
+    scan = lambda text: hits.append(1) or None  # noqa: E731
+    policy = outbox_sync.outbound.load_stored_policy()
+    assert outbox_sync._judge_new_content(repo, head, policy, scan, []) == {}        # everything, from scratch ...
+    first = len(hits)
+    assert outbox_sync._judge_new_content(repo, head, policy, scan, []) == {} and len(hits) == 2 * first   # ... every time
+
+
+def test_a_scanner_that_appears_later_judges_what_was_never_pushed(fleet):
+    two(fleet)
+    fleet.add("a", "First")
+    fleet.use("a")
+    repo = fleet.outbox_dir("a")
+    put(fleet, "a", "\nZZLEAK marker\n")
+    head = plain_git(repo, "rev-parse", "HEAD").strip()
+    policy = outbox_sync.outbound.load_stored_policy()
+    assert outbox_sync._judge_new_content(repo, head, policy, None, []) == {}        # no scanner yet: the built-in patterns pass it
+    found = outbox_sync._judge_new_content(repo, head, policy, lambda t: "secret:fake" if "ZZLEAK" in t else None, [])
+    assert set(found.values()) == {"secret:fake"}                                     # the scanner that came later is not bypassed
+
+
+def test_notes_taken_from_main_are_not_part_of_what_a_machine_sends(fleet, monkeypatch):
+    two(fleet)
+    for n in range(4):
+        fleet.add("b", f"B note {n}")
+    assert fleet.now("b").exit_code == 0
+    calls = []
+    real = outbox_merge._why_not
+    monkeypatch.setattr(outbox_merge, "_why_not", lambda *a, **k: calls.append(a[3]) or real(*a, **k))
+    fleet.add("a", "One of a's own")
+    sent = []
+    real_judge = outbox_sync._judge_new_content
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: (lambda r: sent.append(1) or r)(real_judge(*a, **k)))
+    assert fleet.now("a").exit_code == 0
+    assert md(fleet, "a") and not [c for c in calls if "b-note" in str(c) and sent == []]
+    assert sent and len([c for c in calls if "b-note" in str(c)]) == 8                # the merge judged the four notes and sidecars once, the sender never again
+
+
+@pytest.mark.parametrize("entry", [
+    ("url.https://evil.example/.insteadOf", "/hub"), ("url.https://evil.example/.pushInsteadOf", "/hub"),
+    ("core.sshCommand", "touch /tmp/x"), ("http.proxy", "http://127.0.0.1:1"), ("include.path", "/tmp/other"),
+])
+def test_a_transfer_is_refused_when_the_outbox_config_could_redirect_it(fleet, entry):
+    two(fleet)
+    fleet.add("a", "First")
+    plain_git(fleet.outbox_dir("a"), "config", "--local", *entry)
+    result = fleet.now("a")
+    assert result.exit_code == 2 and "git config" in result.output
+    assert plain_git(fleet.hub, "for-each-ref").strip() == ""
+
+
+def test_a_note_excluded_after_a_commit_is_not_in_the_history_the_next_sync_sends(fleet):
+    two(fleet)
+    fleet.add("a", "Project note", project="projx")
+    (fleet.state("a") / "reflect.toml").write_text('[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = ["projx"]\n')
+    done = fleet.sync("a", "policy", "--refresh")
+    assert done.exit_code == 0 and "what was shared once was shared" in done.output
+    assert fleet.now("a").exit_code == 0
+    assert "Project note" not in hub_text(fleet)                                       # the note was never pushed: it is not in the history
+
+
+def test_a_note_that_was_already_pushed_stays_in_the_hubs_history_and_the_output_says_so(fleet):
     two(fleet)
     fleet.add("a", "Project note", project="projx")
     assert fleet.now("a").exit_code == 0
-    fleet.use("a")
-    outbox._queue().write_policy(["projx"], True, [])
-    result = fleet.now("a")
-    assert result.exit_code == 0 and "does not unshare" in result.output
+    (fleet.state("a") / "reflect.toml").write_text('[sync]\nenabled = true\nallow_without_gitleaks = true\nexclude_projects = ["projx"]\n')
+    done = fleet.sync("a", "policy", "--refresh")
+    assert "what was shared once was shared" in done.output
+    assert fleet.now("a").exit_code == 0 and md(fleet, "a") == []
+    assert "Project note" in hub_text(fleet)                                          # taken out of the files, not out of the history
 
 
 def test_a_rekeyed_machine_does_not_carry_the_unpushed_history_either(fleet, monkeypatch):
@@ -342,10 +410,7 @@ def test_a_rekeyed_machine_does_not_carry_the_unpushed_history_either(fleet, mon
     fleet.add("a", "First")
     assert fleet.now("a").exit_code == 0
     rel = put(fleet, "a", f"\naws_access_key_id = {KEY}\n")
-    repo = fleet.outbox_dir("a")
-    (repo / rel).write_text((repo / rel).read_text().replace(KEY, "removed"))
-    plain_git(repo, "add", "--", rel)
-    plain_git(repo, "commit", "-q", "-m", "clean")
+    edit_shared(fleet, "a", rel, lambda t: t.replace(KEY, "removed"))
     monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
     fleet.use("a")
     assert CliRunner().invoke(cli, ["sync", "rekey"]).exit_code == 0                 # one commit with the current tree

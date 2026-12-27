@@ -11,7 +11,7 @@ import yaml
 from test_reindex_health import FakeEngine, indexed_keys, key_of
 from test_sync_now import Fleet, fleet, md, plain_git, two_machines  # noqa: F401  (fleet is a fixture)
 
-from reflect_kb import outbox, outbox_index
+from reflect_kb import outbox, outbox_index, outbox_sync
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None or sys.platform == "win32", reason="needs git and sh")
 
@@ -217,7 +217,9 @@ def test_quoted_keys_cannot_take_the_label_off(fleet):
     assert fm["shared_copy"] is True and fm["source_host"] == host_of(fleet, "a")
 
 
-def test_a_note_whose_label_cannot_be_checked_is_not_indexed(fleet):
+def test_a_note_whose_label_cannot_be_checked_is_not_indexed(fleet, monkeypatch):
+    # the sender is a machine without the check before a push: this test is about what the receiver does
+    monkeypatch.setattr(outbox_sync, "_judge_new_content", lambda *a, **k: {})
     rel = synced_pair(fleet)
     edit_as(fleet, "a", rel, lambda t: t.replace("\n---\n", "\nsource_host: x\nsource_host: y\n---\n", 1))   # repeated key
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
