@@ -86,8 +86,26 @@ def _ssh_keygen(*args: str) -> subprocess.CompletedProcess[str]:
         raise OutboxError("ssh-keygen could not run") from exc
 
 
+MIN_GIT = (2, 34)                                             # the first git that signs with an ssh key
+
+
+def git_can_sign() -> bool:
+    """Is the installed git new enough to sign and check commits with an ssh key?"""
+    binary = shutil.which("git")
+    if binary is None:
+        return False
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.match(r"git version (\d+)\.(\d+)", out)
+    return found is not None and (int(found[1]), int(found[2])) >= MIN_GIT
+
+
 def ensure_key(host: str) -> None:
     """Make this machine's signing key once (ed25519, no passphrase, 0600, in a 0700 folder); keep it for good."""
+    if not git_can_sign():
+        raise OutboxError("signing needs git 2.34 or newer (it signs and checks commits with an ssh key)")
     folder = outbox._private_dir(_folder())
     key, pub = folder / "key", folder / "key.pub"
     if not key.exists():

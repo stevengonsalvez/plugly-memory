@@ -142,6 +142,18 @@ def test_init_prints_the_fingerprint_and_the_pairing_step_and_keeps_the_key_on_a
     assert second.exit_code == 0 and machine(fleet, "a")[1] == fp
 
 
+def test_an_old_git_is_refused_before_a_key_is_made(fleet, monkeypatch):
+    fleet.auto_trust = False
+    fleet.make("a")
+    with monkeypatch.context() as old:
+        old.setattr(outbox_trust, "git_can_sign", lambda: False)
+        done = fleet.sync("a", "init", "--local", str(fleet.outbox_dir("a")))
+    assert done.exit_code == 2 and "git 2.34" in done.output
+    fleet.use("a")
+    assert not (outbox.sync_dir() / "signing").exists()
+    assert outbox_trust.git_can_sign()                                   # the real git here is new enough
+
+
 def test_the_fingerprint_is_the_one_ssh_keygen_prints(fleet):
     make(fleet, "a")
     fleet.use("a")
