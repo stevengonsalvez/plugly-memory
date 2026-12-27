@@ -91,7 +91,7 @@ def _prepare_hub(hub: Path, kb: Path, repo: Path) -> None:
     git(hub, "init", "-q", "--bare", "--initial-branch=main", "--template=")
 
 
-PUSHED_REFS = "refs/sync/pushed"                  # the last tip of its own branch this machine pushed (set only by this machine)
+PUSHED_REFS = outbox_trust.PUSHED_REFS
 QUARANTINE = "refs/sync/quarantine/main"          # what the hub's main is fetched into; refs/sync/main is only what was accepted
 FETCH_TIMEOUT_S = 300.0                           # one transfer may not take longer: the sync stops and the local KB goes on
 MAX_RANGE_COMMITS = 50_000                        # more new commits than this in one pull: refused
@@ -270,7 +270,7 @@ def trust_machine(kb: Path, host: str, typed: str, *, again: bool = False) -> No
         outbox_hosts.confirm_host(repo, host, typed, again=again)
 
 
-def rekey_machine(kb: Path) -> tuple[str, str, str]:
+def rekey_machine(kb: Path, *, anyway: bool = False) -> tuple[str, str, str]:
     """A new id and key for this machine (see outbox_hosts.rekey). Returns (old id, new id, new fingerprint)."""
     repo = outbox.outbox_repo()
     if repo is None:
@@ -280,7 +280,7 @@ def rekey_machine(kb: Path) -> tuple[str, str, str]:
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        done = outbox_hosts.rekey(repo)
+        done = outbox_hosts.rekey(repo, anyway=anyway)
         _write_config(left=None, joining=None)
         return done
 
@@ -773,6 +773,9 @@ def _new_files(repo: Path, sha: str, tips: list[str]) -> set[tuple[str, str, str
     return {(b, p, m) for b, p, m in files if not any(t.get(p, ("", ""))[1] == b for t in on_hub)}
 
 
+JUDGE_BATCH_BYTES = 16 * 1024 * 1024               # file text is read this much at a time when a history is judged
+
+
 def _judge_new_content(repo: Path, sha: str, policy, scan, tips: list[str]) -> dict[tuple[str, str], str]:
     """(blob, path) -> reason for every file, in the whole history of this commit that the hub does not have yet (the
     commit's own history without the hub's answer for this machine's branch and for main), that the stored policy holds.
@@ -781,10 +784,30 @@ def _judge_new_content(repo: Path, sha: str, policy, scan, tips: list[str]) -> d
     note); a link or any other path is held. No verdict is remembered. The text goes into a scratch folder at its own
     relative path, so the folder rules see it."""
     todo = _new_files(repo, sha, tips)
-    texts = outbox.cat_blobs(repo, sorted({b for b, _p, _m in todo}))
     scratch = outbox._private_dir(outbox.sync_dir() / "regate-scratch")
     held: dict[tuple[str, str], str] = {}
-    for blob, path, mode in sorted(todo):
+    sizes = outbox.blob_sizes(repo, sorted({b for b, _p, _m in todo}))
+    cap = outbound.MAX_NOTE_BYTES
+    ordered = sorted(todo)
+    for blob, path, _mode in ordered:                               # too big (or missing): held without reading it
+        if sizes.get(blob, cap + 1) > cap:
+            held[(blob, path)] = "path"
+    batch: list[tuple[str, str, str]] = []
+    weight = 0
+    for entry in [e for e in ordered if (e[0], e[1]) not in held]:  # the rest is read and judged in batches of bounded size
+        batch.append(entry)
+        weight += sizes[entry[0]]
+        if weight >= JUDGE_BATCH_BYTES:
+            _judge_batch(repo, batch, policy, scan, scratch, held)
+            batch, weight = [], 0
+    if batch:
+        _judge_batch(repo, batch, policy, scan, scratch, held)
+    return held
+
+
+def _judge_batch(repo: Path, batch: list[tuple[str, str, str]], policy, scan, scratch: Path, held: dict[tuple[str, str], str]) -> None:
+    texts = outbox.cat_blobs(repo, sorted({b for b, _p, _m in batch}))
+    for blob, path, mode in batch:
         raw = texts.get(blob)
         text = raw.decode("utf-8", "replace") if raw is not None else None
         if raw is None or mode not in ("100644", "100755") or outbox_merge._unsafe_name(path):
@@ -814,7 +837,6 @@ def _judge_new_content(repo: Path, sha: str, policy, scan, tips: list[str]) -> d
                 held[(blob, path)] = reason
         else:
             held[(blob, path)] = "path"                             # nothing else may be shared
-    return held
 
 
 def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[str], build_on: list[str]) -> None:
@@ -852,8 +874,7 @@ def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[s
         parents = [root]
     args = ["commit-tree", "-S", new_tree, *[x for p in parents for x in ("-p", p)],
             "-m", "sync: replace commits that held a file the gate holds"]
-    if lines:
-        args += ["-m", "\n".join(dict.fromkeys(lines))]
+    args += ["-m", "\n".join([*dict.fromkeys(lines), f"{outbox_trust.REPLACE_KEY}: 1"])]   # attribution reads what it wrote (a merge of two parents)
     sha = git(repo, *args).stdout.strip()
     git(repo, "update-ref", git(repo, "symbolic-ref", "HEAD").stdout.strip(), sha)
     git(repo, "reset", "-q", "--hard", "HEAD")
@@ -989,6 +1010,8 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
             _load_held()
         except HeldListDamaged:
             return _fail(result, "held_list")
+        if outbox.rekey_pending():
+            raise OutboxError("a rekey did not finish: run reflect sync rekey")
         if outbox.signing_key() is None:
             raise OutboxError("this outbox has no signing key: run reflect sync init")      # before anything is fetched
         outbox_trust.load_trust()                          # a missing or damaged trust list stops here
