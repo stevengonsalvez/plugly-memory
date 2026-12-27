@@ -1,0 +1,209 @@
+"""Slice 4b, part three: sync join, sync leave, and the advice a rekeyed machine keeps about keys it revoked (#104).
+Every hub is a local bare repository."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+
+import pytest
+from click.testing import CliRunner
+from test_sync_now import fleet, plain_git, signing  # noqa: F401  (fleet is a fixture)
+from test_sync_trust import machine, make, trust
+
+from reflect_kb import outbox, outbox_hosts, outbox_sync
+from reflect_kb.cli import sync_cli
+from reflect_kb.cli.learnings_cli import cli
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None or sys.platform == "win32", reason="needs git")
+
+
+def join_cli(fleet, monkeypatch, name, typed, *args, tty=True, hub=None):
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: tty)
+    fleet.use(name)
+    return CliRunner().invoke(cli, ["sync", "join", "--hub", str(hub or fleet.hub), "--no-reindex", *args], input=typed + "\n")
+
+
+def repo_of(fleet, name):
+    fleet.use(name)
+    return outbox.outbox_repo()
+
+
+def trust_list(fleet, name) -> dict:
+    return json.loads((fleet.state(name) / "sync" / "trust.json").read_text())
+
+
+def two_in_a_set(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    fleet.make("c")                                                        # a machine that never ran sync init
+    (fleet.kb("c") / "documents").mkdir(exist_ok=True)
+    (fleet.kb("c") / "documents" / "mine.md").write_text("---\ntitle: Mine\n---\n\nmy own note\n")
+
+
+# ---------------------------------------------------------------- join
+
+
+def test_join_trusts_nobody_until_the_fingerprint_of_a_machine_is_typed(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    result = join_cli(fleet, monkeypatch, "c", "SHA256:" + "A" * 43)
+    assert result.exit_code == 2 and "no machine seen on the hub has that fingerprint" in result.output
+    assert trust_list(fleet, "c")["confirmed"] == {}
+    aid, afp = machine(fleet, "a")
+    again = join_cli(fleet, monkeypatch, "c", afp)                           # the run can be repeated
+    assert again.exit_code == 0, again.output
+    assert set(trust_list(fleet, "c")["confirmed"]) == {afp}
+
+
+def test_join_takes_the_notes_waits_for_a_confirmation_then_writes_main(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    aid, afp = machine(fleet, "a")
+    done = join_cli(fleet, monkeypatch, "c", afp)
+    assert done.exit_code == 0, done.output
+    assert f"trusted machine {aid}" in done.output and "Owner's checklist" in done.output
+    repo = repo_of(fleet, "c")
+    assert any("From a" in (repo / p).read_text() for p in plain_git(repo, "ls-tree", "-r", "--name-only", "HEAD").split() if p.endswith(".md"))
+    cid, cfp = machine(fleet, "c")
+    assert cfp not in (plain_git(fleet.hub, "show", "main:hosts/" + cid + ".yaml", check=False) or "")      # not part of main yet
+    assert fleet.now("a").exit_code == 0                                     # a sees c's host file
+    assert trust(fleet, monkeypatch, "a", "c").exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("c").exit_code == 0
+    fleet.add("c", "From c")
+    assert fleet.now("c").exit_code == 0
+    assert "From c" in plain_git(fleet.hub, "grep", "-l", "From c", "main", check=False) or plain_git(fleet.hub, "grep", "From c", "main", check=False)
+
+
+def test_join_never_creates_the_repository_and_leaves_nothing_behind(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    result = join_cli(fleet, monkeypatch, "c", "x", hub=fleet.tmp / "not-there.git")
+    assert result.exit_code == 2 and "never creates" in result.output
+    assert not (fleet.tmp / "not-there.git").exists() and repo_of(fleet, "c") is None
+
+
+def test_join_needs_a_terminal_and_refuses_an_address_with_credentials(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    assert join_cli(fleet, monkeypatch, "c", "x", tty=False).exit_code == 2
+    fleet.use("c")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    bad = CliRunner().invoke(cli, ["sync", "join", "--remote", "https://user:pw@example.com/kb.git"], input="x\n")
+    assert bad.exit_code == 2 and "pw" not in bad.output and repo_of(fleet, "c") is None
+
+
+def test_join_copies_the_notes_first(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    aid, afp = machine(fleet, "a")
+    done = join_cli(fleet, monkeypatch, "c", afp)
+    (line,) = [ln for ln in done.output.splitlines() if ln.startswith("a copy of the notes")]
+    import tarfile
+
+    with tarfile.open(line.split(": ", 1)[1].strip()) as tar:
+        assert "documents/mine.md" in tar.getnames()
+
+
+def test_join_to_a_hub_with_no_main_makes_this_machine_the_first(fleet, monkeypatch):
+    fleet.make("c")
+    plain_git(fleet.tmp, "init", "-q", "--bare", "--initial-branch=main", str(fleet.hub))
+    done = join_cli(fleet, monkeypatch, "c", "unused")
+    assert done.exit_code == 0 and "no main" in done.output
+    assert plain_git(fleet.hub, "rev-parse", "main").strip()
+
+
+def test_join_refuses_a_machine_that_already_has_an_outbox(fleet, monkeypatch):
+    make(fleet, "a")
+    plain_git(fleet.tmp, "init", "-q", "--bare", "--initial-branch=main", str(fleet.hub))
+    assert "already has an outbox" in join_cli(fleet, monkeypatch, "a", "x").output
+
+
+# ---------------------------------------------------------------- leave
+
+
+def leave_cli(fleet, name, *args):
+    fleet.use(name)
+    return CliRunner().invoke(cli, ["sync", "leave", "--hub", str(fleet.hub), "--yes", *args])
+
+
+def refs(hub) -> list[str]:
+    return plain_git(hub, "for-each-ref", "--format=%(refname)").split()
+
+
+def test_leave_retires_the_machine_tags_it_and_removes_its_branch_but_the_notes_stay(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    aid, _afp = machine(fleet, "a")
+    assert f"refs/heads/host/{aid}" in refs(fleet.hub)
+    done = leave_cli(fleet, "a")
+    assert done.exit_code == 0, done.output
+    assert f"refs/heads/host/{aid}" not in refs(fleet.hub) and f"refs/tags/retired/host/{aid}" in refs(fleet.hub)
+    assert "From a" in plain_git(fleet.hub, "grep", "From a", "main")                 # what is on main stays
+    assert fleet.now("b").exit_code == 0
+    rows = outbox_hosts.host_rows(repo_of(fleet, "b"))
+    assert [r["retired"] for r in rows if r["id"] == aid] == [True]
+
+
+def test_a_machine_that_left_does_not_sync_until_it_has_a_new_key(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    assert fleet.now("a").exit_code == 0
+    assert leave_cli(fleet, "a").exit_code == 0
+    again = fleet.now("a")
+    assert again.exit_code == 2 and "left the set" in again.output
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("a")
+    assert CliRunner().invoke(cli, ["sync", "rekey"]).exit_code == 0
+    assert "left the set" not in fleet.now("a").output
+
+
+def test_a_retired_host_file_is_not_made_active_again(fleet):
+    make(fleet, "a")
+    assert fleet.now("a").exit_code == 0
+    assert leave_cli(fleet, "a").exit_code == 0
+    repo = repo_of(fleet, "a")
+    assert outbox_hosts.stage_host_file(repo) is None
+
+
+def test_only_the_own_branch_may_be_deleted_on_a_hub(fleet):
+    make(fleet, "a")
+    assert fleet.now("a").exit_code == 0
+    repo = repo_of(fleet, "a")
+    with pytest.raises(outbox.OutboxError):
+        outbox_sync._transfer(repo, "push", fleet.hub, ":refs/heads/main")
+    assert "refs/heads/main" in refs(fleet.hub)
+
+
+# ---------------------------------------------------------------- #104
+
+
+def test_a_key_this_machine_revoked_before_a_new_key_needs_a_second_confirmation(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    for n in "acb":
+        fleet.add(n, f"From {n}")
+        assert fleet.now(n).exit_code == 0
+    assert fleet.now("a").exit_code == 0                                    # a has taken what c wrote, before it revokes c
+    cid, cfp = machine(fleet, "c")
+    bid, bfp = machine(fleet, "b")
+    fleet.use("a")
+    assert CliRunner().invoke(cli, ["sync", "revoke", cid, "--anyway"]).exit_code == 0
+    assert fleet.now("a").exit_code == 0                                    # a's revoke is in its history
+    (fleet.state("a") / "sync" / "trust.json").unlink()                     # the trust list is lost
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    assert CliRunner().invoke(cli, ["sync", "rekey"]).exit_code == 0
+    assert trust_list(fleet, "a")["advisory"] == {cfp: cid} and trust_list(fleet, "a")["confirmed"] == {}
+    branch = f"refs/heads/host/{bid}"                                       # b took a commit that c signed
+    tree = plain_git(fleet.hub, "rev-parse", f"{branch}^{{tree}}").strip()
+    taken = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", branch, "-m", "from c").strip()
+    plain_git(fleet.hub, "update-ref", branch, taken)
+    assert fleet.now("a").exit_code == 1
+    first = trust(fleet, monkeypatch, "a", "b")                            # only the fingerprint typed: not enough
+    assert first.exit_code != 0 and "revoked" in first.output and trust_list(fleet, "a")["confirmed"] == {}
+    fleet.use("a")
+    second = CliRunner().invoke(cli, ["sync", "trust", bid], input=bfp + "\n" + cid + "\n")
+    assert second.exit_code == 0 and set(trust_list(fleet, "a")["confirmed"]) == {bfp}
+
+
+def test_a_machine_with_no_advice_is_pinned_with_one_confirmation(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 1
+    assert trust(fleet, monkeypatch, "b", "a").exit_code == 0

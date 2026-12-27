@@ -18,9 +18,12 @@ import os
 import re
 import shlex
 import shutil
+import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+import yaml
 
 from reflect_kb import outbound, outbox, outbox_hosts, outbox_merge, outbox_remote, outbox_trust
 from reflect_kb.outbox import OutboxError, RemoteRefused, git
@@ -132,6 +135,14 @@ def _within_caps(repo: Path) -> bool:
     return int(size or 0) <= MAX_RANGE_BYTES
 
 
+_DELETABLE: set[str] = set()                       # the one branch a leaving machine may delete on the hub, for that one push
+
+
+def _push_allowed(refspec: str) -> bool:
+    src, _, dest = refspec.partition(":")
+    return src in _APPROVED or (src == "" and dest in _DELETABLE)
+
+
 def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: str):
     """The one place that fetches or pushes. op is "fetch" or "push"; hub is an absolute local folder, or a Remote
     (outbox_remote: only the protocol of that remote is allowed, no redirect, no credential helper, no prompt, and for
@@ -141,7 +152,7 @@ def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: 
     if op not in ("fetch", "push", "ls-remote") or any(r.startswith("-") or (op == "push" and r.startswith("+")) for r in refspecs):
         raise OutboxError("no forced push and no options in a refspec")
     outbox_remote.check_repo_config(repo)
-    if op == "push" and any(r.partition(":")[0] not in _APPROVED for r in refspecs):
+    if op == "push" and any(not _push_allowed(r) for r in refspecs):
         raise OutboxError("nothing is pushed that was not judged right before")
     quiet = () if op == "ls-remote" else ("-q",)
     if isinstance(hub, outbox_remote.Remote) and hub.network:
@@ -246,7 +257,7 @@ def hold_back_stricter(repo: Path, policy, scan) -> int:
     return len(refuse)
 
 
-def trust_machine(kb: Path, host: str, typed: str) -> None:
+def trust_machine(kb: Path, host: str, typed: str, *, again: bool = False) -> None:
     """The owner pins a machine's key (see outbox_trust.confirm_host). No network."""
     repo = outbox.outbox_repo()
     if repo is None:
@@ -256,7 +267,7 @@ def trust_machine(kb: Path, host: str, typed: str) -> None:
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        outbox_hosts.confirm_host(repo, host, typed)
+        outbox_hosts.confirm_host(repo, host, typed, again=again)
 
 
 def rekey_machine(kb: Path) -> tuple[str, str, str]:
@@ -269,7 +280,9 @@ def rekey_machine(kb: Path) -> tuple[str, str, str]:
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        return outbox_hosts.rekey(repo)
+        done = outbox_hosts.rekey(repo)
+        _write_config(left=None, joining=None)
+        return done
 
 
 def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = False) -> outbox_hosts.Revoked:
@@ -283,6 +296,127 @@ def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = Fals
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
         return outbox_hosts.revoke_host(repo, host, drop_notes=drop_notes, anyway=anyway)
+
+
+@dataclass
+class JoinResult:
+    fingerprint: str = ""
+    backup: str = ""                           # the copy of the KB made before anything else (a path in the state folder)
+    pinned: str | None = None                  # the machine whose fingerprint the owner typed
+    first: bool = False                        # the hub had no main: this machine wrote it
+    unconfirmed: bool = False                  # its key is not part of main yet
+
+
+def _backup_kb(kb: Path) -> str:
+    """A private tarball of the notes, made before join touches anything. Returns its path."""
+    folder = outbox.sync_dir()
+    outbox._private_dir(folder)
+    out = folder / "backup-before-join.tar.gz"
+    n = 1
+    while out.exists():
+        n += 1
+        out = folder / f"backup-before-join-{n}.tar.gz"
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle, tarfile.open(fileobj=handle, mode="w:gz") as tar:
+        if (kb / "documents").is_dir():
+            tar.add(kb / "documents", arcname="documents")
+    return str(out)
+
+
+def _write_config(**changes) -> None:
+    path = outbox.sync_dir() / "config.json"
+    config = outbox._read_json(path, {})
+    for key, value in changes.items():
+        if value is None:
+            config.pop(key, None)
+        else:
+            config[key] = value
+    outbox._write_state(path, json.dumps(config))
+
+
+def join_machine(kb: Path, *, hub_spec=None, remote_spec: str | None = None, ask) -> JoinResult:
+    """Bring this machine into an owner's set. The repository must exist (join never creates it). Nothing is trusted
+    before the owner types the fingerprint of one machine already in the set (ask(rows) returns what was typed); this
+    machine's own key is part of main only when a machine in the set confirms it, on its next sync. A run that stopped
+    can be run again: the first part is not repeated."""
+    if (hub_spec is None) == (remote_spec is None):
+        raise OutboxError("give either --remote <url> or --hub <folder>")
+    kb = Path(kb)
+    if remote_spec is not None:
+        outbox_remote.parse_remote(remote_spec)            # the allowed forms only; the address is never echoed
+        stored = {"remote": remote_spec, "hub": None}
+    else:
+        hub = parse_hub(hub_spec)
+        if not hub.is_dir() or git(hub, "rev-parse", "--is-bare-repository", check=False).stdout.strip() != "true":
+            raise OutboxError("join never creates the repository: it must exist and be a bare git repository")
+        stored = {"hub": str(hub), "remote": None}
+    again = outbox.outbox_repo() is not None
+    if again and not outbox._read_json(outbox.sync_dir() / "config.json", {}).get("joining"):
+        raise OutboxError("this machine already has an outbox: use sync now (after a revoke, sync rekey)")
+    result = JoinResult()
+    if not again:
+        result.backup = _backup_kb(kb)
+        outbox.init_local(None, kb)
+    _write_config(joining=True, **stored)
+    result.fingerprint = outbox_trust.own_fingerprint()
+    first = sync_now(kb, hub_spec)
+    if first.ok:
+        result.first = True
+    elif first.reason == "untrusted_tip":
+        repo = outbox.outbox_repo()
+        rows = [r for r in outbox_hosts.host_rows(repo) if r["state"] == "pending"]
+        if not rows:
+            raise OutboxError("the hub's main is from a machine this machine has not seen: nothing to pin. Ask the owner")
+        typed = ask(rows).strip()
+        hit = [r for r in rows if r["fingerprint"] == typed]
+        if len(hit) != 1:
+            raise OutboxError("no machine seen on the hub has that fingerprint: nothing was pinned. Run sync join again")
+        trust_machine(kb, hit[0]["id"], typed)
+        second = sync_now(kb, hub_spec)
+        if not second.ok:
+            raise OutboxError(f"the sync after pinning stopped ({second.reason}): run sync join again")
+        result.pinned, result.unconfirmed = hit[0]["id"], second.unconfirmed
+    else:
+        raise OutboxError(f"the first sync stopped ({first.reason}): run sync join again")
+    _write_config(joining=None)
+    return result
+
+
+def leave_machine(kb: Path, hub_spec=None) -> str:
+    """Leave the set: a last sync, this machine's host file marked retired (signed) and shared, the tag
+    retired/host/<id> on the hub and its branch deleted there. What is on main stays. Returns the id."""
+    kb = Path(kb)
+    repo = outbox.outbox_repo()
+    if repo is None:
+        raise OutboxError("run sync init first")
+    if not sync_now(kb, hub_spec).ok:
+        raise OutboxError("the last sync did not finish: this machine did not leave")
+    host = outbox.host_id()
+    rel = f"{outbox_hosts.HOSTS_DIR}/{host}.yaml"
+    with outbox._locked(repo):
+        (repo / rel).write_text(yaml.safe_dump({"id": host, "key": outbox_trust.public_key(), "status": "retired"}, sort_keys=True), encoding="utf-8")
+        git(repo, "add", "--", rel)
+        git(repo, "commit", "-q", "--allow-empty", "-m", "sync: leave")
+        outbox._update_state(commits=1)
+    if not sync_now(kb, hub_spec).ok:
+        raise OutboxError("sharing that this machine left did not finish: run sync leave again")
+    hub, _from_remote, _source = _resolve_hub(outbox._read_json(outbox.sync_dir() / "config.json", {}), hub_spec)
+    with outbox._locked(repo):
+        sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        tag, branch = f"refs/tags/retired/host/{host}", f"refs/heads/{outbox.BRANCH_PREFIX}{host}"
+        git(repo, "update-ref", tag, sha)
+        _APPROVED.add(sha)
+        _DELETABLE.add(branch)
+        try:
+            tagged = _transfer(repo, "push", hub, f"{sha}:{tag}").returncode == 0
+            gone = _transfer(repo, "push", hub, f":{branch}").returncode == 0
+        finally:
+            _APPROVED.discard(sha)
+            _DELETABLE.discard(branch)
+        if not (tagged and gone):
+            raise OutboxError("the hub did not take the tag or the branch removal: run sync leave again")
+    _write_config(left=True)
+    return host
 
 
 def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
@@ -573,19 +707,25 @@ def _fail(result: SyncResult, reason: str) -> SyncResult:
     return result
 
 
+def _resolve_hub(cfg: dict, hub_spec) -> tuple[Path | outbox_remote.Remote, bool, str]:
+    """(hub, from the stored remote, "folder" or "remote"): a folder given for this run, else the stored remote, else the
+    folder of an earlier run."""
+    if hub_spec is not None:                               # (a URL is refused before anything else runs)
+        return parse_hub(hub_spec), False, "folder"
+    if cfg.get("remote"):
+        remote = outbox_remote.parse_remote(cfg["remote"], allow_local=True)
+        return (parse_hub(remote.spec) if remote.kind == "file" else remote), True, "remote"
+    if cfg.get("hub"):
+        return parse_hub(cfg["hub"]), False, "folder"
+    raise OutboxError("no hub given: run sync now --hub <folder> once, or store a remote with sync remote set")
+
+
 def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=None, policy=None) -> SyncResult:
     """Merge the hub's main into this machine's host branch, then publish. Counts only; see the module doc."""
     cfg = outbox._queue().read_config()
-    from_remote = False
-    if hub_spec is not None:                               # a folder given on the command line counts for this run
-        hub, source = parse_hub(hub_spec), "folder"        # (refuses a URL before anything else runs)
-    elif cfg.get("remote"):                                # else the stored remote wins over a folder saved by an earlier run
-        remote = outbox_remote.parse_remote(cfg["remote"], allow_local=True)
-        hub, from_remote, source = (parse_hub(remote.spec) if remote.kind == "file" else remote), True, "remote"
-    elif cfg.get("hub"):
-        hub, source = parse_hub(cfg["hub"]), "folder"
-    else:
-        raise OutboxError("no hub given: run sync now --hub <folder> once, or store a remote with sync remote set")
+    if cfg.get("left"):
+        raise OutboxError("this machine left the set: run reflect sync rekey to come back as a new machine")
+    hub, from_remote, source = _resolve_hub(cfg, hub_spec)
     repo = outbox.outbox_repo()
     if repo is None:
         raise OutboxError("run sync init first")
