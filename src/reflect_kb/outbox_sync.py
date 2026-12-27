@@ -305,13 +305,48 @@ class ReclaimResult:
     writer: str = ""
 
 
+def _newest_good_main(repo: Path, tip: str, accepted: str) -> str | None:
+    """The newest commit below the bad tip that this machine would accept by the usual rules and that moves forward from the
+    main it accepted (what other machines wrote before the bad writer came). None when there is none (main was rewritten)."""
+    for sha in outbox_trust._rev_list(repo, [tip, f"^{accepted}"], "-n", "200", "--topo-order")[1:]:
+        if outbox_trust.judge_tip(repo, sha, _inner=True).trusted:
+            return sha
+    return accepted if outbox_trust._is_ancestor(repo, accepted, tip) else None
+
+
+def _reclaim_look(repo: Path, hub) -> dict:
+    """What a reclaim would cover, read under the lock: the accepted main, the hub's bad tip (None: no main), who wrote it, and
+    the newest good main below it. Refuses when there is nothing to reclaim or this machine may not."""
+    if not outbox_merge.recover(repo):
+        raise OutboxError("a failed merge could not be cleaned up: see sync status")
+    accepted = outbox_trust.accepted_main()                    # a missing or damaged trust list stops here
+    if accepted is None or not outbox_trust._exists(repo, accepted):
+        raise OutboxError("this machine has not accepted a main: there is nothing to put back")
+    if not outbox_trust._own_key_in(repo, accepted, outbox_trust.trust_state(repo, [accepted])):
+        raise OutboxError("only a machine whose key is part of main may reclaim: confirm this machine first")
+    info = {"accepted": accepted, "tip": None, "host": None, "fingerprint": None, "good": None}
+    try:
+        if _hub_has_main(repo, hub):
+            if _transfer(repo, "fetch", hub, f"+refs/heads/main:{QUARANTINE}").returncode != 0:
+                raise OutboxError("could not read main from the hub: nothing was changed")
+            tip = outbox_trust.judge_tip(repo, QUARANTINE)
+            if tip.trusted:
+                raise OutboxError("main on the hub is one this machine trusts: there is nothing to reclaim (run sync now)")
+            info.update(tip=tip.sha, host=tip.host, fingerprint=tip.fingerprint, good=_newest_good_main(repo, tip.sha, accepted))
+    finally:
+        _drop_quarantine(repo)
+    return info
+
+
 def reclaim_machine(kb: Path, hub_spec=None, *, ask) -> ReclaimResult:
-    """Put the main this machine accepted back on top of a main that is untrusted or was rewritten. One signed commit:
-    its parent is the hub's current tip, its tree is exactly the last accepted main, its trailer names what it replaced and who
+    """Put a good main back on top of a main that is untrusted or was rewritten. First this machine takes what is good: the
+    newest main below the bad tip that it would accept by the usual rules (what others wrote before the bad writer came), so
+    their newer notes are not undone; only when there is none (main was rewritten) is the main it accepted the tree. Then one
+    signed commit: its parent is the hub's current tip, its tree that good main, its trailer names what it replaced and who
     wrote it (the owner types that writer's id or fingerprint, to say its access is gone). It goes through the one sender as a
-    fast-forward; if the hub's main moved meanwhile, it stops (once, no loop). Only a machine whose key is part of main may
-    do it. Every step can be run again: a stop before the push changes nothing, and a stop after it leaves a main that the
-    next sync accepts. ask(info) returns what was typed."""
+    fast-forward; if the hub's main moved meanwhile, it stops (once, no loop). Only a machine whose key is part of main may do
+    it. The lock is not held while the owner types: what was shown is read again afterwards. Every step can be run again: a
+    stop before the push changes nothing, and a stop after it leaves a main that the next sync accepts."""
     kb = Path(kb)
     repo = outbox.outbox_repo()
     if repo is None:
@@ -322,44 +357,37 @@ def reclaim_machine(kb: Path, hub_spec=None, *, ask) -> ReclaimResult:
     if cfg.get("left"):
         raise OutboxError("this machine left the set")
     hub, _from_remote, _source = _resolve_hub(cfg, hub_spec)
+    moved = ("main moved while reclaiming (was it written again?): nothing was changed. "
+             "Remove that machine's access first, then run sync reclaim again")
     with outbox._locked(repo):
-        if not outbox_merge.recover(repo):
-            raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        accepted = outbox_trust.accepted_main()                # a missing or damaged trust list stops here
-        if accepted is None or not outbox_trust._exists(repo, accepted):
-            raise OutboxError("this machine has not accepted a main: there is nothing to put back")
-        if not outbox_trust._own_key_in(repo, accepted, outbox_trust.trust_state(repo, [accepted])):
-            raise OutboxError("only a machine whose key is part of main may reclaim: confirm this machine first")
-        bad = None
-        try:
-            if _hub_has_main(repo, hub):
-                if _transfer(repo, "fetch", hub, f"+refs/heads/main:{QUARANTINE}").returncode != 0:
-                    raise OutboxError("could not read main from the hub: nothing was changed")
-                tip = outbox_trust.judge_tip(repo, QUARANTINE)
-                if tip.trusted:
-                    raise OutboxError("main on the hub is one this machine trusts: there is nothing to reclaim (run sync now)")
-                bad, host, fingerprint = tip.sha, tip.host, tip.fingerprint
-            else:
-                host = fingerprint = None
-        finally:
-            _drop_quarantine(repo)
-        known = [x for x in (host, fingerprint) if x]
-        typed = ask({"host": host, "fingerprint": fingerprint, "tip": bad, "accepted": accepted}).strip()
-        if typed not in (known or ["unknown"]):
-            raise OutboxError("what was typed is not the writer of that main: nothing was changed")
-        writer = host or fingerprint or "unknown"
-        tree = git(repo, "rev-parse", f"{accepted}^{{tree}}").stdout.strip()
-        parent = ("-p", bad) if bad else ()
-        sha = git(repo, "commit-tree", "-S", tree, *parent, "-m", "sync: reclaim main", "-m",
+        shown = _reclaim_look(repo, hub)
+    known = [x for x in (shown["host"], shown["fingerprint"]) if x]
+    typed = ask({"host": shown["host"], "fingerprint": shown["fingerprint"], "tip": shown["tip"], "accepted": shown["accepted"]}).strip()
+    if typed not in (known or ["unknown"]):
+        raise OutboxError("what was typed is not the writer of that main: nothing was changed")
+    with outbox._locked(repo):
+        info = _reclaim_look(repo, hub)                        # the lock was let go while the owner typed: is it still what was shown?
+        if (info["tip"], info["accepted"]) != (shown["tip"], shown["accepted"]):
+            raise OutboxError(moved)
+        bad, good = info["tip"], info["good"] or info["accepted"]
+        policy = outbound.load_stored_policy()
+        if good != info["accepted"]:                           # take what is good first: accept it and merge it like any main
+            git(repo, "update-ref", "refs/sync/main", good)
+            _retake_if_policy_changed(repo, policy, None)
+            merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=None, before_commit=_remember(repo, SyncResult(True)))
+            if not merged.ok:
+                raise OutboxError(f"the good main below it could not be merged ({merged.reason or 'error'}): nothing was reclaimed")
+            outbox_trust.advance_accepted(repo, good)
+        writer = info["host"] or info["fingerprint"] or "unknown"
+        parent = ("-p", bad, "-p", good) if bad else ("-p", good)     # the good main as a second parent keeps every revoke and confirmation in main's history
+        sha = git(repo, "commit-tree", "-S", git(repo, "rev-parse", f"{good}^{{tree}}").stdout.strip(), *parent, "-m", "sync: reclaim main", "-m",
                   f"{outbox_trust.RECLAIM_KEY}: {bad or outbox_trust.NO_MAIN} {writer}").stdout.strip()
         if not outbox_trust.own_commit_signed(repo, sha):
             raise OutboxError("the reclaim commit is not signed by this machine's key: nothing was pushed")
-        moved = ("main moved while reclaiming (was it written again?): nothing was changed. "
-                 "Remove that machine's access first, then run sync reclaim again")
         if _hub_ref(repo, hub, "refs/heads/main") != bad:      # asked again right before: the hub's main is still the tip that was judged
             raise OutboxError(moved)
         try:
-            sent = _send(repo, hub, sha, "refs/heads/main", outbound.load_stored_policy(), None, SyncResult(True))
+            sent = _send(repo, hub, sha, "refs/heads/main", policy, None, SyncResult(True))
         except OutboxError as exc:                             # a tip this machine does not have is not known to the sender
             raise OutboxError(moved) from exc
         if sent != "sent":

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 
 import pytest
 from click.testing import CliRunner
 from test_sync_now import fleet, md, plain_git, signing  # noqa: F401  (fleet is a fixture)
-from test_sync_trust import machine, make, tree_with, trust
+from test_sync_trust import hosts, machine, make, tree_with, trust
 
-from reflect_kb import outbox_sync, outbox_trust
+from reflect_kb import outbox, outbox_sync, outbox_trust
 from reflect_kb.cli import sync_cli
 from reflect_kb.cli.learnings_cli import cli
 
@@ -111,7 +112,10 @@ def test_the_writer_pushing_again_right_before_the_push_stops_once_and_never_loo
     assert "evil2" in plain_git(fleet.hub, "ls-tree", "-r", "--name-only", "main")                # the hub was not overwritten
     assert plain_git(fleet.hub, "rev-parse", "main~1").strip() == bad
     fleet.use("a")
-    assert outbox_trust.accepted_main() == before                                                  # nothing was accepted or changed
+    accepted = outbox_trust.accepted_main()
+    repo = fleet.outbox_dir("a")
+    assert accepted != hub_main(fleet)
+    assert subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", before, accepted]).returncode == 0   # only a good main was taken
 
 
 def test_the_writer_pushing_again_before_the_commit_is_sent_stops_before_any_push(fleet, monkeypatch):
@@ -204,8 +208,10 @@ def test_a_reclaim_that_stopped_after_the_push_is_finished_by_the_next_sync(flee
     write_main(fleet, "x")
     real = outbox_trust.advance_accepted
 
-    def stop(*a, **k):
-        raise KeyboardInterrupt
+    def stop(repo, sha):
+        if outbox_trust.is_reclaim(repo, sha):                                                     # only the one after the push
+            raise KeyboardInterrupt
+        return real(repo, sha)
 
     monkeypatch.setattr(outbox_trust, "advance_accepted", stop)
     reclaim(fleet, monkeypatch, "a", xfp)
@@ -223,5 +229,117 @@ def test_a_main_that_was_deleted_can_be_put_back(fleet, monkeypatch):
         assert fleet.now(n).exit_code == 1
     done = reclaim(fleet, monkeypatch, "a", "unknown")
     assert done.exit_code == 0, done.output
-    assert plain_git(fleet.hub, "rev-list", "--parents", "-n", "1", "main").split() == [hub_main(fleet)]       # no parent: nothing was there
+    assert len(plain_git(fleet.hub, "rev-list", "--parents", "-n", "1", "main").split()) == 2                  # nothing was there: the accepted main is its one parent
     all_accept(fleet)
+
+
+# ---------------------------------------------------------------- the review of #110
+
+
+def _revoked_writer_then_reclaim(fleet, monkeypatch):
+    settled(fleet, "abcd")
+    assert fleet.now("a").exit_code == 0                                     # a has taken all that c wrote before it revokes c
+    cid, _cfp = machine(fleet, "c")
+    fleet.use("a")
+    assert CliRunner().invoke(cli, ["sync", "revoke", cid, "--anyway"]).exit_code == 0
+    assert fleet.now("a").exit_code == 0                                     # main now carries the revoke; b and d have not synced yet
+    write_main(fleet, "c")                                                   # the revoked machine still has access and writes main
+    assert fleet.now("a").exit_code == 1
+    assert reclaim(fleet, monkeypatch, "a", cid).exit_code == 0
+    assert fleet.now("a").exit_code == 0
+
+
+def test_a_machine_that_was_behind_gets_out_after_a_revoked_writer_is_reclaimed(fleet, monkeypatch):
+    _revoked_writer_then_reclaim(fleet, monkeypatch)
+    fleet.add("a", "After")
+    assert fleet.now("a").exit_code == 0
+    before = md(fleet, "d")
+    done = fleet.now("d")
+    assert done.exit_code == 0 and set(before) <= set(md(fleet, "d")) and len(md(fleet, "d")) == len(before) + 1
+    fleet.use("d")
+    assert "EVIL" not in plain_git(fleet.outbox_dir("d"), "grep", "-l", "EVIL", "HEAD", check=False)
+
+
+def test_notes_newer_than_the_reclaimed_main_come_back_from_the_machine_that_had_them(fleet, monkeypatch):
+    settled(fleet)
+    _xid, xfp = machine(fleet, "x")
+    fleet.add("b", "Newer")
+    assert fleet.now("b").exit_code == 0                                    # b and main are ahead of a
+    write_main(fleet, "x")
+    assert reclaim(fleet, monkeypatch, "a", xfp).exit_code == 0             # a is behind: it takes what is good first
+    for n in "abcab":
+        assert fleet.now(n).exit_code == 0, n
+    for n in "abc":
+        assert len(md(fleet, n)) == 4, n
+
+
+def test_the_same_with_a_main_that_was_rewritten_without_history(fleet, monkeypatch):
+    settled(fleet)
+    bid, _ = machine(fleet, "b")
+    fleet.add("b", "Newer")
+    assert fleet.now("b").exit_code == 0
+    tree = plain_git(fleet.hub, "rev-parse", "main~2^{tree}").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", plain_git(fleet.hub, *signing(fleet, "b"), "commit-tree", "-S", tree, "-m", "again").strip())
+    assert reclaim(fleet, monkeypatch, "a", bid).exit_code == 0
+    for n in "abcab":
+        assert fleet.now(n).exit_code == 0, n
+    for n in "abc":
+        assert len(md(fleet, n)) == 4, n
+
+
+def test_writes_on_this_machine_are_not_held_up_while_the_owner_types(fleet, monkeypatch):
+    settled(fleet)
+    _xid, xfp = machine(fleet, "x")
+    write_main(fleet, "x")
+    seen = []
+    fleet.use("a")
+
+    def ask(info):
+        try:
+            with outbox._locked(outbox.outbox_repo(), wait_s=0.1):
+                seen.append("free")
+        except outbox.OutboxError:
+            seen.append("held")
+        return xfp
+
+    outbox_sync.reclaim_machine(fleet.kb("a"), str(fleet.hub), ask=ask)
+    assert seen == ["free"]
+
+
+def test_the_writer_pushing_again_while_the_owner_types_stops_without_a_push(fleet, monkeypatch):
+    settled(fleet)
+    _xid, xfp = machine(fleet, "x")
+    write_main(fleet, "x")
+    pushes = []
+    real = outbox_sync._transfer
+    monkeypatch.setattr(outbox_sync, "_transfer", lambda repo, op, *r: (pushes.append(op) if op == "push" else None, real(repo, op, *r))[1])
+
+    def ask(info):
+        write_main(fleet, "x", rel="documents/evil2.md", text="EVIL2\n")      # while the prompt is open
+        return xfp
+
+    fleet.use("a")
+    with pytest.raises(outbox.OutboxError, match="main moved while reclaiming"):
+        outbox_sync.reclaim_machine(fleet.kb("a"), str(fleet.hub), ask=ask)
+    assert pushes == []
+
+
+def test_a_reclaim_keeps_the_revokes_in_mains_history(fleet, monkeypatch):
+    settled(fleet)
+    cid, _ = machine(fleet, "c")
+    fleet.add("a", "Pre")
+    assert fleet.now("a").exit_code == 0                                    # main's tip is a's, so the revoke does not close it
+    old = hub_main(fleet)
+    assert fleet.sync("a", "revoke", cid, "--anyway").exit_code == 0
+    for n in "ab":
+        assert fleet.now(n).exit_code == 0
+    rev = plain_git(fleet.hub, "log", "main", "--grep=^Sync-Revoke", "--format=%H", "-1").strip()
+    write_main(fleet, "x", parent=old)                                      # x writes main on top of the main from before the revoke
+    fleet.use("a")
+    outbox_sync.reclaim_machine(fleet.kb("a"), str(fleet.hub), ask=lambda i: i["host"] or i["fingerprint"] or "unknown")
+    assert rev in plain_git(fleet.hub, "log", "main", "--grep=^Sync-Revoke", "--format=%H").split()
+    make(fleet, "d", trusted=False)
+    assert fleet.now("d").exit_code == 1
+    assert trust(fleet, monkeypatch, "d", "a").exit_code == 0
+    fleet.now("d")
+    assert hosts(fleet, "d")[cid]["state"] != "trusted"

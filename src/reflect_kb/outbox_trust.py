@@ -383,10 +383,30 @@ class Tip:
     reclaimed: bool = False                                   # a trusted machine put a main on top of an untrusted or rewritten one
 
 
-def is_reclaim(repo: Path, sha: str) -> bool:
-    """Does this commit carry a Sync-Reclaim trailer (see sync reclaim)? Whether it counts is judge_tip's decision."""
+def reclaim_trailer(repo: Path, sha: str) -> tuple[str, str] | None:
+    """(the sha it replaced, the writer) from a Sync-Reclaim trailer, or None. Whether it counts is judge_tip's decision."""
     message = git(repo, "cat-file", "commit", sha).stdout.partition("\n\n")[2]
-    return any(_RECLAIM.fullmatch(line) for line in message.rstrip("\n").rsplit("\n\n", 1)[-1].split("\n"))
+    for line in message.rstrip("\n").rsplit("\n\n", 1)[-1].split("\n"):
+        if (m := _RECLAIM.fullmatch(line)):
+            return m[1], m[2]
+    return None
+
+
+def is_reclaim(repo: Path, sha: str) -> bool:
+    return reclaim_trailer(repo, sha) is not None
+
+
+def _reclaim_covered(repo: Path, tip: str, state: TrustState, accepted: str | None) -> list[str]:
+    """The tips that trusted reclaim commits in tip's history replaced. They and what is below them do not count as new
+    commits when the keys are checked: the reclaim's tree covers their content, and a machine that was behind would otherwise
+    stay closed for a revoked writer that was already put back."""
+    out = []
+    for sha in _rev_list(repo, [tip], "-n", "20", f"--grep=^{RECLAIM_KEY}: "):
+        found = reclaim_trailer(repo, sha)
+        if (found and found[0] != NO_MAIN and _exists(repo, found[0]) and _signers(repo, [sha]).get(sha) in state.ok
+                and _reclaim_restores_an_accepted_main(repo, sha, accepted)):
+            out.append(found[0])
+    return out
 
 
 def tree_seen_before(repo: Path, tip: str) -> bool:
@@ -441,7 +461,8 @@ def judge_tip(repo: Path, ref: str, *, _inner: bool = False) -> Tip:
         accepted = base
     # the new commits (all of them when nothing was accepted yet): one naming a revoked key is fine only at or below a
     # trusted commit that revokes that key
-    named = _embedded_keys(repo, _rev_list(repo, [tip, *([f"^{accepted}"] if accepted else [])]))
+    covered = [] if _inner else _reclaim_covered(repo, tip, state, accepted)
+    named = _embedded_keys(repo, _rev_list(repo, [tip, *([f"^{accepted}"] if accepted else []), *[f"^{c}" for c in covered]]))
     if any(key in state.revoked and not any(_is_ancestor(repo, sha, r) for r in state.revoked_at.get(key, []))
            for sha, key in named.items()):
         return Tip(False, tip, fp, host, reason="revoked_signer")
