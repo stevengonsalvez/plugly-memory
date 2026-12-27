@@ -444,6 +444,20 @@ def confirm_host(repo: Path, host: str, typed: str) -> str:
     return fp
 
 
+def _mark_retired(repo: Path, host: str) -> None:
+    """Say in the machine's host file that it is retired, in a signed commit, so the other machines see it. This
+    changes nothing about what anyone trusts: only each owner's own revoke does."""
+    rel = f"{HOSTS_DIR}/{host}.yaml"
+    text, _why = outbound.read_capped(repo / rel)
+    info = parse_host_file(rel, text) if text is not None else None
+    if info is None or info["status"] == "retired":
+        return
+    (repo / rel).write_text(yaml.safe_dump({"id": host, "key": info["key"], "status": "retired"}, sort_keys=True), encoding="utf-8")
+    git(repo, "add", "--", rel)
+    git(repo, "commit", "-q", "-m", "sync: mark a machine retired", "--", rel)
+    outbox._update_state(commits=1)
+
+
 def revoke_host(repo: Path, host: str, *, drop_notes: bool = False) -> int:
     """Stop trusting a machine's keys here. With drop_notes also remove every note, sidecar and record any of its
     commits wrote (a note it started and another machine edited goes too: the first text was its). Returns
@@ -463,6 +477,7 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False) -> int:
         confirmed.pop(fp, None)
         revoked[fp] = host
     _save_trust(confirmed, revoked)
+    _mark_retired(repo, host)
     if not drop_notes:
         return 0
     from reflect_kb import outbox_merge

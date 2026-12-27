@@ -430,6 +430,7 @@ def test_revoke_with_drop_removes_everything_that_machine_contributed(fleet, fla
     fleet.now("c")
     fleet.now("b")
     assert not has_note(fleet, "b", "By a") and has_note(fleet, "b", "By b")      # the removal travels
+    assert hosts(fleet, "b")[aid]["retired"] is True and hosts(fleet, "b")[aid]["state"] == "trusted"   # b still trusts it: only an owner's own revoke counts
     fleet.add("a", "By a again")                                         # a still has write access and pushes more
     fleet.now("a")
     fleet.now("c")
