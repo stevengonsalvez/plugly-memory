@@ -343,3 +343,54 @@ def test_a_reclaim_keeps_the_revokes_in_mains_history(fleet, monkeypatch):
     assert trust(fleet, monkeypatch, "d", "a").exit_code == 0
     fleet.now("d")
     assert hosts(fleet, "d")[cid]["state"] != "trusted"
+
+
+def test_a_reclaim_trailer_covers_only_its_own_first_parent(fleet, monkeypatch):
+    settled(fleet)
+    cid, _ = machine(fleet, "c")
+    assert fleet.now("a").exit_code == 0                                       # a has taken what c wrote before it revokes c
+    assert fleet.sync("a", "revoke", cid, "--anyway").exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    main = hub_main(fleet)
+    tree = plain_git(fleet.hub, "rev-parse", f"{main}^{{tree}}").strip()
+    side = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", main, "-m", "from the revoked machine").strip()
+    reclaim_commit = plain_git(fleet.hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", main, "-m", "r", "-m",
+                               f"Sync-Reclaim: {side} unknown").strip()                   # names a commit that is not its parent
+    tip = plain_git(fleet.hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", reclaim_commit, "-p", side, "-m", "t").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", tip)
+    stopped = fleet.now("b")
+    assert stopped.exit_code == 1 and "revoked" in stopped.output
+    assert side not in plain_git(fleet.outbox_dir("b"), "rev-list", "HEAD").split()
+
+
+def test_two_unmerged_notes_and_a_delete_survive_a_reclaim_by_the_machine_furthest_behind(fleet, monkeypatch):
+    settled(fleet)
+    _, xfp = machine(fleet, "x")
+    fleet.add("b", "Nb")
+    fleet.add("c", "Nc")
+    fleet.add("a", "Na")                                                       # a wrote too, not synced
+    assert fleet.now("b").exit_code == 0 and fleet.now("c").exit_code == 0     # main has Nb and Nc, a has neither
+    fleet.add("c", "Nc2")                                                      # and c has one more that main does not have
+    write_main(fleet, "x")
+    write_main(fleet, "x", rel="documents/evil2.md", text="EVIL2\n")
+    assert reclaim(fleet, monkeypatch, "a", xfp).exit_code == 0
+    for n in "cabcab":
+        done = fleet.now(n)
+        assert done.exit_code == 0, (n, done.output)
+    for n in "abc":
+        assert len(md(fleet, n)) == 7, (n, md(fleet, n))
+        assert "EVIL" not in plain_git(fleet.outbox_dir(n), "grep", "-l", "EVIL", "HEAD", check=False)
+
+
+def test_a_second_attack_after_a_reclaim_is_reclaimed_too(fleet, monkeypatch):
+    settled(fleet)
+    _, xfp = machine(fleet, "x")
+    for who in "ab":
+        write_main(fleet, "x")
+        assert reclaim(fleet, monkeypatch, who, xfp).exit_code == 0
+        fleet.add(who, f"After {who}")
+        assert fleet.now(who).exit_code == 0
+    for n in "abcabc":
+        done = fleet.now(n)
+        assert done.exit_code == 0, (n, done.output)
+    assert [len(md(fleet, n)) for n in "abc"] == [5, 5, 5]

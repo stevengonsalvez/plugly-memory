@@ -397,13 +397,15 @@ def is_reclaim(repo: Path, sha: str) -> bool:
 
 
 def _reclaim_covered(repo: Path, tip: str, state: TrustState, accepted: str | None) -> list[str]:
-    """The tips that trusted reclaim commits in tip's history replaced. They and what is below them do not count as new
+    """The tips that trusted reclaim commits in tip's history replaced (a trailer counts only when it names the commit's own
+    first parent, the shape sync reclaim writes). They and what is below them do not count as new
     commits when the keys are checked: the reclaim's tree covers their content, and a machine that was behind would otherwise
     stay closed for a revoked writer that was already put back."""
     out = []
     for sha in _rev_list(repo, [tip], "-n", "20", f"--grep=^{RECLAIM_KEY}: "):
         found = reclaim_trailer(repo, sha)
-        if (found and found[0] != NO_MAIN and _exists(repo, found[0]) and _signers(repo, [sha]).get(sha) in state.ok
+        first = git(repo, "rev-parse", "-q", "--verify", f"{sha}^1", check=False).stdout.strip()
+        if (found and found[0] == first and _signers(repo, [sha]).get(sha) in state.ok     # it covers only its own first parent
                 and _reclaim_restores_an_accepted_main(repo, sha, accepted)):
             out.append(found[0])
     return out
