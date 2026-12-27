@@ -1,5 +1,6 @@
-"""Slice 4a: signing and trust. Commits are signed with a key per machine; a machine takes only notes from keys
-it trusts; a new or changed host file counts only after the owner confirms it; sync revoke. Local hubs only."""
+"""Slice 4a: signing and trust. Commits are signed with a key per machine; a machine merges main only when its tip is
+signed by a key it trusts; it writes main only when its own key is part of main; the owner pins keys by typing
+fingerprints; revoke follows machines. Local hubs only."""
 
 from __future__ import annotations
 
@@ -8,11 +9,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
 from click.testing import CliRunner
-from test_sync_now import Fleet, fleet, md, plain_git, two_machines  # noqa: F401  (fleet is a fixture)
+from test_sync_now import Fleet, fleet, md, plain_git, signing, two_machines  # noqa: F401  (fleet is a fixture)
 
 from reflect_kb import outbox, outbox_trust
 from reflect_kb.cli import sync_cli
@@ -32,31 +34,23 @@ def machine(fleet: Fleet, name: str) -> tuple[str, str]:
     return outbox.host_id(), outbox_trust.own_fingerprint()
 
 
-def pair(fleet: Fleet, *names: str) -> None:
-    """Every machine in names trusts every other, the way owners do it by typing fingerprints."""
-    ids = {n: machine(fleet, n) for n in names}
-    for n in names:
-        folder = fleet.state(n) / "sync"
-        folder.mkdir(parents=True, exist_ok=True)
-        confirmed = {fp: hid for m, (hid, fp) in ids.items() if m != n}
-        (folder / "trust.json").write_text(json.dumps({"confirmed": confirmed, "revoked": {}}))
-
-
 def make(fleet: Fleet, *names: str, trusted: bool = True) -> None:
+    """Initialised machines. trusted: every one is pinned on every other and confirmed in a signed commit
+    (the state real pairing ends in); otherwise they know nobody."""
     fleet.auto_trust = False
     for n in names:
         fleet.make(n)
         fleet.init(n)
     if trusted:
-        pair(fleet, *names)
+        fleet.trust_everyone(list(names))
 
 
-def signatures(fleet: Fleet, name: str, ref: str = "HEAD") -> list[tuple[str, str, str]]:
+def signatures(fleet: Fleet, repo, ref: str = "HEAD") -> list[tuple[str, str, str]]:
     """(subject, git's signature status, key fingerprint) of every commit, newest first."""
     empty = fleet.tmp / "no-signers"
     empty.write_text("")
-    out = plain_git(fleet.outbox_dir(name), "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={empty}",
-                    "log", ref, "--format=%s%x09%G?%x09%GF")
+    out = plain_git(repo, "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={empty}", "log", ref,
+                    "--format=%s%x09%G?%x09%GF")
     return [tuple(line.split("\t")) for line in out.splitlines()]  # type: ignore[misc]
 
 
@@ -74,7 +68,7 @@ def hosts(fleet: Fleet, name: str) -> dict[str, dict]:
 
 
 def trust(fleet: Fleet, monkeypatch, who: str, target: str, typed: str | None = None, tty: bool = True):
-    """The owner on machine who confirms machine target by typing its fingerprint."""
+    """The owner on machine who pins machine target by typing its fingerprint."""
     monkeypatch.setattr(sync_cli, "_interactive", lambda: tty)
     tid, tfp = machine(fleet, target)
     fleet.use(who)
@@ -86,9 +80,31 @@ def has_note(fleet: Fleet, name: str, title_part: str = "") -> bool:
     return any(title_part in (repo / p).read_text() for p in md(fleet, name))
 
 
-def waiting(fleet: Fleet, name: str) -> int:
-    """How many paths this machine holds back because their key is not trusted (a count, never names)."""
-    return fleet.status(name)["trust"]["waiting"]
+def hub_tip(fleet: Fleet) -> str:
+    return plain_git(fleet.hub, "rev-parse", "main").strip()
+
+
+def hub_log(fleet: Fleet, *args: str) -> list[str]:
+    return plain_git(fleet.hub, "log", "main", *args).splitlines()
+
+
+def join(fleet: Fleet, monkeypatch, new: str, via: str) -> None:
+    """The owner adds machine new to a set that machine via is in: new pins via, via pins new (typed both ways),
+    and after one sync on each side new may write main."""
+    assert fleet.now(new).exit_code == 1                                # main's tip is not one it trusts yet
+    assert trust(fleet, monkeypatch, new, via).exit_code == 0
+    assert fleet.now(new).exit_code == 0                                # takes main; its key is not part of main yet
+    assert fleet.now(via).exit_code == 0                                # via sees the new host file
+    assert trust(fleet, monkeypatch, via, new).exit_code == 0
+    assert fleet.now(via).exit_code == 0                                # publishes the confirmation
+    assert fleet.now(new).exit_code == 0
+
+
+def edit_note(fleet: Fleet, name: str, rel: str, extra: str) -> None:
+    repo = fleet.outbox_dir(name)
+    (repo / rel).write_text((repo / rel).read_text() + extra)
+    plain_git(repo, "add", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "edit")
 
 
 # ---------------------------------------------------------------- signing
@@ -99,25 +115,22 @@ def test_every_commit_after_the_shared_root_is_signed_with_this_machines_key(fle
     fleet.add("a", "From a")
     assert fleet.now("a").exit_code == 0
     _, fp = machine(fleet, "a")
-    rows = signatures(fleet, "a")
-    root = rows[-1]
-    assert root[0] == "sync: root" and root[1] == "N"                 # the one commit every machine shares is not signed
+    rows = signatures(fleet, fleet.outbox_dir("a"))
+    assert rows[-1][0] == "sync: root" and rows[-1][1] == "N"          # the one commit every machine shares is not signed
     assert len(rows) >= 3
     for subject, status, fingerprint in rows[:-1]:
-        assert (status, fingerprint) == ("U", fp) or (status, fingerprint) == ("G", fp), subject
+        assert status in ("G", "U") and fingerprint == fp, subject
 
 
 def test_merge_and_publish_commits_are_signed_too(fleet):
     make(fleet, "a", "b")
     fleet.add("a", "From a")
     fleet.add("b", "From b")
-    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
     for name in ("a", "b"):
-        _, fp = machine(fleet, name)
-        mine = [r for r in signatures(fleet, name) if r[2] == fp]
-        unsigned = [r for r in signatures(fleet, name) if r[1] not in ("G", "U")]
-        assert mine
-        assert [r[0] for r in unsigned] == ["sync: root"]
+        assert [r[0] for r in signatures(fleet, fleet.outbox_dir(name)) if r[1] not in ("G", "U")] == ["sync: root"]
+    assert [r for r in hub_log(fleet, "--format=%G?") if r not in ("G", "U", "N")] == []
 
 
 def test_the_private_key_is_private_and_never_in_the_outbox(fleet):
@@ -126,9 +139,7 @@ def test_the_private_key_is_private_and_never_in_the_outbox(fleet):
     folder = outbox.sync_dir() / "signing"
     assert (folder.stat().st_mode & 0o777) == 0o700
     assert ((folder / "key").stat().st_mode & 0o777) == 0o600
-    assert not any("key" == p.split("/")[-1] or p.endswith(".pem") for p in fleet.tracked("a"))
-    assert "PRIVATE KEY" not in "".join((fleet.outbox_dir("a") / p).read_text() for p in fleet.tracked("a")
-                                        if (fleet.outbox_dir("a") / p).is_file())
+    assert not [p for p in fleet.tracked("a") if "key" == p.split("/")[-1] or "signing" in p or "trust" in p]
 
 
 def test_init_prints_the_fingerprint_and_the_pairing_step_and_keeps_the_key_on_a_second_run(fleet):
@@ -151,7 +162,6 @@ def test_an_old_git_is_refused_before_a_key_is_made(fleet, monkeypatch):
     assert done.exit_code == 2 and "git 2.34" in done.output
     fleet.use("a")
     assert not (outbox.sync_dir() / "signing").exists()
-    assert outbox_trust.git_can_sign()                                   # the real git here is new enough
 
 
 def test_the_fingerprint_is_the_one_ssh_keygen_prints(fleet):
@@ -162,14 +172,12 @@ def test_the_fingerprint_is_the_one_ssh_keygen_prints(fleet):
     assert outbox_trust.own_fingerprint() == shown
 
 
-def test_the_host_file_is_committed_and_reaches_main(fleet):
+def test_the_host_file_is_committed_and_the_first_machine_puts_it_on_main(fleet):
     make(fleet, "a")
     hid, fp = machine(fleet, "a")
     assert fleet.now("a").exit_code == 0
-    assert f"hosts/{hid}.yaml" in fleet.hub_files()
     data = yaml.safe_load(plain_git(fleet.hub, "show", f"main:hosts/{hid}.yaml"))
     assert data["id"] == hid and outbox_trust.fingerprint(data["key"]) == fp
-    assert "PRIVATE" not in data["key"]
 
 
 def test_no_ssh_agent_is_ever_used(fleet, monkeypatch):
@@ -180,53 +188,261 @@ def test_no_ssh_agent_is_ever_used(fleet, monkeypatch):
     assert fleet.now("a").exit_code == 0
 
 
-# ---------------------------------------------------------------- taking only from trusted keys
+def test_only_a_plain_ed25519_key_line_is_a_key(fleet):
+    make(fleet, "a")
+    fleet.use("a")
+    good = outbox_trust.public_key()
+    assert outbox_trust.fingerprint(good)
+    zero = "hosts/" + "0" * 16 + ".yaml"
+    assert outbox_trust.parse_host_file(zero, f"id: '{'0' * 16}'\nkey: {good}\n")
+    for bad in ("ssh-rsa " + good.split()[1], "ssh-ed25519 AAAA", "ssh-ed25519", "", good.replace("A", "!", 3)):
+        assert outbox_trust.fingerprint(bad) is None, bad
+    for text in (f"id: '{'0' * 16}'\nkey: {good} comment\n", f"id: '{'1' * 16}'\nkey: {good}\n",
+                 f"id: '{'0' * 16}'\nkey: {good}\nextra: 1\n", "- not a mapping\n", "x" * 5000):
+        assert outbox_trust.parse_host_file(zero, text) is None
+    assert outbox_trust.parse_host_file("hosts/../x.yaml", f"id: x\nkey: {good}\n") is None
 
 
-def test_a_machine_takes_nothing_from_a_key_it_does_not_trust(fleet):
+# ---------------------------------------------------------------- the tip rule
+
+
+def test_the_first_machine_publishes_main_and_can_publish_again(fleet):
+    make(fleet, "a")
+    fleet.add("a", "One")
+    assert fleet.now("a").exit_code == 0
+    first = hub_tip(fleet)
+    fleet.add("a", "Two")
+    assert fleet.now("a").exit_code == 0
+    assert hub_tip(fleet) != first
+    assert plain_git(fleet.hub, "merge-base", "--is-ancestor", first, "main", check=False) == ""
+    assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2
+
+
+def test_a_machine_takes_nothing_when_main_was_written_by_a_key_it_does_not_trust(fleet):
     make(fleet, "a", "b", trusted=False)
     fleet.add("a", "From a")
     assert fleet.now("a").exit_code == 0
-    assert fleet.now("b").exit_code == 0
+    tip = hub_tip(fleet)
+    before = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
+    result = fleet.now("b")
+    aid, _afp = machine(fleet, "a")
+    assert result.exit_code == 1 and "does not trust" in result.output and f"machine {aid}" in result.output
     assert not has_note(fleet, "b")
-    assert waiting(fleet, "b") == 1
-    aid, afp = machine(fleet, "a")
-    row = hosts(fleet, "b")[aid]
-    assert row["state"] == "pending" and row["fingerprint"] == afp
+    assert plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD") == before        # nothing changed here
+    assert hub_tip(fleet) == tip                                                    # nothing published to main
+    assert f"host/{machine(fleet, 'b')[0]}" in plain_git(fleet.hub, "branch", "--list").replace("*", "")   # its branch went
+    assert hosts(fleet, "b")[aid]["state"] == "pending"
 
 
-def test_what_was_held_for_trust_is_taken_when_the_owner_confirms(fleet, monkeypatch):
+def test_pinning_the_key_makes_main_mergeable(fleet, monkeypatch):
     make(fleet, "a", "b", trusted=False)
     fleet.add("a", "From a")
     fleet.now("a")
     fleet.now("b")
-    assert not has_note(fleet, "b")
     aid, _ = machine(fleet, "a")
     done = trust(fleet, monkeypatch, "b", "a")
     assert done.exit_code == 0, done.output
-    assert has_note(fleet, "b", "From a")                              # no second sync needed: it was already fetched
-    assert waiting(fleet, "b") == 0
     assert hosts(fleet, "b")[aid]["state"] == "trusted"
+    assert fleet.now("b").exit_code == 0 and has_note(fleet, "b", "From a")
+
+
+def test_a_machine_that_is_not_part_of_main_yet_pushes_only_its_branch(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
+    fleet.add("a", "From a")
+    fleet.now("a")
+    fleet.now("b")
+    assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
+    fleet.add("b", "From b")
+    tip = hub_tip(fleet)
+    result = fleet.now("b")
+    assert result.exit_code == 0 and "not part of main yet" in result.output
+    assert hub_tip(fleet) == tip and has_note(fleet, "b", "From a")
+    assert "documents/" in plain_git(fleet.hub, "ls-tree", "-r", "--name-only", f"host/{machine(fleet, 'b')[0]}")
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_machines_join_one_by_one_and_each_may_then_write_main(fleet, monkeypatch, count):
+    names = "abc"[:count]
+    make(fleet, *names, trusted=False)
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    for new in names[1:]:
+        join(fleet, monkeypatch, new, "a")
+    for n in names[1:]:
+        fleet.add(n, f"From {n}")
+        assert fleet.now(n).exit_code == 0
+    for n in names:
+        assert fleet.now(n).exit_code == 0
+    for n in names:
+        assert all(has_note(fleet, n, f"From {m}") for m in names)
+
+
+def test_a_key_confirmed_by_a_trusted_machine_is_trusted_without_typing_it(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "From a")
+    fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")
+    join(fleet, monkeypatch, "c", "a")                                  # c typed a, never b
+    fleet.add("b", "From b")
+    assert fleet.now("b").exit_code == 0 and fleet.now("c").exit_code == 0
+    assert has_note(fleet, "c", "From b")
+    assert hosts(fleet, "c")[machine(fleet, "b")[0]]["state"] == "trusted"
+
+
+def test_a_confirmation_without_a_host_file_naming_the_key_counts_for_nothing(fleet):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.trust_everyone(["a", "b"])
+    fleet.add("a", "From a")
+    fleet.now("a")
+    cid, cfp = machine(fleet, "c")
+    fleet.use("a")
+    outbox._run_git(fleet.outbox_dir("a"), ("commit", "-q", "--allow-empty", "-m", "sync: confirm a machine", "-m",
+                                            f"Sync-Confirm: {cid} {cfp}"))     # no host file of c in main's tree
+    assert fleet.now("a").exit_code == 0
+    plain_git(fleet.outbox_dir("b"), "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    fleet.use("b")
+    assert any(t[1:] == (cid, cfp) for t in outbox_trust._trailers(fleet.outbox_dir("b"), ["refs/sync/main"])[0])
+    assert cfp not in outbox_trust.trust_state(fleet.outbox_dir("b"), ["refs/sync/main"]).ok
+
+
+def push_unsigned_merge(fleet, tree_of):
+    """c pushes one merge commit nobody signed: parents main and another commit, the tree it is given."""
+    repo = fleet.outbox_dir("c")
+    fleet.use("c")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    main = plain_git(repo, "rev-parse", "refs/sync/main").strip()
+    tree, second = tree_of(repo, main)
+    sha = plain_git(repo, "commit-tree", tree, "-p", main, "-p", second, "-m", "sync: merge").strip()
+    plain_git(repo, "push", "-q", str(fleet.hub), f"{sha}:refs/heads/main")
+
+
+def attacked(fleet):
+    make(fleet, "a", "b")
+    make(fleet, "c", trusted=False)
+    fleet.add("a", "Kept note")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    assert md(fleet, "b")
+
+
+@pytest.mark.parametrize("attack", ["delete", "roll back", "rename"])
+def test_a_merge_commit_nobody_trusted_changes_nothing(fleet, attack):
+    attacked(fleet)
+    rel = md(fleet, "b")[0]
+    old = plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD").strip()
+    edit_note(fleet, "a", rel, "\nnewer text\n")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+
+    def tree_of(repo, main):
+        root = plain_git(repo, "rev-list", "--max-parents=0", main).split()[0]
+        if attack == "delete":
+            return plain_git(repo, "rev-parse", root + "^{tree}").strip(), root
+        if attack == "roll back":
+            return plain_git(repo, "rev-parse", old + "^{tree}").strip(), old
+        env = {"GIT_INDEX_FILE": str(fleet.tmp / "attack-index")}
+        subprocess.run([shutil.which("git"), "-C", str(repo), "read-tree", main], env={**os.environ, **env}, check=True)
+        blob = plain_git(repo, "rev-parse", f"{main}:{rel}").strip()
+        for args in (("update-index", "--force-remove", rel),
+                     ("update-index", "--add", "--cacheinfo", f"100644,{blob},documents/renamed.md")):
+            subprocess.run([shutil.which("git"), "-C", str(repo), *args], env={**os.environ, **env}, check=True)
+        tree = subprocess.run([shutil.which("git"), "-C", str(repo), "write-tree"], env={**os.environ, **env},
+                              capture_output=True, text=True, check=True).stdout.strip()
+        return tree, root
+
+    before = {p: (fleet.outbox_dir("b") / p).read_text() for p in md(fleet, "b")}
+    push_unsigned_merge(fleet, tree_of)
+    result = fleet.now("b")
+    assert result.exit_code == 1 and "does not trust" in result.output
+    assert {p: (fleet.outbox_dir("b") / p).read_text() for p in md(fleet, "b")} == before
+    assert "newer text" in (fleet.outbox_dir("b") / rel).read_text()
+
+
+def test_an_untrusted_tip_on_top_of_a_trusted_one_closes_main_until_the_owner_removes_the_access(fleet):
+    attacked(fleet)
+    fleet.now("c")                                                      # c's branch (and host file) reach the hub
+    good = hub_tip(fleet)
+    repo = fleet.outbox_dir("c")
+    fleet.use("c")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    tree = plain_git(repo, "rev-parse", "refs/sync/main^{tree}").strip()
+    new = plain_git(repo, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", "refs/sync/main", "-m", "c writes main").strip()
+    plain_git(repo, "push", "-q", str(fleet.hub), f"{new}:refs/heads/main")        # c signed it: with its own key, which b does not trust
+    fleet.add("a", "After")
+    assert fleet.now("a").exit_code == 1 and fleet.now("b").exit_code == 1
+    assert "machine " + machine(fleet, "c")[0] in fleet.now("b").output
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", good)                    # the owner takes c's access and puts main back
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert has_note(fleet, "b", "After")
+
+
+def test_an_older_signed_main_changes_nothing_here_and_main_catches_up(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "One")
+    fleet.now("a")
+    old = hub_tip(fleet)
+    fleet.add("a", "Two")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", old)                     # a replay of an older, signed main
+    head = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
+    assert fleet.now("b").exit_code == 0
+    assert has_note(fleet, "b", "One") and has_note(fleet, "b", "Two")
+    assert plain_git(fleet.outbox_dir("b"), "merge-base", "--is-ancestor", head.strip(), "HEAD", check=False) == ""
+    assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2           # what main lost came back
+
+
+def test_two_machines_publishing_at_the_same_time_end_with_the_same_main(fleet, monkeypatch):
+    from reflect_kb import outbox_sync
+
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    fleet.add("b", "From b")
+    real = outbox_sync._transfer
+    seen = []
+
+    def a_goes_first(repo, op, hub, *refspecs, **kw):
+        if op == "push" and any(r.endswith(":refs/heads/main") for r in refspecs) and not seen:
+            seen.append(1)
+            assert fleet.now("a").exit_code == 0                                  # a publishes between b's fetch and push
+            fleet.use("b")
+        return real(repo, op, hub, *refspecs, **kw)
+
+    fleet.now("a")
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_sync, "_transfer", a_goes_first)
+        assert fleet.now("b").exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    assert has_note(fleet, "a", "From b") and has_note(fleet, "b", "From a")
+
+
+# ---------------------------------------------------------------- typing a fingerprint
 
 
 def test_a_typed_fingerprint_that_does_not_match_confirms_nothing(fleet, monkeypatch):
     make(fleet, "a", "b", trusted=False)
-    fleet.add("a", "From a")
     fleet.now("a")
     fleet.now("b")
     aid, _ = machine(fleet, "a")
-    done = trust(fleet, monkeypatch, "b", "a", typed="SHA256:nope")
-    assert done.exit_code == 2
-    assert hosts(fleet, "b")[aid]["state"] == "pending" and not has_note(fleet, "b")
+    assert trust(fleet, monkeypatch, "b", "a", typed="SHA256:nope").exit_code == 2
+    assert hosts(fleet, "b")[aid]["state"] == "pending"
 
 
 def test_confirming_needs_a_terminal(fleet, monkeypatch):
     make(fleet, "a", "b", trusted=False)
-    fleet.add("a", "From a")
     fleet.now("a")
     fleet.now("b")
-    aid, _ = machine(fleet, "a")
     done = trust(fleet, monkeypatch, "b", "a", tty=False)
+    assert done.exit_code == 2 and "terminal" in done.output
+
+
+def test_confirming_cannot_be_scripted_even_with_the_right_fingerprint_on_stdin(fleet):
+    make(fleet, "a", "b", trusted=False)
+    fleet.now("a")
+    fleet.now("b")
+    aid, afp = machine(fleet, "a")
+    fleet.use("b")
+    done = CliRunner().invoke(cli, ["sync", "trust", aid], input=afp + "\n")      # a pipe, not a terminal
     assert done.exit_code == 2 and "terminal" in done.output
     assert hosts(fleet, "b")[aid]["state"] == "pending"
 
@@ -235,227 +451,180 @@ def test_trusting_an_unknown_machine_is_refused(fleet, monkeypatch):
     make(fleet, "a", trusted=False)
     monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
     fleet.use("a")
-    done = CliRunner().invoke(cli, ["sync", "trust", "0" * 16], input="x\n")
-    assert done.exit_code == 2
+    assert CliRunner().invoke(cli, ["sync", "trust", "0" * 16], input="x\n").exit_code == 2
 
 
-def test_trust_spreads_through_a_machine_that_is_already_trusted(fleet, monkeypatch):
-    make(fleet, "a", "b", "c", trusted=False)
-    pair(fleet, "a", "b")                                              # a and b know each other; c is new
-    fleet.add("c", "From c")
-    assert fleet.now("c").exit_code == 0
-    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
-    assert not has_note(fleet, "a") and not has_note(fleet, "b")       # nobody trusts c yet
-    assert trust(fleet, monkeypatch, "a", "c").exit_code == 0
-    assert has_note(fleet, "a", "From c")
-    assert fleet.now("a").exit_code == 0                               # the confirmation travels as a signed commit
-    assert not has_note(fleet, "b")                                    # not yet merged here
-    assert fleet.now("b").exit_code == 0
-    assert has_note(fleet, "b", "From c")
-    cid, _ = machine(fleet, "c")
-    assert hosts(fleet, "b")[cid]["state"] == "trusted"
-
-
-def test_a_confirmation_from_a_machine_you_do_not_trust_counts_for_nothing(fleet, monkeypatch):
-    make(fleet, "a", "b", "c", trusted=False)                          # nobody trusts anybody
-    fleet.add("c", "From c")
-    fleet.now("c")
+def test_a_confirmation_that_failed_halfway_is_finished_by_running_it_again(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
     fleet.now("a")
-    assert trust(fleet, monkeypatch, "a", "c").exit_code == 0          # a confirms c on its own
-    fleet.now("a")
-    fleet.now("b")                                                     # b trusts neither a nor c
-    assert not has_note(fleet, "b")
-    assert hosts(fleet, "b")[machine(fleet, "c")[0]]["state"] == "pending"
-
-
-def test_a_confirmation_signed_by_a_machine_that_was_revoked_counts_for_nothing(fleet, monkeypatch):
-    make(fleet, "a", "b", "c", trusted=False)
-    pair(fleet, "a", "b")
-    fleet.add("c", "From c")
-    fleet.now("c")
-    fleet.now("a")
-    assert trust(fleet, monkeypatch, "a", "c").exit_code == 0
-    fleet.now("a")
+    fleet.now("b")
     aid, _ = machine(fleet, "a")
-    assert fleet.sync("b", "revoke", aid).exit_code == 0               # b stops trusting a before it sees a's confirmation
-    assert fleet.now("b").exit_code == 0
-    assert not has_note(fleet, "b", "From c")
+    real = outbox_trust._save_trust
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_trust, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+        fleet.use("b")
+        done = CliRunner().invoke(cli, ["sync", "trust", aid], input=machine(fleet, "a")[1] + "\n")
+        fleet.use("b")
+        assert done.exit_code != 0
+    assert hosts(fleet, "b")[aid]["state"] == "pending"
+    assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
+    assert hosts(fleet, "b")[aid]["state"] == "trusted"
+    assert len(plain_git(fleet.outbox_dir("b"), "log", "--grep=^Sync-Confirm", "--format=%H").split()) == 1
+    assert real is outbox_trust._save_trust
 
 
-def test_a_commit_nobody_signed_is_not_taken_even_from_a_trusted_machine(fleet):
-    make(fleet, "a", "b")
-    fleet.add("a", "Signed note")
-    repo = fleet.outbox_dir("a")
+def test_a_confirmation_is_published_even_when_the_tree_did_not_change(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
     fleet.now("a")
-    text = (repo / next(p for p in fleet.tracked("a") if p.endswith(".md"))).read_text()
-    (repo / "documents" / "forged-note.md").write_text(text.replace("Signed note", "Forged note"))
-    plain_git(repo, "add", "-A")
-    unsigned_commit(repo, "not signed")
+    fleet.now("b")                                                       # b's host file reaches a's fetched branches
+    bid, _ = machine(fleet, "b")
+    repo = fleet.outbox_dir("a")
+    fleet.use("a")
+    (repo / "hosts").mkdir(exist_ok=True)
+    (repo / "hosts" / f"{bid}.yaml").write_text((fleet.outbox_dir("b") / "hosts" / f"{bid}.yaml").read_text())
+    plain_git(repo, "add", "--", f"hosts/{bid}.yaml")
+    plain_git(repo, "commit", "-q", "-m", "host file of b, no confirmation yet")
+    fleet.now("a")
+    assert trust(fleet, monkeypatch, "a", "b").exit_code == 0            # the tree is the same: only the trailer is new
     assert fleet.now("a").exit_code == 0
-    assert fleet.now("b").exit_code == 0
-    assert has_note(fleet, "b", "Signed note") and not has_note(fleet, "b", "Forged note")
-    assert waiting(fleet, "b") == 1
-
-
-def test_an_altered_commit_is_not_taken(fleet):
-    make(fleet, "a", "b")
-    fleet.add("a", "Real note")
-    fleet.now("a")
-    repo = fleet.outbox_dir("a")
-    head = plain_git(repo, "cat-file", "-p", "HEAD")
-    assert "gpgsig" in head
-    evil = head.replace("Real note", "Evil note")                        # the signed bytes no longer match
-    new = subprocess.run([shutil.which("git"), "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
-                         input=evil, capture_output=True, text=True, check=True).stdout.strip()
-    plain_git(repo, "update-ref", "refs/heads/" + outbox.BRANCH_PREFIX + machine(fleet, "a")[0], new)
-    assert fleet.now("b").exit_code == 0                                # a's branch was never fetched: only main counts
-    assert not has_note(fleet, "b", "Evil note")
-
-
-def test_the_reader_is_not_fooled_by_odd_path_names_or_messages(fleet):
-    make(fleet, "a")
-    repo = fleet.outbox_dir("a")
-    stranger = fleet.tmp / "stranger"
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(stranger)], check=True)
-    (repo / "documents").mkdir(exist_ok=True)
-    names = ["documents/plain.md", "documents/new\nline.md", "documents/ctl\x01char.md", "documents/\x01END.md"]
-    for rel in names:
-        (repo / rel).write_text("x\n")
-    plain_git(repo, "add", "-A")
-    done = subprocess.run(
-        [shutil.which("git"), "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gpg.format=ssh",
-         "-c", f"user.signingkey={stranger}", "-c", "commit.gpgsign=true", "commit", "-q", "-m", "Sync-Confirm: x\n\n\x01END"],
-        capture_output=True, text=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
-    assert done.returncode == 0, done.stderr
-    fleet.use("a")
-    bad = outbox_trust.untrusted_paths(repo, "HEAD", {*names, "hosts/x.yaml", ".gitignore"})
-    assert set(bad) == set(names)
-    assert set(bad.values()) == {"untrusted_signature"}
-
-
-def test_only_a_plain_ed25519_key_line_is_a_key(fleet):
-    make(fleet, "a")
-    fleet.use("a")
-    good = outbox_trust.public_key()
-    assert outbox_trust.fingerprint(good)
-    assert outbox_trust.parse_host_file("hosts/" + "0" * 16 + ".yaml", f"id: '{'0' * 16}'\nkey: {good}\n")
-    for bad in ("ssh-rsa " + good.split()[1], "ssh-ed25519 AAAA", "ssh-ed25519", "", good.replace("A", "!", 3)):
-        assert outbox_trust.fingerprint(bad) is None, bad
-    for text in (f"id: '{'0' * 16}'\nkey: {good} comment\n", f"id: '{'1' * 16}'\nkey: {good}\n",
-                 f"id: '{'0' * 16}'\nkey: {good}\nextra: 1\n", "- not a mapping\n", "x" * 5000):
-        assert outbox_trust.parse_host_file("hosts/" + "0" * 16 + ".yaml", text) is None
-    assert outbox_trust.parse_host_file("hosts/../x.yaml", f"id: x\nkey: {good}\n") is None
+    assert any(line.startswith("Sync-Confirm: " + bid) for line in hub_log(fleet, "--format=%b"))
 
 
 # ---------------------------------------------------------------- host files
 
 
-def test_an_incoming_host_file_never_replaces_this_machines_own(fleet):
-    make(fleet, "a", "x", trusted=False)
+def test_a_trusted_machine_cannot_replace_the_key_in_this_machines_own_host_file(fleet):
+    make(fleet, "a", "b")
     aid, afp = machine(fleet, "a")
     fleet.now("a")
-    fleet.now("x")                                                      # x sees a's host file (new: kept as data)
-    repo = fleet.outbox_dir("x")
-    attacker = yaml.safe_load((repo / "hosts" / f"{machine(fleet, 'x')[0]}.yaml").read_text())
-    (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": attacker["key"]}))
+    fleet.now("b")
+    stranger = fleet.tmp / "stranger2"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(stranger)], check=True)
+    pub = " ".join((fleet.tmp / "stranger2.pub").read_text().split()[:2])
+    repo = fleet.outbox_dir("b")
+    (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": pub}))
     plain_git(repo, "add", "-A")
-    plain_git(repo, "commit", "-q", "-m", "swap key")
-    assert fleet.now("x").exit_code == 0
-    assert fleet.now("a").exit_code == 0
+    plain_git(repo, "commit", "-q", "-m", "b swaps a's key")
+    assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
     own = yaml.safe_load(plain_git(fleet.outbox_dir("a"), "show", f"HEAD:hosts/{aid}.yaml"))
     assert outbox_trust.fingerprint(own["key"]) == afp
     assert hosts(fleet, "a")[aid]["state"] == "this machine"
 
 
-def test_a_changed_key_in_a_host_file_is_not_trusted_until_the_owner_confirms(fleet, monkeypatch):
-    make(fleet, "a", "b", "c", trusted=False)
-    pair(fleet, "b", "c")
-    aid, afp = machine(fleet, "a")
+def test_a_host_file_that_is_not_well_formed_is_not_taken(fleet):
+    make(fleet, "a", "b")
+    repo = fleet.outbox_dir("a")
+    (repo / "hosts" / ("e" * 16 + ".yaml")).write_text("id: nobody\nkey: not a key\n")
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "junk host file")
     fleet.add("a", "From a")
-    fleet.now("a")
-    fleet.now("b")
-    assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
-    fleet.now("b")                                                      # b's confirmation reaches c, which trusts b
-    fleet.now("c")
-    assert has_note(fleet, "c", "From a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert "hosts/" + "e" * 16 + ".yaml" not in fleet.tracked("b") and has_note(fleet, "b", "From a")
+
+
+def test_a_changed_key_in_a_host_file_is_not_trusted_until_the_owner_confirms(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    aid, _ = machine(fleet, "a")
+    fleet.add("a", "From a")
+    for n in "abc":
+        fleet.now(n)
     new = fleet.tmp / "newkey"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(new)], check=True)
     pub = " ".join((fleet.tmp / "newkey.pub").read_text().split()[:2])
-    repo = fleet.outbox_dir("b")                                        # b is trusted by c: its commit is taken, as data
+    repo = fleet.outbox_dir("b")
     (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": pub}))
     fleet.use("b")
     outbox._run_git(repo, ("add", "-A"))
     outbox._run_git(repo, ("commit", "-q", "-m", "new key for a"))
     assert fleet.now("b").exit_code == 0 and fleet.now("c").exit_code == 0
-    row = hosts(fleet, "c")[aid]
-    assert row["state"] == "changed" and row["fingerprint"] == outbox_trust.fingerprint(pub)
-    assert has_note(fleet, "c", "From a")                               # the key c confirmed earlier still counts
+    row = [r for r in json.loads(fleet.sync("c", "hosts", "--json").output)["hosts"] if r["id"] == aid]
+    assert {r["state"] for r in row} == {"trusted", "changed"}
+    fleet.add("a", "Later")
+    assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0 and has_note(fleet, "c", "Later")
 
 
 # ---------------------------------------------------------------- revoke
 
 
-def test_revoke_stops_trust_and_says_the_key_must_leave_the_remote(fleet):
+def test_revoke_stops_merging_a_main_that_machine_wrote_and_says_so(fleet):
     make(fleet, "a", "b")
     fleet.add("a", "Before")
-    fleet.now("a")
-    fleet.now("b")
-    assert has_note(fleet, "b", "Before")
-    aid, _ = machine(fleet, "a")
-    done = fleet.sync("b", "revoke", aid)
+    for n in "aba":
+        fleet.now(n)
+    bid, _ = machine(fleet, "b")
+    done = fleet.sync("a", "revoke", bid)
     assert done.exit_code == 0, done.output
-    assert "does not stop" in done.output and "remove" in done.output.lower() and "key" in done.output
-    assert has_note(fleet, "b", "Before")                               # without --drop-notes what came stays
-    fleet.add("a", "After")
+    assert "does not stop" in done.output and "remove its key" in done.output.lower()
+    assert has_note(fleet, "a", "Before")                                # notes stay without --drop-notes
+    fleet.add("b", "After")
+    assert fleet.now("b").exit_code == 0                                 # b still has access and publishes
+    result = fleet.now("a")
+    assert result.exit_code == 1 and "does not trust" in result.output and not has_note(fleet, "a", "After")
+    assert hosts(fleet, "a")[bid]["state"] == "revoked"
+
+
+def test_a_revoke_reaches_a_machine_that_trusts_the_one_that_revoked(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "From a")
     fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")
+    join(fleet, monkeypatch, "c", "a")
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    assert fleet.now("a").exit_code == 0                                 # the Sync-Revoke commit goes out
+    assert fleet.now("c").exit_code == 0
+    fleet.add("b", "After")
     assert fleet.now("b").exit_code == 0
-    assert not has_note(fleet, "b", "After")
-    assert hosts(fleet, "b")[aid]["state"] == "revoked"
+    result = fleet.now("c")                                              # c never revoked b itself
+    assert result.exit_code == 1 and "does not trust" in result.output and not has_note(fleet, "c", "After")
 
 
-@pytest.mark.parametrize("flag", ["--drop-notes", "--drop"])
-def test_revoke_with_drop_removes_everything_that_machine_contributed(fleet, flag):
-    make(fleet, "a", "b", "c")
-    fleet.add("a", "By a")
-    fleet.add("b", "By b")
-    for n in "abcab":
-        fleet.now(n)
-    fleet.now("c")
-    assert has_note(fleet, "c", "By a") and has_note(fleet, "c", "By b")
-    aid, _ = machine(fleet, "a")
-    done = fleet.sync("c", "revoke", aid, flag)
-    assert done.exit_code == 0, done.output
-    assert not has_note(fleet, "c", "By a") and has_note(fleet, "c", "By b")
-    assert "does not stop" in done.output
-    fleet.now("c")
-    fleet.now("b")
-    assert not has_note(fleet, "b", "By a") and has_note(fleet, "b", "By b")      # the removal travels
-    assert hosts(fleet, "b")[aid]["retired"] is True and hosts(fleet, "b")[aid]["state"] == "trusted"   # b still trusts it: only an owner's own revoke counts
-    fleet.add("a", "By a again")                                         # a still has write access and pushes more
+def test_revoke_lists_the_machines_trusted_only_through_it_and_stops(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "From a")
     fleet.now("a")
-    fleet.now("c")
-    assert not has_note(fleet, "c", "By a")
-    assert all(s[1] in ("G", "U") for s in signatures(fleet, "c")[:-1])
+    join(fleet, monkeypatch, "b", "a")
+    join(fleet, monkeypatch, "c", "b")                                   # a knows c only through b
+    fleet.now("a")
+    bid, _ = machine(fleet, "b")
+    cid, _ = machine(fleet, "c")
+    assert hosts(fleet, "a")[cid]["state"] == "trusted"
+    refused = fleet.sync("a", "revoke", bid)
+    assert refused.exit_code == 2 and cid in refused.output and "--anyway" in refused.output
+    assert hosts(fleet, "a")[bid]["state"] == "trusted"                  # nothing changed
+    assert trust(fleet, monkeypatch, "a", "c").exit_code == 0            # pin c first
+    done = fleet.sync("a", "revoke", bid)
+    assert done.exit_code == 0 and hosts(fleet, "a")[cid]["state"] == "trusted"
 
 
-def test_drop_notes_also_removes_a_note_the_machine_started_and_another_edited(fleet):
-    make(fleet, "a", "b", "c")
-    fleet.add("a", "Shared story")
-    for n in "abc":
-        fleet.now(n)
-    for n in "abc":
-        fleet.now(n)
-    rel = next(p for p in fleet.tracked("b") if p.endswith(".md"))
-    path = fleet.outbox_dir("b") / rel
-    fleet.use("b")
-    path.write_text(path.read_text().replace("body", "body, then b added more"))
-    outbox._run_git(fleet.outbox_dir("b"), ("add", "-A"))
-    outbox._run_git(fleet.outbox_dir("b"), ("commit", "-q", "-m", "b edit"))
-    for n in "bc":
-        fleet.now(n)
-    aid, _ = machine(fleet, "a")
-    assert fleet.sync("c", "revoke", aid, "--drop-notes").exit_code == 0
-    assert not has_note(fleet, "c", "Shared story")                     # fail closed: the first text was a's
+def test_revoke_anyway_drops_the_dependants_to_pending_and_says_so(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "From a")
+    fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")
+    join(fleet, monkeypatch, "c", "b")
+    fleet.now("a")
+    bid, _ = machine(fleet, "b")
+    cid, _ = machine(fleet, "c")
+    done = fleet.sync("a", "revoke", bid, "--anyway")
+    assert done.exit_code == 0 and cid in done.output and "pending" in done.output
+    assert hosts(fleet, "a")[cid]["state"] == "pending"
+
+
+def test_a_revoke_that_failed_halfway_is_finished_by_running_it_again(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.now("a")
+    fleet.now("b")
+    bid, _ = machine(fleet, "b")
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_trust, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        fleet.use("a")
+        assert CliRunner().invoke(cli, ["sync", "revoke", bid]).exit_code != 0
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    assert hosts(fleet, "a")[bid]["state"] == "revoked"
+    assert len(plain_git(fleet.outbox_dir("a"), "log", "--grep=^Sync-Revoke", "--format=%H").split()) == 1
+    assert plain_git(fleet.outbox_dir("a"), "status", "--porcelain").strip() == ""
 
 
 def test_revoke_refuses_this_machine_and_unknown_ids(fleet):
@@ -466,80 +635,107 @@ def test_revoke_refuses_this_machine_and_unknown_ids(fleet):
     assert fleet.sync("a", "revoke", "../x").exit_code == 2
 
 
-def test_status_shows_counts_and_the_key_but_no_names(fleet):
-    make(fleet, "a", "b", trusted=False)
-    fleet.add("a", "Secret title here")
-    fleet.now("a")
-    fleet.now("b")
-    report = fleet.status("b")
-    assert report["signing"]["fingerprint"] == machine(fleet, "b")[1]
-    assert report["trust"]["waiting"] == 1
-    shown = fleet.sync("b", "status").output
-    assert "Secret title" not in shown and "untrusted_signature: 1" in shown
-
-
-# ---------------------------------------------------------------- recall's source machine
-
-
-def test_the_source_machine_is_read_from_the_signing_key_not_the_author_field(fleet):
-    make(fleet, "a", "b")
+@pytest.mark.parametrize("flag", ["--drop-notes", "--drop"])
+def test_drop_notes_removes_what_that_machine_added_and_keeps_what_another_trusted_machine_wrote_since(fleet, flag):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "Started by a alone")
+    fleet.add("a", "Started by a")
+    fleet.add("b", "Started by b")
+    for n in "abcabc":
+        fleet.now(n)
+    first = next(p for p in md(fleet, "b") if "Started by a\n" in (fleet.outbox_dir("b") / p).read_text() + "\n")
+    other = next(p for p in md(fleet, "b") if "Started by b" in (fleet.outbox_dir("b") / p).read_text())
+    edit_note(fleet, "b", first, "\nb added to a's note\n")                   # a's note, edited since by b
+    edit_note(fleet, "a", other, "\na added to b's note\n")                   # b's note, edited by a
+    for n in "bcabc":
+        fleet.now(n)
     aid, _ = machine(fleet, "a")
     bid, _ = machine(fleet, "b")
-    fleet.add("a", "From a")
-    fleet.now("a")
-    repo_a = fleet.outbox_dir("a")
-    rel = next(p for p in fleet.tracked("a") if p.endswith(".md"))
-    fleet.use("a")
-    (repo_a / rel).write_text((repo_a / rel).read_text() + "\nmore\n")
-    outbox._run_git(repo_a, ("add", "-A"))
-    outbox._run_git(repo_a, ("commit", "-q", "-m", "edit"), env={"GIT_AUTHOR_EMAIL": f"host-{bid}@reflect-sync.invalid"})
-    fleet.now("a")
+    done = fleet.sync("c", "revoke", aid, flag)
+    assert done.exit_code == 0, done.output
+    assert not has_note(fleet, "c", "Started by a alone")                     # only a ever wrote it
+    assert has_note(fleet, "c", "b added to a's note") and has_note(fleet, "c", "Started by b")
+    assert f"kept: 1 note(s) edited since by machine {bid}" in done.output and "does not stop" in done.output
+    fleet.now("c")
     fleet.now("b")
-    from reflect_kb import outbox_index
-
-    fleet.use("b")
-    assert "more" in (fleet.outbox_dir("b") / rel).read_text()
-    assert outbox_index._source_host(fleet.outbox_dir("b"), rel) == aid   # a signed it, whatever the author field says
+    assert not has_note(fleet, "b", "Started by a alone") and has_note(fleet, "b", "Started by b")   # the removal travels
 
 
-# ---------------------------------------------------------------- more rules
+def test_drop_notes_does_not_remove_a_note_the_machine_only_carried(fleet):
+    make(fleet, "a", "b", "c")
+    fleet.add("c", "Started by c")
+    for n in "cabcab":
+        fleet.now(n)
+    assert has_note(fleet, "a", "Started by c")
+    aid, _ = machine(fleet, "a")
+    assert fleet.sync("b", "revoke", aid, "--drop-notes").exit_code == 0
+    assert has_note(fleet, "b", "Started by c")
 
 
-def trust_quietly(fleet: Fleet, who: str, target: str) -> None:
-    """The owner confirmed target on who without the confirmation reaching anyone else."""
-    tid, tfp = machine(fleet, target)
-    path = fleet.state(who) / "sync" / "trust.json"
-    data = json.loads(path.read_text()) if path.exists() else {"confirmed": {}, "revoked": {}}
-    data["confirmed"][tfp] = tid
-    path.write_text(json.dumps(data))
+# ---------------------------------------------------------------- failing safe
 
 
-def test_not_trusting_a_machine_does_not_remove_its_notes_from_main(fleet):
-    make(fleet, "a", "b", trusted=False)
+def test_a_pgp_signature_never_starts_gpg_and_is_not_trusted(fleet):
+    make(fleet, "a", "b")
     fleet.add("a", "From a")
     fleet.now("a")
-    assert any(".md" in f for f in fleet.hub_files())
-    assert fleet.now("b").exit_code == 0 and not has_note(fleet, "b")
-    assert any(".md" in f for f in fleet.hub_files())                    # b's "no" is b's only
-    empty = fleet.tmp / "no-signers"
-    empty.write_text("")
-    log = plain_git(fleet.hub, "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={empty}", "log", "main",
-                    "--format=%s%x09%G?").splitlines()
-    assert "sync: publish\tU" in log                                   # b published with something held back
-    assert [row for row in log if row.split("\t")[1] not in ("G", "U")] == ["sync: root\tN"]
+    marker = fleet.tmp / "gpg-ran"
+    for name in ("gpg", "gpgsm"):
+        script = fleet.tmp / "bin" / name
+        script.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+        script.chmod(0o755)
+    raw = plain_git(fleet.hub, "cat-file", "-p", hub_tip(fleet))
+    start, end = raw.index("gpgsig "), raw.index("-----END SSH SIGNATURE-----") + len("-----END SSH SIGNATURE-----")
+    forged = raw[:start] + "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n =abcd\n -----END PGP SIGNATURE-----" + raw[end:]
+    new = subprocess.run([shutil.which("git"), "-C", str(fleet.hub), "hash-object", "-t", "commit", "-w", "--stdin"],
+                         input=forged, capture_output=True, text=True, check=True).stdout.strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", new)
+    result = fleet.now("b")
+    assert result.exit_code == 1 and "does not trust" in result.output
+    assert not marker.exists()
 
 
-def test_a_clean_merge_by_a_machine_you_trust_does_not_make_an_untrusted_edit_trusted(fleet):
-    make(fleet, "a", "m", "x", trusted=False)
-    pair(fleet, "a", "m")
-    fleet.add("x", "From x")
-    fleet.now("x")
-    trust_quietly(fleet, "m", "x")                                       # m trusts x, and nobody else has been told
-    assert fleet.now("m").exit_code == 0 and has_note(fleet, "m", "From x")
-    assert fleet.now("m").exit_code == 0
-    assert fleet.now("a").exit_code == 0
-    assert not has_note(fleet, "a", "From x")                            # m vouched in its own tree only
-    assert waiting(fleet, "a") == 1
+def test_a_missing_or_damaged_trust_list_stops_the_sync_and_never_trusts_again(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    fleet.now("a")
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    path = fleet.state("a") / "sync" / "trust.json"
+    path.write_text("{not json")
+    result = fleet.now("a")
+    assert result.exit_code == 2 and "trust list" in result.output
+    assert "missing or unreadable" in fleet.sync("a", "status").output
+    os.unlink(path)                                                      # the test's own scratch file
+    result = fleet.now("a")
+    assert result.exit_code == 2 and "trust list" in result.output
+
+
+def test_no_key_says_so_before_anything_is_fetched(fleet):
+    make(fleet, "a")
+    fleet.use("a")
+    shutil.rmtree(outbox.sync_dir() / "signing")
+    calls = len(fleet.git_calls())
+    result = fleet.now("a")
+    assert result.exit_code == 2 and "reflect sync init" in result.output
+    assert not [c for c in fleet.git_calls()[calls:] if " fetch " in f" {c} " or " push " in f" {c} "]
+
+
+def test_a_git_command_that_fails_while_checking_stops_the_sync(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    fleet.now("a")
+    real = outbox_trust.git
+
+    def broken(repo, *args, **kw):
+        if args and args[0] == "rev-list":
+            raise outbox.OutboxError("git rev-list failed")
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_trust, "git", broken)
+        result = fleet.now("b")
+    assert result.exit_code == 2 and not has_note(fleet, "b")
 
 
 def test_a_commit_is_never_made_unsigned_when_the_key_is_gone(fleet):
@@ -555,206 +751,291 @@ def test_a_commit_is_never_made_unsigned_when_the_key_is_gone(fleet):
     fleet.add("a", "With key")
     _, fp = machine(fleet, "a")
     assert has_note(fleet, "a", "With key")
-    rows = signatures(fleet, "a")
+    rows = signatures(fleet, fleet.outbox_dir("a"))
     assert all(r[1] in ("G", "U") for r in rows[:-1]) and rows[0][2] == fp
 
 
-def test_a_damaged_trust_list_stops_the_sync_and_is_never_read_as_empty(fleet):
-    make(fleet, "a", "b")
-    fleet.add("a", "From a")
-    fleet.now("a")
-    (fleet.state("b") / "sync" / "trust.json").write_text("{not json")
-    result = fleet.now("b")
-    assert result.exit_code == 1 and "stopped" in result.output
-    assert not has_note(fleet, "b")
-    assert "unreadable" in fleet.sync("b", "status").output
-
-
-def test_a_host_file_that_is_not_well_formed_is_not_taken(fleet):
-    make(fleet, "a", "b")
-    repo = fleet.outbox_dir("a")
-    (repo / "hosts" / ("e" * 16 + ".yaml")).write_text("id: nobody\nkey: not a key\n")
-    plain_git(repo, "add", "-A")
-    plain_git(repo, "commit", "-q", "-m", "junk host file")
-    fleet.add("a", "From a")
-    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
-    assert "hosts/" + "e" * 16 + ".yaml" not in fleet.tracked("b")
-    assert has_note(fleet, "b", "From a")
-
-
-def test_the_trust_list_and_the_key_are_never_in_the_outbox_or_on_the_hub(fleet):
-    make(fleet, "a", "b")
-    fleet.add("a", "From a")
-    for n in "aba":
-        fleet.now(n)
-    for files in (fleet.hub_files(), fleet.tracked("a"), fleet.tracked("b")):
-        assert not [f for f in files if "trust" in f or f.endswith("key") or "signing" in f]
-
-
-def test_confirming_cannot_be_scripted_even_with_the_right_fingerprint_on_stdin(fleet):
+def test_status_shows_counts_and_the_key_but_no_names(fleet):
     make(fleet, "a", "b", trusted=False)
+    fleet.add("a", "Secret title here")
+    fleet.now("a")
+    fleet.now("b")
+    report = fleet.status("b")
+    assert report["signing"]["fingerprint"] == machine(fleet, "b")[1]
+    assert report["trust"] == {"trusted": 0, "revoked": 0, "damaged": False, "pending_revokes": []}
+    assert "Secret title" not in fleet.sync("b", "status").output
+
+
+# ---------------------------------------------------------------- recall's source machine
+
+
+def test_the_source_machine_is_the_one_whose_key_signed_the_first_commit_of_the_note(fleet):
+    make(fleet, "a", "b", "c")
+    aid, _ = machine(fleet, "a")
+    bid, _ = machine(fleet, "b")
     fleet.add("a", "From a")
-    fleet.now("a")
-    fleet.now("b")
-    aid, afp = machine(fleet, "a")
+    rel = None
+    for n in "abc":
+        fleet.now(n)
+    rel = md(fleet, "b")[0]
     fleet.use("b")
-    done = CliRunner().invoke(cli, ["sync", "trust", aid], input=afp + "\n")      # a pipe, not a terminal
-    assert done.exit_code == 2 and "terminal" in done.output
-    assert hosts(fleet, "b")[aid]["state"] == "pending"
-
-
-def test_an_untrusted_commit_cannot_change_a_host_file_this_machine_already_has(fleet):
-    make(fleet, "a", "b", "x", trusted=False)
-    pair(fleet, "a", "b")
-    aid, afp = machine(fleet, "a")
-    fleet.now("a")
-    fleet.now("b")
-    mine = plain_git(fleet.outbox_dir("b"), "show", f"HEAD:hosts/{aid}.yaml")
-    fleet.now("x")                                                       # x sees a's host file
-    repo = fleet.outbox_dir("x")
-    xid, _ = machine(fleet, "x")
-    (repo / "hosts" / f"{aid}.yaml").write_text((repo / "hosts" / f"{xid}.yaml").read_text().replace(xid, aid))
-    plain_git(repo, "add", "-A")
-    plain_git(repo, "commit", "-q", "-m", "x claims a's id")
-    assert fleet.now("x").exit_code == 0 and fleet.now("b").exit_code == 0
-    assert plain_git(fleet.outbox_dir("b"), "show", f"HEAD:hosts/{aid}.yaml") == mine
-    assert hosts(fleet, "b")[aid]["state"] == "trusted"
-
-
-def test_a_commit_whose_text_was_changed_after_it_was_signed_is_not_taken(fleet):
-    make(fleet, "a", "b")
-    fleet.add("a", "Real note")
-    fleet.now("a")
-    tip = plain_git(fleet.hub, "rev-parse", "main").strip()
-    raw = plain_git(fleet.hub, "cat-file", "-p", tip)
-    assert "gpgsig" in raw
-    changed = raw.replace("sync: add", "sync: changed")                  # the signature is over the old text
-    new = subprocess.run([shutil.which("git"), "-C", str(fleet.hub), "hash-object", "-t", "commit", "-w", "--stdin"],
-                         input=changed, capture_output=True, text=True, check=True).stdout.strip()
-    assert new != tip
-    plain_git(fleet.hub, "update-ref", "refs/heads/main", new)
-    assert fleet.now("b").exit_code == 0
-    assert not has_note(fleet, "b", "Real note") and waiting(fleet, "b") == 1
-
-
-def test_a_trusted_machine_cannot_replace_the_key_in_this_machines_own_host_file(fleet):
-    make(fleet, "a", "b")
-    aid, afp = machine(fleet, "a")
-    fleet.now("a")
-    fleet.now("b")
-    stranger = fleet.tmp / "stranger2"
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(stranger)], check=True)
-    pub = " ".join((fleet.tmp / "stranger2.pub").read_text().split()[:2])
     repo = fleet.outbox_dir("b")
-    (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": pub}))
-    plain_git(repo, "add", "-A")
-    plain_git(repo, "commit", "-q", "-m", "b swaps a's key")           # signed by b, who a trusts
-    assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
-    own = yaml.safe_load(plain_git(fleet.outbox_dir("a"), "show", f"HEAD:hosts/{aid}.yaml"))
-    assert outbox_trust.fingerprint(own["key"]) == afp
+    (repo / rel).write_text((repo / rel).read_text() + "\nmore\n")
+    outbox._run_git(repo, ("add", "-A"))
+    outbox._run_git(repo, ("commit", "-q", "-m", "edit"), env={"GIT_AUTHOR_EMAIL": f"host-{aid}@reflect-sync.invalid"})
+    for n in "bca":
+        fleet.now(n)
+    from reflect_kb import outbox_index
 
-
-# ---------------------------------------------------------------- what a merge wrote
-
-
-def build_with_untrusted_c(fleet):
-    """a and b trust each other; c is trusted by neither (c trusts both); one note of a is everywhere."""
-    make(fleet, "a", "b")
-    make(fleet, "c", trusted=False)
-    ids = {n: machine(fleet, n) for n in "abc"}
-    folder = fleet.state("c") / "sync"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "trust.json").write_text(json.dumps({"confirmed": {ids[m][1]: ids[m][0] for m in "ab"}, "revoked": {}}))
-    fleet.add("a", "Kept note")
-    for n in "abac":
-        assert fleet.now(n).exit_code == 0
-    assert md(fleet, "b") and md(fleet, "c")
-
-
-def push_unsigned_merge(fleet, tree_of):
-    """c pushes one merge commit nobody signed: parents main and another commit, the tree it is given."""
-    repo = fleet.outbox_dir("c")
     fleet.use("c")
-    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
-    main = plain_git(repo, "rev-parse", "refs/sync/main").strip()
-    tree, second = tree_of(repo, main)
-    sha = plain_git(repo, "commit-tree", tree, "-p", main, "-p", second, "-m", "sync: merge").strip()
-    plain_git(repo, "push", "-q", str(fleet.hub), f"{sha}:refs/heads/main")
+    assert "more" in (fleet.outbox_dir("c") / rel).read_text()
+    assert outbox_index._source_host(fleet.outbox_dir("c"), rel) == aid        # a started it, whatever b's edit or any author says
+    assert aid != bid
 
 
-def test_an_untrusted_merge_cannot_delete_a_note(fleet):
-    build_with_untrusted_c(fleet)
-    before = md(fleet, "b")
-
-    def tree_of(repo, main):
-        root = plain_git(repo, "rev-list", "--max-parents=0", main).split()[0]
-        return plain_git(repo, "rev-parse", root + "^{tree}").strip(), root
-
-    push_unsigned_merge(fleet, tree_of)
-    assert fleet.now("b").exit_code == 0
-    assert md(fleet, "b") == before and has_note(fleet, "b", "Kept note")
-    assert any(".md" in f for f in fleet.hub_files())                    # b's publish put the note back on main
-    assert fleet.now("a").exit_code == 0 and has_note(fleet, "a", "Kept note")
+# ---------------------------------------------------------------- cost
 
 
-def test_an_untrusted_merge_cannot_roll_a_note_back(fleet):
-    build_with_untrusted_c(fleet)
-    repo = fleet.outbox_dir("a")
-    fleet.use("a")
-    rel = md(fleet, "a")[0]
-    old = plain_git(repo, "rev-parse", "HEAD").strip()
-    (repo / rel).write_text((repo / rel).read_text() + "\nnewer text\n")
-    plain_git(repo, "add", "--", rel)
-    plain_git(repo, "commit", "-q", "-m", "edit")
+def test_the_trust_check_on_5000_notes_and_2000_commits_takes_seconds(fleet):
+    make(fleet, "a", "b")
+    fleet.now("a")
+    hub = fleet.hub
+    stream = []
+    for c in range(2000):
+        stream.append(f"commit refs/heads/big\ncommitter t <t@t> {1700000000 + c} +0000\ndata 3\nc{c % 10}\n")
+        if c == 0:
+            stream.append(f"from refs/heads/main\n")
+        for k in range(c * 5 // 2, (c + 1) * 5 // 2):
+            text = f"---\nuid: U{k:07d}\ntitle: Note {k}\n---\n\nbody {k}\n"
+            stream.append(f"M 100644 inline documents/note-{k}.md\ndata {len(text)}\n{text}\n")
+    subprocess.run([shutil.which("git"), "-C", str(hub), "fast-import", "--quiet"], input="".join(stream), text=True, check=True)
+    top = plain_git(hub, "rev-parse", "big").strip()
+    tree = plain_git(hub, "rev-parse", "big^{tree}").strip()
+    tip = plain_git(hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", top, "-m", "a publishes").strip()
+    plain_git(hub, "update-ref", "refs/heads/main", tip)
+    assert int(plain_git(hub, "rev-list", "--count", "main").strip()) > 2000
+    repo = fleet.outbox_dir("b")
+    plain_git(repo, "fetch", "-q", str(hub), "+refs/heads/main:refs/sync/main")
+    fleet.use("b")
+    started = time.perf_counter()
+    verdict = outbox_trust.judge_tip(repo, "refs/sync/main")
+    assert verdict.trusted
+    assert outbox_trust.host_rows(repo) is not None
+    assert time.perf_counter() - started < 10
+
+
+def tree_with(fleet, repo, base: str, rel: str, text: str) -> str:
+    """The tree of base with one file added, built in a scratch index."""
+    git = shutil.which("git")
+    env = {**os.environ, "GIT_INDEX_FILE": str(fleet.tmp / "scratch-index"), "GIT_CONFIG_GLOBAL": os.devnull}
+    run = lambda *a, **k: subprocess.run([git, "-C", str(repo), *a], env=env, check=True, capture_output=True, text=True, **k)  # noqa: E731
+    run("read-tree", base)
+    blob = run("hash-object", "-w", "--stdin", input=text).stdout.strip()
+    run("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}")
+    return run("write-tree").stdout.strip()
+
+
+def test_a_confirmation_signed_by_a_key_nobody_trusts_counts_for_nothing(fleet):
+    make(fleet, "a", "b")
+    make(fleet, "x", "y", trusted=False)
+    fleet.add("a", "From a")
     for n in "aba":
         assert fleet.now(n).exit_code == 0
-    assert "newer text" in (fleet.outbox_dir("b") / rel).read_text()
-
-    def tree_of(repo, main):
-        return plain_git(repo, "rev-parse", old + "^{tree}").strip(), old
-
-    push_unsigned_merge(fleet, tree_of)
-    assert fleet.now("b").exit_code == 0
-    assert "newer text" in (fleet.outbox_dir("b") / rel).read_text()
-    assert waiting(fleet, "b") >= 1
-
-
-def test_an_honest_merge_by_an_untrusted_machine_is_still_taken(fleet):
-    build_with_untrusted_c(fleet)
-    fleet.add("a", "Second note")
-    for n in "acb":                                    # c merges a's new note into its branch and publishes main
-        assert fleet.now(n).exit_code == 0
-    assert has_note(fleet, "b", "Second note")         # b trusts a, and c only merged: it wrote nothing
-    assert waiting(fleet, "b") == 0
-    merges = plain_git(fleet.outbox_dir("b"), "log", "--merges", "--format=%s").split("\n")
-    assert any(m for m in merges)
+    yid, yfp = machine(fleet, "y")
+    repo = fleet.outbox_dir("x")
+    fleet.use("x")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    tree = tree_with(fleet, repo, "refs/sync/main", f"hosts/{yid}.yaml", (fleet.outbox_dir("y") / "hosts" / f"{yid}.yaml").read_text())
+    first = plain_git(repo, *signing(fleet, "x"), "commit-tree", "-S", tree, "-p", "refs/sync/main", "-m", "x confirms y", "-m",
+                      f"Sync-Confirm: {yid} {yfp}").strip()
+    second = plain_git(repo, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", first, "-m", "a builds on it").strip()
+    plain_git(repo, "push", "-q", str(fleet.hub), f"{second}:refs/heads/main")      # a trusted tip over x's confirmation
+    assert fleet.now("b").exit_code == 0                                            # b trusts a: the tip is fine
+    fleet.use("b")
+    assert any(t[1:] == (yid, yfp) for t in outbox_trust._trailers(fleet.outbox_dir("b"), ["HEAD"])[0])
+    assert yfp not in outbox_trust.trust_state(fleet.outbox_dir("b")).ok            # but x's word makes y no friend
+    assert hosts(fleet, "b")[yid]["state"] == "pending"
 
 
-def test_drop_notes_does_not_remove_a_note_the_machine_only_merged(fleet):
+def test_a_second_key_for_a_trusted_id_or_for_this_machines_own_id_is_not_taken_on_a_confirmation(fleet):
     make(fleet, "a", "b", "c")
-    fleet.add("a", "By a")
-    for n in "abcabc":
-        fleet.now(n)
-    assert has_note(fleet, "c", "By a")
+    aid, afp = machine(fleet, "a")
+    fleet.add("a", "From a")
+    for n in "abca":
+        assert fleet.now(n).exit_code == 0
+    stranger = fleet.tmp / "stranger3"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(stranger)], check=True)
+    pub = " ".join((fleet.tmp / "stranger3.pub").read_text().split()[:2])
+    fp = outbox_trust.fingerprint(pub)
+    repo = fleet.outbox_dir("b")
+    fleet.use("b")
+    (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": pub}))
+    plain_git(repo, "add", "--", f"hosts/{aid}.yaml")
+    outbox._run_git(repo, ("commit", "-q", "-m", "b names a second key for a", "-m", f"Sync-Confirm: {aid} {fp}"))
+    for n in "bca":
+        assert fleet.now(n).exit_code == 0
+    for n in "ac":                                                                 # a (its own id) and c (a is trusted there)
+        fleet.use(n)
+        assert fp not in outbox_trust.trust_state(fleet.outbox_dir(n)).ok
+
+
+def test_a_commit_that_fails_leaves_the_trust_list_and_the_outbox_as_they_were(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
+    fleet.now("a")
+    fleet.now("b")
+    aid, afp = machine(fleet, "a")
+    real = outbox_trust.git
+
+    def no_commit(repo, *args, **kw):
+        if args and args[0] == "commit":
+            raise outbox.OutboxError("git commit failed")
+        return real(repo, *args, **kw)
+
+    head = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_trust, "git", no_commit)
+        fleet.use("b")
+        done = CliRunner().invoke(cli, ["sync", "trust", aid], input=afp + "\n")
+    assert done.exit_code == 2
+    assert hosts(fleet, "b")[aid]["state"] == "pending"                          # the list is written after the commit
+    assert plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD") == head
+    assert plain_git(fleet.outbox_dir("b"), "status", "--porcelain").strip() == ""
+    assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
+
+
+def test_a_revoke_whose_commit_fails_leaves_the_machine_trusted_and_the_index_clean(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.now("a")
+    fleet.now("b")
     bid, _ = machine(fleet, "b")
-    assert fleet.sync("c", "revoke", bid, "--drop-notes").exit_code == 0
-    assert has_note(fleet, "c", "By a")                 # b only carried it from a
+    real = outbox_trust.git
+
+    def no_commit(repo, *args, **kw):
+        if args and args[0] == "commit":
+            raise outbox.OutboxError("git commit failed")
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_trust, "git", no_commit)
+        assert fleet.sync("a", "revoke", bid).exit_code == 2
+    assert hosts(fleet, "a")[bid]["state"] == "trusted"
+    assert plain_git(fleet.outbox_dir("a"), "status", "--porcelain").strip() == ""
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
 
 
-def test_an_untrusted_merge_cannot_throw_away_an_edit_it_merged_in(fleet):
-    build_with_untrusted_c(fleet)
-    repo_a = fleet.outbox_dir("a")
+def test_a_commit_that_adds_nothing_to_the_tree_still_reaches_main_when_something_is_held_back(fleet):
+    fleet.auto_trust = False
+    fleet.make("a", exclude="secretproj")
+    fleet.make("b")
+    for n in "ab":
+        fleet.init(n)
+    fleet.trust_everyone(["a", "b"])
+    fleet.add("b", "Secret", project="secretproj")
+    assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0       # a holds the secret project back
+    assert fleet.status("a")["sync"]["dropped"] >= 1
     fleet.use("a")
-    rel = md(fleet, "a")[0]
-    (repo_a / rel).write_text((repo_a / rel).read_text() + "\nnot yet synced\n")
-    plain_git(repo_a, "add", "--", rel)
-    plain_git(repo_a, "commit", "-q", "-m", "edit")
-    edit_commit = plain_git(repo_a, "rev-parse", "HEAD").strip()
-
-    def tree_of(repo, main):
-        plain_git(repo, "fetch", "-q", str(repo_a), "HEAD")                  # c has the edit's commit, not its text
-        return plain_git(repo, "rev-parse", main + "^{tree}").strip(), edit_commit
-
-    push_unsigned_merge(fleet, tree_of)                                      # main's tree, with the edit as a parent
+    outbox._run_git(fleet.outbox_dir("a"), ("commit", "-q", "--allow-empty", "-m", "marker commit"))
     assert fleet.now("a").exit_code == 0
-    assert "not yet synced" in (repo_a / rel).read_text()
+    assert "marker commit" in hub_log(fleet, "--format=%s")
+
+
+# ---------------------------------------------------------------- main only moves forward
+
+
+def test_a_main_rewritten_from_before_a_revoke_is_refused_even_under_a_trusted_tip(fleet):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abcab":
+        assert fleet.now(n).exit_code == 0
+    old = hub_tip(fleet)
+    cid, _ = machine(fleet, "c")
+    assert fleet.sync("a", "revoke", cid).exit_code == 0
+    assert fleet.now("a").exit_code == 0                                         # main now holds the Sync-Revoke
+    tree = plain_git(fleet.hub, "rev-parse", old + "^{tree}").strip()
+    forked = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", old, "-m", "c forks main").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", forked)                # c still has write access: a forced push
+    assert fleet.now("b").exit_code == 0                                         # b never heard of the revoke and trusts c
+    laundered = hub_tip(fleet)
+    assert laundered != forked                                                   # b published on top of the fork
+    result = fleet.now("a")
+    assert result.exit_code == 1 and "did not move forward" in result.output     # a's main must descend from the one it accepted
+    assert not plain_git(fleet.outbox_dir("a"), "merge-base", "--is-ancestor", laundered, "HEAD", check=False) == "x"
+
+
+def test_a_main_that_was_deleted_is_a_rewrite_for_a_machine_that_had_one(fleet):
+    make(fleet, "a", "b")
+    make(fleet, "n", trusted=False)
+    fleet.add("a", "From a")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    plain_git(fleet.hub, "update-ref", "-d", "refs/heads/main")                  # someone with write access deletes main
+    assert fleet.now("a").exit_code == 1
+    fleet.now("n")                                                               # n never accepted a main: it may start one
+    assert "main" in plain_git(fleet.hub, "branch", "--list", "main")
+    for name in "ab":
+        assert fleet.now(name).exit_code == 1                                    # n's new main is not a forward move (nor trusted)
+        assert has_note(fleet, name, "From a")
+
+
+def test_a_revoke_passed_on_for_a_key_pinned_here_waits_for_the_owner(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abca":
+        fleet.now(n)
+    cid, _ = machine(fleet, "c")
+    assert fleet.sync("a", "revoke", cid).exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0                                         # b pinned c itself: the revoke is only pending
+    assert fleet.status("b")["trust"]["pending_revokes"] == [cid]
+    assert "REVOKE PENDING" in fleet.sync("b", "status").output and hosts(fleet, "b")[cid]["state"] == "revoke pending"
+    fleet.add("c", "From c")
+    assert fleet.now("c").exit_code == 0
+    refused = fleet.now("b")
+    assert refused.exit_code == 1 and "revoke is pending" in refused.output and not has_note(fleet, "b", "From c")
+    assert trust(fleet, monkeypatch, "b", "c").exit_code == 0                    # the owner keeps c
+    assert fleet.now("b").exit_code == 0 and has_note(fleet, "b", "From c")
+    assert fleet.status("b")["trust"]["pending_revokes"] == []
+
+
+def test_a_passed_on_revoke_never_applies_to_this_machines_own_key(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    for n in "aba":
+        fleet.now(n)
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0                                         # b reads a's revoke of b and carries on
+    fleet.add("b", "From b")
+    assert fleet.now("b").exit_code == 0 and hub_tip(fleet) == plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD").strip()
+
+
+def test_a_commit_of_a_revoked_key_inside_a_trusted_tip_is_refused(fleet):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abca":
+        assert fleet.now(n).exit_code == 0
+    cid, _ = machine(fleet, "c")
+    assert fleet.sync("a", "revoke", cid).exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    base = hub_tip(fleet)
+    tree = plain_git(fleet.hub, "rev-parse", base + "^{tree}").strip()
+    by_c = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", base, "-m", "c, after the revoke").strip()
+    top = plain_git(fleet.hub, *signing(fleet, "b"), "commit-tree", "-S", tree, "-p", by_c, "-m", "b builds on it").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", top)
+    result = fleet.now("a")                                                      # the tip is b's, trusted and descends from main
+    assert result.exit_code == 1 and "signed by a key revoked here" in result.output
+
+
+def test_a_commit_that_is_not_signed_by_this_machine_is_never_pushed_to_main(fleet):
+    make(fleet, "a")
+    fleet.add("a", "One")
+    assert fleet.now("a").exit_code == 0
+    tip = hub_tip(fleet)
+    (fleet.outbox_dir("a") / "documents" / "stray.md").write_text("---\nuid: S\ntitle: stray\n---\n\nbody\n")
+    plain_git(fleet.outbox_dir("a"), "add", "-A")
+    unsigned_commit(fleet.outbox_dir("a"), "not signed")
+    result = fleet.now("a")
+    assert result.exit_code == 1 and "not signed by this machine's key" in result.output
+    assert hub_tip(fleet) == tip
