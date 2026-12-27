@@ -292,7 +292,7 @@ def _signing_config(sub: str, args: tuple[str, ...]) -> tuple[str, ...]:
 
 def _run_git(
     repo: Path, args: tuple[str, ...], *, check: bool = True, env: dict[str, str] | None = None,
-    extra: tuple[str, ...] = (), input: bytes | None = None, raw: bool = False,
+    extra: tuple[str, ...] = (), input: bytes | None = None, raw: bool = False, timeout: float | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     """Run git with the outbox's fixed configuration. Callers choose the subcommand: git() only allows the
     local ones, outbox_sync._transfer is the one place that runs fetch and push, and only on a local path."""
@@ -307,7 +307,7 @@ def _run_git(
            "-c", "user.name=reflect-sync", "-c", f"user.email={_author_email()}",
            "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *extra, *args]
     try:
-        out = subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S, input=input,
+        out = subprocess.run(cmd, capture_output=True, timeout=timeout or GIT_TIMEOUT_S, input=input,
                              check=False, env={**_git_env(), **(env or {})})
     except (OSError, subprocess.SubprocessError) as exc:
         raise OutboxError(f"git {sub} could not run") from exc

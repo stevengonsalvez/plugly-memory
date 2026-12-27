@@ -33,6 +33,7 @@ _URLISH = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://|^[^/\\\s]+@[^/\\\s]+:|^[A-Za
 @dataclass
 class SyncResult:
     ok: bool
+    source: str = ""                           # "folder" or "remote": which one this run used (never the address)
     reason: str | None = None                  # "unresolved", "cleanup", "error", "fetch", "push" or "busy"
     pushed: bool = False
     retries: int = 0
@@ -87,8 +88,48 @@ def _prepare_hub(hub: Path, kb: Path, repo: Path) -> None:
     git(hub, "init", "-q", "--bare", "--initial-branch=main", "--template=")
 
 
-def _hub_has_main(hub: Path) -> bool:
-    return git(hub, "rev-parse", "-q", "--verify", "refs/heads/main", check=False).returncode == 0
+PUSHED_REFS = "refs/sync/pushed"                  # the last tip of its own branch this machine pushed (set only by this machine)
+QUARANTINE = "refs/sync/quarantine/main"          # what the hub's main is fetched into; refs/sync/main is only what was accepted
+FETCH_TIMEOUT_S = 300.0                           # one transfer may not take longer: the sync stops and the local KB goes on
+MAX_RANGE_COMMITS = 50_000                        # more new commits than this in one pull: refused
+MAX_RANGE_BYTES = 1 << 30                         # more new data than this (on disk, compressed) in one pull: refused
+
+
+def _hub_has_main(repo: Path, hub) -> bool:
+    """Does the hub have a main? Asked of the hub itself. A hub that does not answer stops the sync (never "no main")."""
+    done = _transfer(repo, "ls-remote", hub, "refs/heads/main")
+    if done.returncode != 0:
+        raise OutboxError("the hub did not answer: nothing was changed")
+    return bool(done.stdout.strip())
+
+
+HOSTS_QUARANTINE = "refs/sync/quarantine/hosts"
+
+
+def _quarantined(repo: Path) -> list[str]:
+    out = git(repo, "for-each-ref", "--format=%(refname)", "refs/sync/quarantine/").stdout
+    return [r for r in out.split() if r]
+
+
+def _drop_quarantine(repo: Path) -> None:
+    """Nothing in quarantine is kept after a refusal, so git can drop the data."""
+    for name in _quarantined(repo):
+        git(repo, "update-ref", "-d", name)
+
+
+def _within_caps(repo: Path) -> bool:
+    """Is everything quarantined (main and the other machines' branches together) that is new to this machine within the caps?
+    Measured after the download: the limit stops the use of the data, the time limit bounds the download."""
+    have = [r for r in ("refs/sync/main", *git(repo, "for-each-ref", "--format=%(refname)", outbox_trust.HOST_REFS + "/").stdout.split()) if outbox_trust._exists(repo, r)]
+    quarantined = _quarantined(repo)
+    if not quarantined:
+        return True
+    spec = [*quarantined, "^HEAD", *(f"^{r}" for r in have)]
+    count = int(git(repo, "rev-list", "--count", *spec).stdout.strip() or 0)
+    if count > MAX_RANGE_COMMITS:
+        return False
+    size = git(repo, "rev-list", "--objects", "--disk-usage", *spec).stdout.strip()
+    return int(size or 0) <= MAX_RANGE_BYTES
 
 
 def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: str):
@@ -105,7 +146,7 @@ def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: 
     quiet = () if op == "ls-remote" else ("-q",)
     if isinstance(hub, outbox_remote.Remote) and hub.network:
         extra, env = outbox_remote.transport(hub, outbox.signing_key())
-        return outbox._run_git(repo, (op, *quiet, hub.spec, *refspecs), check=False, env=env, extra=extra)
+        return outbox._run_git(repo, (op, *quiet, hub.spec, *refspecs), check=False, env=env, extra=extra, timeout=FETCH_TIMEOUT_S)
     if isinstance(hub, outbox_remote.Remote):
         hub = Path(hub.spec)
     if not hub.is_absolute() or not hub.is_dir():
@@ -120,7 +161,7 @@ def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: 
     command = f"{shlex.quote(binary)} -c core.hooksPath={os.devnull} {side}"
     extra = ("-c", "protocol.allow=never", "-c", "protocol.file.allow=always")
     args = (op, *quiet, f"--{side}={command}", str(hub), *refspecs)
-    return outbox._run_git(repo, args, check=False, env={"GIT_ALLOW_PROTOCOL": "file"}, extra=extra)
+    return outbox._run_git(repo, args, check=False, env={"GIT_ALLOW_PROTOCOL": "file"}, extra=extra, timeout=FETCH_TIMEOUT_S)
 
 
 # Dropped for these reasons, a path is not put back on main: they are the one removal a machine may make for
@@ -483,7 +524,10 @@ def _build_on(repo: Path, own_tip: str | None) -> list[str]:
     """What a replacement commit may have as a parent and restore files from: this machine's branch on the hub when its
     own key signed that tip, and the main this machine accepted. Never a main it did not accept (an untrusted tip)."""
     out = []
-    if own_tip and outbox_trust.own_commit_signed(repo, own_tip):
+    pushed = f"{PUSHED_REFS}/{outbox.host_id()}"
+    if (own_tip and outbox_trust._exists(repo, pushed)         # a tip the hub names counts only when this machine pushed it (or an earlier one)
+            and git(repo, "merge-base", "--is-ancestor", own_tip, pushed, check=False).returncode == 0
+            and outbox_trust.own_commit_signed(repo, own_tip)):
         out.append(own_tip)
     accepted = outbox_trust.accepted_main()
     if accepted and outbox_trust._exists(repo, accepted) and accepted not in out:
@@ -518,7 +562,9 @@ def _send(repo: Path, hub, src: str, dest: str, policy, scan, result: SyncResult
     if not pushed:
         return "failed"
     if dest.startswith("refs/heads/host/"):
-        git(repo, "update-ref", f"{outbox_trust.HOST_REFS}/{dest[len('refs/heads/host/'):]}", sha)    # the hub has it now
+        mine = dest[len('refs/heads/host/'):]
+        git(repo, "update-ref", f"{outbox_trust.HOST_REFS}/{mine}", sha)    # the hub has it now
+        git(repo, "update-ref", f"{PUSHED_REFS}/{mine}", sha)              # what this machine itself pushed: the hub cannot move it
     return "sent"
 
 
@@ -530,21 +576,28 @@ def _fail(result: SyncResult, reason: str) -> SyncResult:
 def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=None, policy=None) -> SyncResult:
     """Merge the hub's main into this machine's host branch, then publish. Counts only; see the module doc."""
     cfg = outbox._queue().read_config()
-    spec = hub_spec if hub_spec is not None else cfg.get("hub")
-    if not spec:
-        raise OutboxError("no hub given: run sync now --hub <folder> once (a stored remote is not used yet: syncing with it comes in a later part)")
-    hub = parse_hub(spec)                                  # refuses a URL before anything else runs
+    from_remote = False
+    if hub_spec is not None:                               # a folder given on the command line counts for this run
+        hub, source = parse_hub(hub_spec), "folder"        # (refuses a URL before anything else runs)
+    elif cfg.get("remote"):                                # else the stored remote wins over a folder saved by an earlier run
+        remote = outbox_remote.parse_remote(cfg["remote"], allow_local=True)
+        hub, from_remote, source = (parse_hub(remote.spec) if remote.kind == "file" else remote), True, "remote"
+    elif cfg.get("hub"):
+        hub, source = parse_hub(cfg["hub"]), "folder"
+    else:
+        raise OutboxError("no hub given: run sync now --hub <folder> once, or store a remote with sync remote set")
     repo = outbox.outbox_repo()
     if repo is None:
         raise OutboxError("run sync init first")
     kb = Path(kb)
     if outbox._real(kb) != outbox.bound_kb():
         raise OutboxError("this machine's outbox is bound to another KB")
-    result = SyncResult(True)
+    result = SyncResult(True, source=source)
     with outbox._locked(repo):
         if policy is None:
             policy = outbound.load_stored_policy()         # read under the lock, like every commit path
-        _prepare_hub(hub, kb, repo)
+        if isinstance(hub, Path):
+            _prepare_hub(hub, kb, repo)
         try:
             _load_held()
         except HeldListDamaged:
@@ -555,24 +608,36 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
         branch = f"{outbox.BRANCH_PREFIX}{outbox.host_id()}"
         result.old_head = outbox.git(repo, "rev-parse", "HEAD").stdout.strip()
         for attempt in range(RETRIES + 1):
-            has_main = _hub_has_main(hub)
+            has_main = _hub_has_main(repo, hub)
             member = True                                  # may this machine write main? (not while main is judged below)
-            if has_main and _transfer(repo, "fetch", hub, "+refs/heads/main:refs/sync/main").returncode != 0:
-                return _fail(result, "fetch")
-            if _transfer(repo, "fetch", hub, f"+refs/heads/host/*:{outbox_trust.HOST_REFS}/*").returncode != 0:
+            if has_main:                                   # into quarantine: refs/sync/main moves only when the tip is accepted
+                if _transfer(repo, "fetch", hub, f"+refs/heads/main:{QUARANTINE}").returncode != 0:
+                    _drop_quarantine(repo)
+                    return _fail(result, "fetch")
+            else:
+                _drop_quarantine(repo)                     # the hub has no main now: nothing is left to look at
+            if _transfer(repo, "fetch", hub, f"+refs/heads/host/*:{HOSTS_QUARANTINE}/*").returncode != 0:
+                _drop_quarantine(repo)
                 return _fail(result, "fetch")              # the other machines' host files, as data only: never merged
+            if not _within_caps(repo):
+                _drop_quarantine(repo)
+                return _fail(result, "too_big")            # fail closed: nothing was judged, merged or changed
+            for name in _quarantined(repo):                # the host branches pass the same caps as main: only now are they kept
+                if name.startswith(HOSTS_QUARANTINE + "/"):
+                    git(repo, "update-ref", f"{outbox_trust.HOST_REFS}/{name[len(HOSTS_QUARANTINE) + 1:]}", name)
+                    git(repo, "update-ref", "-d", name)
             if not has_main and outbox_trust.accepted_main() is not None:
                 # a machine that accepted a main before does not take a missing one for "first machine": it is a rewrite
                 if (sent := _send(repo, hub, "HEAD", f"refs/heads/{branch}", policy, scan, result)) != "sent":
                     return _fail(result, "push_refused" if sent == "refused" else "push")
-                result.tip_reason = "rewrite"
+                result.tip_reason = "no_main"
                 return _fail(result, "untrusted_tip")
             if not outbox_merge.recover(repo):                     # a crashed run's merge or stuck mark goes first
                 return _fail(result, "cleanup")
             if not _catch_up_own_branch(repo, branch, policy, scan, result):
                 return _fail(result, "error")
             if has_main:
-                tip = outbox_trust.judge_tip(repo, "refs/sync/main")
+                tip = outbox_trust.judge_tip(repo, QUARANTINE)
                 result.tip_host, result.tip_fingerprint, result.tip_reason = tip.host, tip.fingerprint, tip.reason
                 if not tip.trusted:                        # take nothing, publish nothing to main; the own branch may go
                     if (sent := _send(repo, hub, "HEAD", f"refs/heads/{branch}", policy, scan, result)) != "sent":
@@ -580,8 +645,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                     return _fail(result, "untrusted_tip")
                 member = tip.member
                 accepted = outbox_trust.accepted_main()
-                if tip.nothing_new and accepted and accepted != tip.sha:
-                    git(repo, "update-ref", "refs/sync/main", accepted)   # the hub's main is behind: work from the accepted one
+                git(repo, "update-ref", "refs/sync/main", accepted if tip.nothing_new and accepted else tip.sha)   # accepted now (behind: the accepted one)
                 _retake_if_policy_changed(repo, policy, scan)
 
                 merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=scan,
@@ -620,7 +684,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
         outbox._update_state(syncs=1, conflicts=result.conflicts, false_conflicts=result.false_conflicts,
                              kept_edit=result.kept_edit)
         config = outbox._read_json(outbox.sync_dir() / "config.json", {})
-        if config.get("hub") != str(hub):
+        if not from_remote and config.get("hub") != str(hub):
             config["hub"] = str(hub)
             outbox._write_state(outbox.sync_dir() / "config.json", json.dumps(config))
     return result

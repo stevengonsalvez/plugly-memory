@@ -210,8 +210,10 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool
     if dependants and not anyway:
         raise DependantsError(dependants)
     result = Revoked(dependants=dependants)
-    if has_main:
-        tip, accepted = git(repo, "rev-parse", "refs/sync/main^{commit}").stdout.strip(), accepted_main()
+    held = "refs/sync/quarantine/main"                  # the hub's main when it was not accepted: only the warning below looks at it
+    if has_main or _exists(repo, held):
+        tip_ref = held if _exists(repo, held) else "refs/sync/main"
+        tip, accepted = git(repo, "rev-parse", f"{tip_ref}^{{commit}}").stdout.strip(), accepted_main()
         old_news = accepted is not None and _exists(repo, accepted) and (tip == accepted or _is_ancestor(repo, tip, accepted))
         result.closed_main = not old_news and _signers(repo, [tip]).get(tip) in keys
     try:
