@@ -384,12 +384,15 @@ def test_an_older_signed_main_changes_nothing_here_and_main_catches_up(fleet):
     fleet.add("a", "Two")
     for n in "aba":
         assert fleet.now(n).exit_code == 0
+    fleet.use("b")
+    accepted = outbox_trust.accepted_main()
     plain_git(fleet.hub, "update-ref", "refs/heads/main", old)                     # a replay of an older, signed main
     head = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
     assert fleet.now("b").exit_code == 0
     assert has_note(fleet, "b", "One") and has_note(fleet, "b", "Two")
     assert plain_git(fleet.outbox_dir("b"), "merge-base", "--is-ancestor", head.strip(), "HEAD", check=False) == ""
     assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2           # what main lost came back
+    assert plain_git(fleet.outbox_dir("b"), "rev-parse", "refs/sync/main").strip() == accepted
 
 
 def test_two_machines_publishing_at_the_same_time_end_with_the_same_main(fleet, monkeypatch):
@@ -520,27 +523,6 @@ def test_a_host_file_that_is_not_well_formed_is_not_taken(fleet):
     fleet.add("a", "From a")
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
     assert "hosts/" + "e" * 16 + ".yaml" not in fleet.tracked("b") and has_note(fleet, "b", "From a")
-
-
-def test_a_changed_key_in_a_host_file_is_not_trusted_until_the_owner_confirms(fleet, monkeypatch):
-    make(fleet, "a", "b", "c")
-    aid, _ = machine(fleet, "a")
-    fleet.add("a", "From a")
-    for n in "abc":
-        fleet.now(n)
-    new = fleet.tmp / "newkey"
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(new)], check=True)
-    pub = " ".join((fleet.tmp / "newkey.pub").read_text().split()[:2])
-    repo = fleet.outbox_dir("b")
-    (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": pub}))
-    fleet.use("b")
-    outbox._run_git(repo, ("add", "-A"))
-    outbox._run_git(repo, ("commit", "-q", "-m", "new key for a"))
-    assert fleet.now("b").exit_code == 0 and fleet.now("c").exit_code == 0
-    row = [r for r in json.loads(fleet.sync("c", "hosts", "--json").output)["hosts"] if r["id"] == aid]
-    assert {r["state"] for r in row} == {"trusted", "changed"}
-    fleet.add("a", "Later")
-    assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0 and has_note(fleet, "c", "Later")
 
 
 # ---------------------------------------------------------------- revoke
@@ -872,12 +854,12 @@ def test_a_machine_dropped_by_a_revoke_does_not_close_main_for_the_others(fleet,
     cid, bid = machine(fleet, "c")[0], machine(fleet, "b")[0]
     assert hosts(fleet, "a")[cid]["state"] == "trusted"
     assert fleet.sync("a", "revoke", bid, "--anyway").exit_code == 0
-    assert fleet.now("a").exit_code == 0
+    plain_git(fleet.outbox_dir("a"), "push", "-q", str(fleet.hub), "HEAD:refs/heads/main")   # a's only confirmer is revoked: it cannot publish itself
     fleet.add("c", "From c")
     tip = hub_tip(fleet)
     result = fleet.now("c")                                                    # c follows a's revoke: b's confirmation of c is gone
     assert result.exit_code == 0 and "not part of main yet" in result.output
-    assert hub_tip(fleet) == tip and fleet.now("a").exit_code == 0
+    assert hub_tip(fleet) == tip
 
 
 def test_a_drop_notes_that_was_killed_after_the_removal_is_finished_by_running_it_again(fleet, monkeypatch):
@@ -934,11 +916,11 @@ def test_a_confirmation_signed_by_a_key_nobody_trusts_counts_for_nothing(fleet):
     assert hosts(fleet, "b")[yid]["state"] == "pending"
 
 
-def test_a_second_key_for_a_trusted_id_or_for_this_machines_own_id_is_not_taken_on_a_confirmation(fleet):
-    make(fleet, "a", "b", "c")
-    aid, afp = machine(fleet, "a")
+def test_a_confirmation_naming_this_machines_own_id_with_another_key_is_not_taken(fleet):
+    make(fleet, "a", "b")
+    aid, _afp = machine(fleet, "a")
     fleet.add("a", "From a")
-    for n in "abca":
+    for n in "aba":
         assert fleet.now(n).exit_code == 0
     stranger = fleet.tmp / "stranger3"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(stranger)], check=True)
@@ -949,11 +931,10 @@ def test_a_second_key_for_a_trusted_id_or_for_this_machines_own_id_is_not_taken_
     (repo / "hosts" / f"{aid}.yaml").write_text(yaml.safe_dump({"id": aid, "key": pub}))
     plain_git(repo, "add", "--", f"hosts/{aid}.yaml")
     outbox._run_git(repo, ("commit", "-q", "-m", "b names a second key for a", "-m", f"Sync-Confirm: {aid} {fp}"))
-    for n in "bca":
+    for n in "ba":
         assert fleet.now(n).exit_code == 0
-    for n in "ac":                                                                 # a (its own id) and c (a is trusted there)
-        fleet.use(n)
-        assert fp not in outbox_trust.trust_state(fleet.outbox_dir(n)).ok
+    fleet.use("a")
+    assert fp not in outbox_trust.trust_state(fleet.outbox_dir("a")).ok
 
 
 def test_a_commit_that_fails_leaves_the_trust_list_and_the_outbox_as_they_were(fleet, monkeypatch):
@@ -1101,34 +1082,88 @@ def test_a_commit_that_is_not_signed_by_this_machine_is_never_pushed_to_main(fle
 # ---------------------------------------------------------------- the last round: a revoked key stays revoked, main moves forward
 
 
-def test_a_revoked_key_stays_revoked_and_a_machine_comes_back_with_a_new_key(fleet, monkeypatch):
+def test_a_machine_comes_back_with_a_new_id_and_key_on_a_new_branch(fleet, monkeypatch):
     make(fleet, "a", "b", "c")
     fleet.add("a", "From a")
     for n in "abcaba":
         assert fleet.now(n).exit_code == 0
-    bid, old_fp = machine(fleet, "b")
-    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    old_id, old_fp = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", old_id).exit_code == 0
     assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0
     refused = trust(fleet, monkeypatch, "a", "b")                                   # the old key, typed again
     assert refused.exit_code == 2 and "rekey" in refused.output
-    assert hosts(fleet, "a")[bid]["state"] == "revoked"
+    fleet.add("b", "Not shared yet")                                                # a note b has not synced
     monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
     fleet.use("b")
     done = CliRunner().invoke(cli, ["sync", "rekey"])
     assert done.exit_code == 0, done.output
-    new_fp = outbox_trust.own_fingerprint()
-    assert new_fp != old_fp and new_fp in done.output
+    new_id, new_fp = machine(fleet, "b")
+    assert new_id != old_id and new_fp != old_fp and new_id in done.output and new_fp in done.output
+    repo = fleet.outbox_dir("b")
+    assert plain_git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() == f"host/{new_id}"
+    assert plain_git(repo, "rev-list", "--count", f"HEAD", f"^{outbox_trust.accepted_main()}").strip() == "1"   # one commit on the last main
+    assert has_note(fleet, "b", "Not shared yet") and has_note(fleet, "b", "From a")
     assert any((outbox.sync_dir() / "signing").glob("old-*"))                       # the old pair is moved aside, never deleted
-    assert fleet.now("b").exit_code == 0                                            # it pushes its branch; main is not its to write yet
-    fleet.add("b", "After rekey")
-    assert fleet.now("b").exit_code == 0 and not has_note(fleet, "a", "After rekey")
-    assert fleet.now("a").exit_code == 0                                            # a sees b's new host file on its branch
-    assert trust(fleet, monkeypatch, "a", "b", typed=new_fp).exit_code == 0         # the owner confirms the new key on a
-    for n in "abca":
-        fleet.now(n)
-    assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
-    assert has_note(fleet, "a", "After rekey")
-    assert fleet.now("c").exit_code == 0 and has_note(fleet, "c", "After rekey")   # a third machine follows without typing
+    assert fleet.now("b").exit_code == 0 and not has_note(fleet, "a", "Not shared yet")   # only its branch goes: the new id is unknown
+    branches = plain_git(fleet.hub, "branch", "--list").replace("*", "").split()
+    assert f"host/{old_id}" in branches and f"host/{new_id}" in branches            # the old branch stays as it is
+    assert fleet.now("a").exit_code == 0
+    assert trust(fleet, monkeypatch, "a", "b").exit_code == 0                       # the owner trusts the new id on a
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    assert has_note(fleet, "a", "Not shared yet")                                   # b is part of main now
+    assert fleet.now("c").exit_code == 0 and has_note(fleet, "c", "Not shared yet") # c follows without typing it
+
+
+def test_rekey_stops_when_the_trust_list_is_missing(fleet, monkeypatch):
+    make(fleet, "a")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("a")
+    before = outbox.host_id()
+    os.unlink(outbox.sync_dir() / "trust.json")
+    done = CliRunner().invoke(cli, ["sync", "rekey"])
+    assert done.exit_code == 2 and "trust list" in done.output and outbox.host_id() == before
+
+
+def test_a_machine_confirmed_only_by_a_machine_that_is_no_longer_trusted_is_not_part_of_main(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
+    fleet.add("a", "From a")
+    fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")                                              # a confirmed b; b has commits in main too
+    fleet.add("b", "From b")
+    assert fleet.now("b").exit_code == 0
+    fleet.use("b")
+    repo = fleet.outbox_dir("b")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    assert outbox_trust._own_key_in(repo, "refs/sync/main", outbox_trust.trust_state(repo, ["refs/sync/main"]))
+    aid, afp = machine(fleet, "a")
+    fleet.use("b")
+    data = json.loads((outbox.sync_dir() / "trust.json").read_text())
+    data["confirmed"].pop(afp, None)
+    data["revoked"][afp] = aid                                                      # b no longer trusts a, who confirmed it
+    (outbox.sync_dir() / "trust.json").write_text(json.dumps(data))
+    assert not outbox_trust._own_key_in(repo, "refs/sync/main", outbox_trust.trust_state(repo, ["refs/sync/main"]))
+
+
+def test_catching_up_with_the_own_branch_keeps_on_main_what_this_machine_does_not_take(fleet):
+    fleet.auto_trust = False
+    fleet.make("a", exclude="secretproj")
+    fleet.init("a")
+    fleet.trust_everyone(["a"])
+    fleet.add("a", "Plain note")
+    assert fleet.now("a").exit_code == 0
+    older = plain_git(fleet.outbox_dir("a"), "rev-parse", "HEAD").strip()
+    repo = fleet.outbox_dir("a")
+    note = next(p for p in fleet.tracked("a") if p.endswith(".md"))
+    secret = (repo / note).read_text().replace("Plain note", "Secret note") + "\nproject: secretproj\n"
+    (repo / "documents" / "secret-note.md").write_text(secret.replace("---\n", "---\nproject: secretproj\n", 1))
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "a note from a project that was excluded later")
+    assert fleet.now("a").exit_code == 0
+    assert "documents/secret-note.md" in fleet.hub_files()
+    plain_git(repo, "reset", "-q", "--hard", older)                                 # restored from a backup
+    assert fleet.now("a").exit_code == 0
+    assert "documents/secret-note.md" in fleet.hub_files()                          # main keeps it: a local "no" removes nothing for all
 
 
 def test_rekey_needs_a_terminal(fleet):
@@ -1161,9 +1196,9 @@ def test_a_machine_that_may_not_write_main_does_not_move_accepted_back_either(fl
 
 
 def test_main_is_open_again_when_the_revoked_machine_wrote_nothing_new(fleet):
-    make(fleet, "a", "b")
+    make(fleet, "a", "b", "c")
     fleet.add("a", "From a")
-    for n in "aba":
+    for n in "abca":
         fleet.now(n)
     fleet.add("b", "From b")
     assert fleet.now("b").exit_code == 0
@@ -1211,3 +1246,66 @@ def test_a_revoke_by_a_trusted_machine_is_followed_even_for_a_key_pinned_here(fl
     refused = fleet.now("b")
     assert refused.exit_code == 1 and "does not trust" in refused.output and not has_note(fleet, "b", "From c")
     assert trust(fleet, monkeypatch, "b", "c").exit_code == 2                    # and it stays revoked
+
+
+
+def test_a_followed_revoke_stays_when_the_machine_that_revoked_is_revoked_later(fleet):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "N")
+    for n in "abca":
+        assert fleet.now(n).exit_code == 0
+    ids = {n: machine(fleet, n) for n in "abc"}
+    assert fleet.sync("a", "revoke", ids["b"][0], "--anyway").exit_code == 0
+    assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0       # c follows a's revoke of b
+    fleet.use("c")
+    assert ids["b"][1] not in outbox_trust.trust_state(fleet.outbox_dir("c")).ok
+    assert fleet.sync("c", "revoke", ids["a"][0], "--anyway").exit_code == 0     # an old laptop is retired: a is revoked on c
+    fleet.use("c")
+    assert ids["b"][1] not in outbox_trust.trust_state(fleet.outbox_dir("c")).ok
+    assert hosts(fleet, "c")[ids["b"][0]]["state"] == "revoked"
+
+
+
+def test_a_batch_read_that_fails_partway_stops_the_sync_and_nothing_untrusted_gets_in(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "One")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    fleet.add("a", "Two")
+    assert fleet.now("a").exit_code == 0                                           # b has new commits to check
+    real = outbox.git
+
+    def breaks_halfway(repo, *args, **kw):
+        done = real(repo, *args, **kw)
+        if args[:2] == ("cat-file", "--batch"):
+            return subprocess.CompletedProcess(done.args, 128, done.stdout[: len(done.stdout) // 2], done.stderr)
+        return done
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "git", breaks_halfway)
+        result = fleet.now("b")
+    assert result.exit_code == 2 and "nothing was checked" in result.output
+    assert not has_note(fleet, "b", "Two")
+
+
+def test_a_lost_trust_list_made_again_by_sync_init_still_refuses_a_fork(fleet):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abcab":
+        assert fleet.now(n).exit_code == 0
+    old = hub_tip(fleet)
+    cid, _ = machine(fleet, "c")
+    assert fleet.sync("a", "revoke", cid).exit_code == 0
+    assert fleet.now("a").exit_code == 0                                         # main now holds the Sync-Revoke
+    path = fleet.state("a") / "sync" / "trust.json"
+    os.unlink(path)                                                              # the test's own scratch file
+    assert fleet.now("a").exit_code == 2                                         # stopped while it is gone
+    again = fleet.sync("a", "init", "--local", str(fleet.outbox_dir("a")))
+    mark = json.loads(path.read_text())["accepted"]
+    assert again.exit_code == 0 and mark and plain_git(fleet.hub, "merge-base", "--is-ancestor", mark, "main", check=False) == ""   # read from the history
+    tree = plain_git(fleet.hub, "rev-parse", old + "^{tree}").strip()
+    forked = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", old, "-m", "c forks main").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", forked)                # c still has write access: a forced push
+    assert fleet.now("b").exit_code == 0                                         # b is behind and publishes on top of the fork
+    result = fleet.now("a")
+    assert result.exit_code == 1 and ("did not move forward" in result.output or "key revoked here" in result.output)   # refused

@@ -205,8 +205,8 @@ def trust_machine(kb: Path, host: str, typed: str) -> None:
         outbox_hosts.confirm_host(repo, host, typed)
 
 
-def rekey_machine(kb: Path) -> str:
-    """A new signing key for this machine (see outbox_trust.rekey). Returns the new fingerprint."""
+def rekey_machine(kb: Path) -> tuple[str, str, str]:
+    """A new id and key for this machine (see outbox_hosts.rekey). Returns (old id, new id, new fingerprint)."""
     repo = outbox.outbox_repo()
     if repo is None:
         raise OutboxError("run sync init first")
@@ -301,7 +301,21 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
     return git(repo, "commit-tree", "-S", tree, "-p", "refs/sync/main", "-p", "HEAD", "-m", "sync: publish").stdout.strip()
 
 
-def _catch_up_own_branch(repo: Path, branch: str, policy, scan) -> bool:
+def _remember(repo: Path, result: SyncResult):
+    """The merge's before_commit hook: what this machine does not take is written to the held list before the merge is
+    committed (a stop after the commit must find it written), so main keeps it and a local "no" removes nothing for all."""
+    def remember(dropped_paths, old):
+        held = _load_held()
+        new = sorted(p for p, r in dropped_paths.items() if r not in _NOT_PUT_BACK and p not in held)
+        if new:
+            kept = _blobs(repo, old, new)                          # the copy this machine holds when it refuses
+            outbox._write_state(_not_taken_path(), json.dumps(
+                {**held, **{p: {"reason": dropped_paths[p], "held": kept.get(p), "diverged": False} for p in new}}, sort_keys=True))
+        result.dropped += len(new)
+    return remember
+
+
+def _catch_up_own_branch(repo: Path, branch: str, policy, scan, result: SyncResult) -> bool:
     """A machine restored from a backup is behind its own branch on the hub. When that copy is ahead and its tip is
     signed by this machine's own key, merge it first, so the push of the branch is a fast-forward again."""
     ref = f"{outbox_trust.HOST_REFS}/{branch[len(outbox.BRANCH_PREFIX):]}"
@@ -312,7 +326,7 @@ def _catch_up_own_branch(repo: Path, branch: str, policy, scan) -> bool:
     tip = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
     if not outbox_trust.own_commit_signed(repo, tip):
         return True                                        # not ours: never merged here (the push will say so)
-    return outbox_merge.merge_ref(repo, ref, policy=policy, scan=scan).ok
+    return outbox_merge.merge_ref(repo, ref, policy=policy, scan=scan, before_commit=_remember(repo, result)).ok
 
 
 def _fail(result: SyncResult, reason: str) -> SyncResult:
@@ -362,7 +376,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 return _fail(result, "untrusted_tip")
             if not outbox_merge.recover(repo):                     # a crashed run's merge or stuck mark goes first
                 return _fail(result, "cleanup")
-            if not _catch_up_own_branch(repo, branch, policy, scan):
+            if not _catch_up_own_branch(repo, branch, policy, scan, result):
                 return _fail(result, "error")
             if has_main:
                 tip = outbox_trust.judge_tip(repo, "refs/sync/main")
@@ -372,21 +386,13 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                         return _fail(result, "push")
                     return _fail(result, "untrusted_tip")
                 member = tip.member
+                accepted = outbox_trust.accepted_main()
+                if tip.nothing_new and accepted and accepted != tip.sha:
+                    git(repo, "update-ref", "refs/sync/main", accepted)   # the hub's main is behind: work from the accepted one
                 _retake_if_policy_changed(repo, policy, scan)
 
-                def remember(dropped_paths, old, result=result):
-                    """Runs before the merge is committed: a stop after the commit must find the list written."""
-                    held = _load_held()
-                    new = sorted(p for p, r in dropped_paths.items() if r not in _NOT_PUT_BACK and p not in held)
-                    if new:
-                        kept = _blobs(repo, old, new)                 # the copy this machine holds when it refuses
-                        reasons = {p: dropped_paths[p] for p in new}
-                        outbox._write_state(_not_taken_path(), json.dumps(
-                            {**held, **{p: {"reason": reasons[p], "held": kept.get(p), "diverged": False} for p in new}},
-                            sort_keys=True))
-                    result.dropped += len(new)
-
-                merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=scan, before_commit=remember)
+                merged = outbox_merge.merge_ref(repo, "refs/sync/main", policy=policy, scan=scan,
+                                              before_commit=_remember(repo, result))
                 if not merged.ok:
                     return _fail(result, merged.reason or "error")
                 result.conflicts += merged.conflicts

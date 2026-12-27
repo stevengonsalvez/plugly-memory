@@ -55,7 +55,7 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
-    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree", "merge-base", "for-each-ref",
+    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree", "merge-base", "for-each-ref", "update-ref", "symbolic-ref", "hash-object",
 })
 SIGNING_DIR = "signing"                    # <state>/sync/signing: this machine's key (see outbox_trust)
 NO_SIGN = "--no-gpg-sign"                  # only the shared root commit: it must be the same commit on every machine
@@ -250,22 +250,26 @@ def _author_email() -> str:
 
 
 def cat_blobs(repo: Path, specs: list[str]) -> dict[str, bytes]:
-    """spec -> content for each object that exists, with one git process (git cat-file --batch)."""
+    """spec -> content for each object that exists, with one git process (git cat-file --batch). A git failure, or
+    output that ends before every requested object has its record, raises: only an explicit "missing" is a gap."""
     if not specs:
         return {}
-    data = git(repo, "cat-file", "--batch", input="".join(f"{s}\n" for s in specs).encode(), raw=True, check=False).stdout
-    found: dict[str, bytes] = {}
-    pos = 0
+    done = git(repo, "cat-file", "--batch", input="".join(f"{s}\n" for s in specs).encode(), raw=True, check=False)
+    data, found, pos = done.stdout, {}, 0
     for spec in specs:
         end = data.find(b"\n", pos)
-        if end < 0:
-            break
-        head = data[pos:end].split()
+        head = data[pos:end].split() if end >= 0 else []
+        if len(head) < 2 or not (head[1] == b"missing" or (len(head) == 3 and head[2].isdigit())):
+            raise OutboxError("git cat-file stopped early: nothing was checked")
         pos = end + 1
-        if len(head) == 3 and head[1] != b"missing" and head[2].isdigit():
+        if head[1] != b"missing":
             size = int(head[2])
+            if pos + size > len(data):
+                raise OutboxError("git cat-file stopped early: nothing was checked")
             found[spec] = data[pos:pos + size]
             pos += size + 1
+    if done.returncode != 0:
+        raise OutboxError("git cat-file failed: nothing was checked")
     return found
 
 
@@ -390,6 +394,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         from reflect_kb import outbox_merge
 
         outbox_hosts.commit_host_file(repo)            # this machine's id and public key (idempotent)
+        outbox_trust.ensure_trust_list(repo)           # a lost one is made again, with the accepted mark read from the history
         outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
         config = _read_json(sync_dir() / "config.json", {})        # keep what other commands recorded (the hub)
         config.update({"outbox": str(repo), "kb": str(kb_real)})

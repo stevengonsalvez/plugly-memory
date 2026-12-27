@@ -101,7 +101,7 @@ def _ssh_keygen(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def ensure_key(host: str) -> None:
-    """Make this machine's signing key (ed25519, no passphrase, 0600 in a 0700 folder) and its trust list once."""
+    """Make this machine's signing key (ed25519, no passphrase, 0600 in a 0700 folder) once."""
     if not git_can_sign():
         raise OutboxError("signing needs git 2.34 or newer (it signs and checks commits with an ssh key)")
     folder = outbox._private_dir(_folder())
@@ -117,8 +117,19 @@ def ensure_key(host: str) -> None:
     own_fingerprint()
     if not (folder / "allowed-signers").exists():             # git needs the file; it stays empty (trust is decided here)
         (folder / "allowed-signers").write_text("", encoding="utf-8")
-    if not _trust_path().exists():                            # from now on a missing list is damage, never "empty"
-        _save_trust({"confirmed": {}, "revoked": {}, "accepted": ""})
+
+
+def ensure_trust_list(repo: Path) -> None:
+    """Make this machine's trust list when it has none (sync init). For an outbox that already has history the last
+    accepted main is read from it: the newest commit of the hub's main that HEAD contains, never "never accepted".
+    The revokes and confirmations in the history are read as always; only the pinned keys are forgotten."""
+    if _trust_path().exists():
+        return
+    accepted = ""
+    if _exists(repo, "refs/sync/main"):
+        base = git(repo, "merge-base", "HEAD", "refs/sync/main", check=False).stdout.strip()
+        accepted = base if _SHA.fullmatch(base) else ""
+    _save_trust({"confirmed": {}, "revoked": {}, "accepted": accepted})
 
 
 def public_key() -> str:
@@ -183,7 +194,7 @@ def load_trust() -> dict:
             raise ValueError("accepted")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise OutboxError("the trust list is missing or unreadable: no sync runs until it is restored "
-                          "(reflect sync init makes a new one)") from exc
+                          "(reflect sync init makes a new one from the history; pinned keys must be typed again)") from exc
     return data
 
 
@@ -204,7 +215,7 @@ def advance_accepted(repo: Path, sha: str) -> None:
     data = load_trust()
     current = data["accepted"]
     if _SHA.fullmatch(sha) and not (current and current != sha and _exists(repo, current) and _is_ancestor(repo, sha, current)):
-        _save_trust({**data, "accepted": sha})
+        _save_trust({**data, "accepted": sha, "revoked": {**data["revoked"], **trust_state(repo).revoked}})   # keep what was followed
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +357,7 @@ def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: d
             grown = False
             for signer, host, fp, _sha in confirms:
                 if (signer in state.ok and fp not in state.ok and fp not in state.revoked and host != mine
-                        and host not in state.ok.values() and fp in host_keys.get(host, ())):
+                        and fp in host_keys.get(host, ())):
                     state.ok[fp] = host
                     grown = True
         more = {fp: host for signer, host, fp, _sha in revokes if signer in state.ok and fp != me and fp not in state.revoked}
@@ -399,12 +410,14 @@ def own_commit_signed(repo: Path, sha: str) -> bool:
 
 
 def _own_key_in(repo: Path, ref: str, state: TrustState) -> bool:
-    """Is this machine's key part of main: it signed one of its commits there, or a trusted machine confirmed it?"""
+    """Is this machine part of main? A machine it trusts now has confirmed its key; or main holds no confirmation of it
+    at all and it signed a commit there (the first machine)."""
     me = own_fingerprint()
+    mine = [signer for signer, _h, fp, _s in _trailers(repo, [ref])[0] if fp == me]
+    if mine:
+        return any(signer in state.ok and signer != me for signer in mine)
     candidates = _rev_list(repo, [ref], "-n", "50", f"--author=host-{outbox.host_id()}@reflect-sync.invalid", "--fixed-strings")
-    if any(sig == me for sig in _signers(repo, candidates).values()):
-        return True
-    return any(fp == me and signer in state.ok and signer != me for signer, _h, fp, _s in _trailers(repo, [ref])[0])
+    return any(sig == me for sig in _signers(repo, candidates).values())
 
 
 # ---------------------------------------------------------------------------

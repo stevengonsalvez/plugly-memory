@@ -389,12 +389,12 @@ def sync_trust(host: str, kb: Path | None):
 @click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
               help="KB home: the directory that holds documents/ (default: the live KB)")
 def sync_rekey(kb: Path | None):
-    """Give this machine a new signing key. This is how a revoked machine comes back.
+    """Give this machine a new id and a new key. This is how a revoked machine comes back.
 
-    A revoked key stays revoked everywhere. The old key pair is moved aside (never deleted), a new one is made and
-    this machine's host file is committed with it. The new key is not part of main until the owner confirms it on a
-    machine that is trusted: run reflect sync trust <this id> there and type the fingerprint printed here. Run it
-    yourself in a terminal.
+    A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key, whose tree
+    is this machine's current tree and whose parent is the last main this machine accepted. The old id and branch stay.
+    The owner trusts the new id on a machine that is trusted (reflect sync trust <new id>, typing the fingerprint
+    printed here) and revokes the old id there. Run it yourself in a terminal.
 
     Examples:
         reflect sync rekey
@@ -406,12 +406,12 @@ def sync_rekey(kb: Path | None):
         raise click.exceptions.Exit(2)
     _need_outbox()
     try:
-        fingerprint = outbox_sync.rekey_machine(_kb_root(kb))
+        old_id, new_id, fingerprint = outbox_sync.rekey_machine(_kb_root(kb))
     except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
-    click.echo(f"new signing key: {fingerprint}")
-    click.echo(f"to confirm it: run 'reflect sync trust {outbox.host_id()}' on a machine you trust and type this fingerprint; "
+    click.echo(f"new machine id: {new_id}; new signing key: {fingerprint}")
+    click.echo(f"on a machine you trust run 'reflect sync trust {new_id}' (type this fingerprint) and 'reflect sync revoke {old_id}'; "
                "until then this machine pushes only its own branch")
 
 
@@ -453,8 +453,9 @@ def sync_revoke(host: str, drop_notes: bool, anyway: bool, kb: Path | None):
         for host_id, count in sorted(done.kept.items()):
             click.echo(f"kept: {count} note(s) edited since by machine {host_id}")
     if done.closed_main:
-        click.echo("main's last commit was signed by that key: main stays closed to this machine until its access is gone "
-                   "and a trusted commit is on top (4b brings the command; until then reset main on the hub by hand)")
+        click.echo("main's last commit was signed by that key and this machine had not accepted it yet: main stays closed to "
+                   "this machine, so the revoke does not spread (run reflect sync now before revoking next time). Reset main on the hub "
+                   "to a trusted commit by hand until 4b brings the command")
     click.echo("This does not stop that machine pushing. Remove its key from the remote: for a hub, take away its "
                "write access (its deploy key or its account). Until then it can still push.")
 

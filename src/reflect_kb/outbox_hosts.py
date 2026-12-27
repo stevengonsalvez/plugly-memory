@@ -21,17 +21,42 @@ from reflect_kb.outbox_trust import (
 )
 
 
-def rekey(repo: Path) -> str:
-    """A new signing key for this machine (the old pair is moved aside, never deleted) and its host file committed with
-    it. This is how a revoked machine comes back. Caller holds the outbox lock. Returns the new fingerprint."""
-    folder, old = _folder(), own_fingerprint()
-    aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old[len("SHA256:"):])[:12])
+def rekey(repo: Path) -> tuple[str, str, str]:
+    """A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key. Its tree
+    is this machine's current tree (notes not yet shared stay) and its parent is the last accepted main (the shared
+    root when there is none), so no commit of the old key is below it. The old id and branch stay as they are: the owner
+    trusts the new id and revokes the old one. Stops when the trust list is missing. Caller holds the outbox lock.
+    Returns (old id, new id, new fingerprint)."""
+    load_trust()
+    old_id, old_fp = outbox.host_id(), own_fingerprint()
+    accepted = accepted_main()
+    parent = accepted if accepted and _exists(repo, accepted) else git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
+    folder = _folder()
+    aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old_fp[len("SHA256:"):])[:12])
     aside.mkdir(mode=0o700, exist_ok=True)
     for name in ("key", "key.pub"):
         (folder / name).replace(aside / name)
-    ensure_key(outbox.host_id())
-    commit_host_file(repo)
-    return own_fingerprint()
+    (outbox.sync_dir() / "host-id").replace(outbox.sync_dir() / f"host-id.{old_id}")
+    new_id = outbox.host_id()                                  # made on first use
+    ensure_key(new_id)
+    rel = f"{HOSTS_DIR}/{new_id}.yaml"
+    scratch = outbox.sync_dir() / "rekey.index"
+    env = {"GIT_INDEX_FILE": str(scratch)}
+    try:
+        git(repo, "read-tree", "HEAD", env=env)
+        blob = git(repo, "hash-object", "-w", "--stdin", input=yaml.safe_dump({"id": new_id, "key": public_key()}, sort_keys=True).encode(),
+                   env=env).stdout.strip()
+        git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}", env=env)
+        tree = git(repo, "write-tree", env=env).stdout.strip()
+    finally:
+        scratch.unlink(missing_ok=True)
+    sha = git(repo, "commit-tree", "-S", tree, "-p", parent, "-m", "sync: new key").stdout.strip()
+    branch = f"{outbox.BRANCH_PREFIX}{new_id}"
+    git(repo, "update-ref", f"refs/heads/{branch}", sha)
+    git(repo, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    git(repo, "reset", "-q", "--hard", "HEAD")
+    outbox._update_state(commits=1)
+    return old_id, new_id, own_fingerprint()
 
 
 def stage_host_file(repo: Path) -> str | None:
@@ -90,7 +115,7 @@ def host_rows(repo: Path) -> list[dict]:
         elif fp in state.ok:
             status = "trusted"
         else:
-            status = "changed" if host in state.ok.values() else "pending"
+            status = "pending"
         rows.append({"id": host, "fingerprint": fp, "state": status, "retired": info["status"] == "retired"})
     return rows[:MAX_HOST_FILES]
 
@@ -123,7 +148,6 @@ def confirm_host(repo: Path, host: str, typed: str) -> str:
     data = load_trust()
     if fp in data["confirmed"]:
         raise TrustError("that machine is already confirmed here")
-    older = {old: owner for old, owner in state.ok.items() if owner == host and old != fp}     # a new key replaces the old
     if (own_fingerprint(), host, fp) not in [t[:3] for t in _trailers(repo, ["HEAD"])[0]]:
         try:
             rel = f"{HOSTS_DIR}/{host}.yaml"
@@ -131,15 +155,11 @@ def confirm_host(repo: Path, host: str, typed: str) -> str:
                 (repo / HOSTS_DIR).mkdir(exist_ok=True)
                 (repo / rel).write_text(text, encoding="utf-8")
                 git(repo, "add", "--", rel)
-            lines = [f"{CONFIRM_KEY}: {host} {fp}", *[f"{REVOKE_KEY}: {host} {old}" for old in sorted(older)]]
-            git(repo, "commit", "-q", "--allow-empty", "-m", "sync: confirm a machine", "-m", "\n".join(lines))
+            git(repo, "commit", "-q", "--allow-empty", "-m", "sync: confirm a machine", "-m", f"{CONFIRM_KEY}: {host} {fp}")
             outbox._update_state(commits=1)
         except BaseException:
             _reset(repo)
             raise
-    for old in older:
-        data["confirmed"].pop(old, None)
-        data["revoked"][old] = host
     data["confirmed"][fp] = host
     _save_trust(data)
     return fp
@@ -198,6 +218,7 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool
         _reset(repo)
         raise
     data = load_trust()
+    data["revoked"].update(state.revoked)                      # what this machine followed stays, whoever revoked it
     for fp in keys:
         data["confirmed"].pop(fp, None)
         data["revoked"][fp] = host
