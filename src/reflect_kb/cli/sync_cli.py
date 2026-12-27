@@ -215,6 +215,7 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
                 "held_list": "the held-back list is unreadable, nothing was published",
                 "untrusted_tip": _untrusted_tip_text(result),
                 "unsigned_tip": "the commit to publish is not signed by this machine's key, so it was not pushed to main",
+                "too_big": "what the hub has is bigger than a pull may be: nothing was taken, run it again after the hub is looked at",
                 "push_refused": "a secret was found in a file about to be pushed: nothing was pushed and the file was removed; sync again"}.get(
                     result.reason, result.reason)
         click.echo(f"sync stopped: {said}", err=True)
