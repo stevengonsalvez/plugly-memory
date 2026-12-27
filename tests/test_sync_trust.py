@@ -854,7 +854,7 @@ def test_a_machine_dropped_by_a_revoke_does_not_close_main_for_the_others(fleet,
     cid, bid = machine(fleet, "c")[0], machine(fleet, "b")[0]
     assert hosts(fleet, "a")[cid]["state"] == "trusted"
     assert fleet.sync("a", "revoke", bid, "--anyway").exit_code == 0
-    plain_git(fleet.outbox_dir("a"), "push", "-q", str(fleet.hub), "HEAD:refs/heads/main")   # a's only confirmer is revoked: it cannot publish itself
+    assert fleet.now("a").exit_code == 0                                       # a revoked b itself: it stays part of main
     fleet.add("c", "From c")
     tip = hub_tip(fleet)
     result = fleet.now("c")                                                    # c follows a's revoke: b's confirmation of c is gone
@@ -1115,14 +1115,27 @@ def test_a_machine_comes_back_with_a_new_id_and_key_on_a_new_branch(fleet, monke
     assert fleet.now("c").exit_code == 0 and has_note(fleet, "c", "Not shared yet") # c follows without typing it
 
 
-def test_rekey_stops_when_the_trust_list_is_missing(fleet, monkeypatch):
-    make(fleet, "a")
+def test_a_lost_trust_list_means_the_machine_starts_again_as_a_new_one_through_rekey(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
     monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
-    fleet.use("a")
-    before = outbox.host_id()
-    os.unlink(outbox.sync_dir() / "trust.json")
+    fleet.use("b")
+    old_id = outbox.host_id()
+    path = outbox.sync_dir() / "trust.json"
+    os.unlink(path)                                                              # the test's own scratch file
+    assert fleet.sync("b", "init", "--local", str(fleet.outbox_dir("b"))).exit_code == 2     # init does not start a list again
+    assert not path.exists()
+    assert fleet.now("b").exit_code == 2                                         # and the sync stays stopped
+    fleet.use("b")
     done = CliRunner().invoke(cli, ["sync", "rekey"])
-    assert done.exit_code == 2 and "trust list" in done.output and outbox.host_id() == before
+    assert done.exit_code == 0, done.output
+    assert outbox.host_id() != old_id
+    assert json.loads(path.read_text()) == {"confirmed": {}, "revoked": {}, "accepted": ""}   # nothing is trusted until typed
+    assert has_note(fleet, "b", "From a")                                        # notes stay
+    parent = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD^").strip()
+    assert parent == plain_git(fleet.outbox_dir("b"), "rev-list", "--max-parents=0", "HEAD").split()[0]   # from the shared root
 
 
 def test_a_machine_confirmed_only_by_a_machine_that_is_no_longer_trusted_is_not_part_of_main(fleet, monkeypatch):
@@ -1288,7 +1301,7 @@ def test_a_batch_read_that_fails_partway_stops_the_sync_and_nothing_untrusted_ge
     assert not has_note(fleet, "b", "Two")
 
 
-def test_a_lost_trust_list_made_again_by_sync_init_still_refuses_a_fork(fleet):
+def test_an_empty_accepted_mark_skips_no_check(fleet):
     make(fleet, "a", "b", "c")
     fleet.add("a", "From a")
     for n in "abcab":
@@ -1296,16 +1309,71 @@ def test_a_lost_trust_list_made_again_by_sync_init_still_refuses_a_fork(fleet):
     old = hub_tip(fleet)
     cid, _ = machine(fleet, "c")
     assert fleet.sync("a", "revoke", cid).exit_code == 0
-    assert fleet.now("a").exit_code == 0                                         # main now holds the Sync-Revoke
-    path = fleet.state("a") / "sync" / "trust.json"
-    os.unlink(path)                                                              # the test's own scratch file
-    assert fleet.now("a").exit_code == 2                                         # stopped while it is gone
-    again = fleet.sync("a", "init", "--local", str(fleet.outbox_dir("a")))
-    mark = json.loads(path.read_text())["accepted"]
-    assert again.exit_code == 0 and mark and plain_git(fleet.hub, "merge-base", "--is-ancestor", mark, "main", check=False) == ""   # read from the history
+    assert fleet.now("a").exit_code == 0
+    fleet.use("a")
+    path = outbox.sync_dir() / "trust.json"
+    data = json.loads(path.read_text())
+    data["accepted"] = ""                                                        # a mark that says "nothing accepted"
+    path.write_text(json.dumps(data))
     tree = plain_git(fleet.hub, "rev-parse", old + "^{tree}").strip()
     forked = plain_git(fleet.hub, *signing(fleet, "c"), "commit-tree", "-S", tree, "-p", old, "-m", "c forks main").strip()
-    plain_git(fleet.hub, "update-ref", "refs/heads/main", forked)                # c still has write access: a forced push
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", forked)
     assert fleet.now("b").exit_code == 0                                         # b is behind and publishes on top of the fork
     result = fleet.now("a")
-    assert result.exit_code == 1 and ("did not move forward" in result.output or "key revoked here" in result.output)   # refused
+    assert result.exit_code == 1 and "key revoked here" in result.output         # the revoked-key check runs without a mark too
+
+
+def test_a_revoke_that_was_followed_stays_out_after_the_list_is_lost_and_the_machine_starts_again(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abca":
+        assert fleet.now(n).exit_code == 0
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0         # c follows a's revoke of b
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("c")
+    os.unlink(outbox.sync_dir() / "trust.json")                                  # c loses its list ...
+    assert CliRunner().invoke(cli, ["sync", "rekey"]).exit_code == 0             # ... and starts again as a new machine
+    assert fleet.now("c").exit_code == 1                                         # it trusts nobody: a is a stranger now
+    assert trust(fleet, monkeypatch, "c", "a").exit_code == 0                    # the owner types a's fingerprint again
+    assert fleet.now("c").exit_code == 0
+    fleet.add("b", "From b after the revoke")
+    assert fleet.now("b").exit_code == 0                                         # b still has access and writes main
+    result = fleet.now("c")
+    assert result.exit_code == 1 and not has_note(fleet, "c", "From b after the revoke")   # a's revoke is read from the history
+
+
+
+
+def test_a_batch_that_answers_missing_for_every_commit_stops_the_sync(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "One")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    fleet.add("a", "Two")
+    assert fleet.now("a").exit_code == 0
+    real = outbox.git
+
+    def says_missing(repo, *args, **kw):
+        if args[:2] == ("cat-file", "--batch"):
+            asked = kw["input"].decode().split()
+            return subprocess.CompletedProcess(args, 0, "".join(f"{s} missing\n" for s in asked).encode(), "")
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "git", says_missing)
+        result = fleet.now("b")
+    assert result.exit_code == 2 and "could not be read" in result.output and not has_note(fleet, "b", "Two")
+
+
+def test_a_machine_that_revoked_its_only_confirmer_stays_part_of_main(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    fleet.add("a", "After the revoke")
+    assert fleet.now("a").exit_code == 0
+    assert "After the revoke" in "".join(plain_git(fleet.hub, "show", f"main:{p}") for p in fleet.hub_files() if p.endswith(".md"))

@@ -376,7 +376,11 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
     from reflect_kb import outbox_hosts, outbox_trust
 
     with _locked(repo if (repo / ".git").is_dir() else None):
-        outbox_trust.ensure_key(host)                  # before the first commit that is signed
+        made = outbox_trust.ensure_key(host)           # before the first commit that is signed
+        if not outbox_trust._trust_path().exists():
+            if not made:
+                raise OutboxError("the trust list is missing: this machine starts again as a new one, run reflect sync rekey")
+            outbox_trust.start_trust_list()
         if not (repo / ".git").is_dir():
             git(repo, "init", "-q", f"--initial-branch={BRANCH_PREFIX}{host}", "--template=")
             git(repo, "config", "reflect.outbox", "true")
@@ -394,7 +398,6 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
         from reflect_kb import outbox_merge
 
         outbox_hosts.commit_host_file(repo)            # this machine's id and public key (idempotent)
-        outbox_trust.ensure_trust_list(repo)           # a lost one is made again, with the accepted mark read from the history
         outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
         config = _read_json(sync_dir() / "config.json", {})        # keep what other commands recorded (the hub)
         config.update({"outbox": str(repo), "kb": str(kb_real)})

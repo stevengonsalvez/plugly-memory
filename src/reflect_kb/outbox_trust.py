@@ -100,13 +100,14 @@ def _ssh_keygen(*args: str) -> subprocess.CompletedProcess[str]:
         raise OutboxError("ssh-keygen could not run") from exc
 
 
-def ensure_key(host: str) -> None:
-    """Make this machine's signing key (ed25519, no passphrase, 0600 in a 0700 folder) once."""
+def ensure_key(host: str) -> bool:
+    """Make this machine's signing key (ed25519, no passphrase, 0600 in a 0700 folder) once. True when it was made now."""
     if not git_can_sign():
         raise OutboxError("signing needs git 2.34 or newer (it signs and checks commits with an ssh key)")
     folder = outbox._private_dir(_folder())
     key, pub = folder / "key", folder / "key.pub"
-    if not key.exists() and _ssh_keygen("-q", "-t", "ed25519", "-N", "", "-C", f"reflect-sync-{host}", "-f", str(key)).returncode:
+    made = not key.exists()
+    if made and _ssh_keygen("-q", "-t", "ed25519", "-N", "", "-C", f"reflect-sync-{host}", "-f", str(key)).returncode:
         raise OutboxError("ssh-keygen could not make the signing key")
     key.chmod(0o600)
     if not pub.is_file():
@@ -117,19 +118,12 @@ def ensure_key(host: str) -> None:
     own_fingerprint()
     if not (folder / "allowed-signers").exists():             # git needs the file; it stays empty (trust is decided here)
         (folder / "allowed-signers").write_text("", encoding="utf-8")
+    return made
 
 
-def ensure_trust_list(repo: Path) -> None:
-    """Make this machine's trust list when it has none (sync init). For an outbox that already has history the last
-    accepted main is read from it: the newest commit of the hub's main that HEAD contains, never "never accepted".
-    The revokes and confirmations in the history are read as always; only the pinned keys are forgotten."""
-    if _trust_path().exists():
-        return
-    accepted = ""
-    if _exists(repo, "refs/sync/main"):
-        base = git(repo, "merge-base", "HEAD", "refs/sync/main", check=False).stdout.strip()
-        accepted = base if _SHA.fullmatch(base) else ""
-    _save_trust({"confirmed": {}, "revoked": {}, "accepted": accepted})
+def start_trust_list() -> None:
+    """A new, empty trust list: nothing is trusted until the owner types a fingerprint, and no main was accepted yet."""
+    _save_trust({"confirmed": {}, "revoked": {}, "accepted": ""})
 
 
 def public_key() -> str:
@@ -262,7 +256,10 @@ def _embedded_keys(repo: Path, shas: list[str]) -> dict[str, str]:
     """sha -> fingerprint of the key a commit's ssh signature NAMES, read from the signature text with one git process
     and not verified. For a range that a verified tip vouches for, and for labels."""
     keys: dict[str, str] = {}
-    for sha, body in outbox.cat_blobs(repo, shas).items():
+    blobs = outbox.cat_blobs(repo, shas)
+    if any(s not in blobs for s in shas):
+        raise OutboxError("a commit to check could not be read: nothing was checked")
+    for sha, body in blobs.items():
         head = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").split("\n")
         armor, inside = [], False
         for line in head:
@@ -393,14 +390,14 @@ def judge_tip(repo: Path, ref: str) -> Tip:
     host = state.ok.get(fp or "") or state.revoked.get(fp or "") or next((h for (h, f) in _seen_hosts(repo) if f == fp), None)
     if fp is None or fp not in state.ok:
         return Tip(False, tip, fp, host, reason="untrusted")
-    if accepted is not None:
-        if not _exists(repo, accepted) or not _is_ancestor(repo, accepted, tip):
-            return Tip(False, tip, fp, host, reason="rewrite")          # main did not move forward from what we accepted
-        named = _embedded_keys(repo, _rev_list(repo, [tip, f"^{accepted}"]))
-        # a commit naming a revoked key is fine only at or below a trusted commit that revokes that key
-        if any(key in state.revoked and not any(_is_ancestor(repo, sha, r) for r in state.revoked_at.get(key, []))
-               for sha, key in named.items()):
-            return Tip(False, tip, fp, host, reason="revoked_signer")
+    if accepted is not None and (not _exists(repo, accepted) or not _is_ancestor(repo, accepted, tip)):
+        return Tip(False, tip, fp, host, reason="rewrite")          # main did not move forward from what we accepted
+    # the new commits (all of them when nothing was accepted yet): one naming a revoked key is fine only at or below a
+    # trusted commit that revokes that key
+    named = _embedded_keys(repo, _rev_list(repo, [tip, *([f"^{accepted}"] if accepted else [])]))
+    if any(key in state.revoked and not any(_is_ancestor(repo, sha, r) for r in state.revoked_at.get(key, []))
+           for sha, key in named.items()):
+        return Tip(False, tip, fp, host, reason="revoked_signer")
     return Tip(True, tip, fp, host, member=_own_key_in(repo, ref, state))
 
 
@@ -410,12 +407,14 @@ def own_commit_signed(repo: Path, sha: str) -> bool:
 
 
 def _own_key_in(repo: Path, ref: str, state: TrustState) -> bool:
-    """Is this machine part of main? A machine it trusts now has confirmed its key; or main holds no confirmation of it
-    at all and it signed a commit there (the first machine)."""
+    """Is this machine part of main? A machine it trusts now has confirmed its key (one this machine revoked itself still
+    counts: a lone machine may revoke its partner); or main holds no confirmation of it at all and it signed a commit
+    there (the first machine). A machine dropped by someone else's revoke is not."""
     me = own_fingerprint()
     mine = [signer for signer, _h, fp, _s in _trailers(repo, [ref])[0] if fp == me]
     if mine:
-        return any(signer in state.ok and signer != me for signer in mine)
+        by_me = {fp for signer, _h, fp, _s in _trailers(repo, ["HEAD", ref])[1] if signer == me}
+        return any((signer in state.ok and signer != me) or signer in by_me for signer in mine)
     candidates = _rev_list(repo, [ref], "-n", "50", f"--author=host-{outbox.host_id()}@reflect-sync.invalid", "--fixed-strings")
     return any(sig == me for sig in _signers(repo, candidates).values())
 

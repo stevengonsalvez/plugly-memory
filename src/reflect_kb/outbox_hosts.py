@@ -16,7 +16,7 @@ from reflect_kb import outbound, outbox
 from reflect_kb.outbox import OutboxError, git
 from reflect_kb.outbox_trust import (
     CONFIRM_KEY, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, _folder, _is_ancestor,
-    _save_trust, _seen_hosts, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint,
+    _save_trust, _seen_hosts, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
     parse_host_file, public_key, trust_state,
 )
 
@@ -25,11 +25,13 @@ def rekey(repo: Path) -> tuple[str, str, str]:
     """A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key. Its tree
     is this machine's current tree (notes not yet shared stay) and its parent is the last accepted main (the shared
     root when there is none), so no commit of the old key is below it. The old id and branch stay as they are: the owner
-    trusts the new id and revokes the old one. Stops when the trust list is missing. Caller holds the outbox lock.
+    trusts the new id and revokes the old one. A lost trust list is the same: it starts again with an empty list. Caller holds the outbox lock.
     Returns (old id, new id, new fingerprint)."""
-    load_trust()
+    try:
+        accepted, lost = accepted_main(), False
+    except OutboxError:                                        # a lost trust list: this machine starts again as a new one
+        accepted, lost = None, True
     old_id, old_fp = outbox.host_id(), own_fingerprint()
-    accepted = accepted_main()
     parent = accepted if accepted and _exists(repo, accepted) else git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
     folder = _folder()
     aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old_fp[len("SHA256:"):])[:12])
@@ -39,6 +41,8 @@ def rekey(repo: Path) -> tuple[str, str, str]:
     (outbox.sync_dir() / "host-id").replace(outbox.sync_dir() / f"host-id.{old_id}")
     new_id = outbox.host_id()                                  # made on first use
     ensure_key(new_id)
+    if lost:
+        start_trust_list()                                     # empty: nothing is trusted until the owner types a fingerprint
     rel = f"{HOSTS_DIR}/{new_id}.yaml"
     scratch = outbox.sync_dir() / "rekey.index"
     env = {"GIT_INDEX_FILE": str(scratch)}
