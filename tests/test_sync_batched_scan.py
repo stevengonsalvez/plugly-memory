@@ -1,0 +1,146 @@
+"""#102: the scanner runs once for many notes, with the same verdicts as one run each. Nothing is remembered between batches and no
+check is skipped: whatever the batch run cannot answer is scanned alone, as before."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_sync_now import fleet, md, plain_git, signing  # noqa: F401  (fleet is a fixture)
+from test_sync_reclaim import settled, write_main
+
+from reflect_kb import outbound
+
+GITLEAKS = shutil.which("gitleaks") or str(Path("~/.local/bin/gitleaks").expanduser())
+pytestmark = pytest.mark.skipif(not os.path.exists(GITLEAKS) or sys.platform == "win32", reason="needs gitleaks")
+
+AWS = "aws_access_key_id = AKIA" + "Q3EGR7TZXW5LMNPB"
+GH = "token = ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8"
+KEY = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7bq3Zk9mJ1xV2c5\n-----END RSA PRIVATE KEY-----"
+
+
+@pytest.fixture(autouse=True)
+def with_gitleaks(monkeypatch):
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(Path(GITLEAKS).parent))
+
+
+def note(i: int, extra: str = "", project: str = "p1") -> str:
+    return f"---\nuid: U{i:07d}\ntitle: Note {i}\ncategory: patterns\nkey_insight: k\nproject: {project}\n---\n\nbody {i} " + "word " * 80 + f"\n{extra}\n"
+
+
+def mixed_set(root: Path) -> list[Path]:
+    """clean, a secret, a private span, an excluded project, too big, no frontmatter, a secret only in the body, a NUL byte."""
+    docs = root / "documents"
+    docs.mkdir(parents=True)
+    files = {
+        "clean-1": note(1), "clean-2": note(2), "secret-aws": note(3, AWS), "secret-gh": note(4, GH), "secret-key": note(5, KEY),
+        "private": note(6, "<private>hidden " + AWS + "</private>"), "excluded": note(7, project="secretproj"),
+        "too-big": note(8, "x" * (outbound.MAX_NOTE_BYTES + 10)), "plain": "no frontmatter at all\n", "nul": note(9, "a\x00b"),
+        "clean-3": note(10, "café ☃"),
+    }
+    out = []
+    for name, text in files.items():
+        path = docs / f"{name}.md"
+        path.write_text(text)
+        out.append(path)
+    return out
+
+
+def test_the_batch_run_gives_the_verdict_of_a_single_run_for_every_text():
+    texts = [note(i) for i in range(30)] + [note(100 + i, s) for i, s in enumerate((AWS, GH, KEY))] + ["", note(7, "a\x00b"), note(1), note(120, AWS + "\x00 tail"), "\x00" + note(121, GH)]
+    single = {t: outbound.gitleaks_scan(t) for t in dict.fromkeys(texts)}
+    assert outbound.gitleaks_scan_many(texts) == single
+    assert single[texts[30]] is not None and single[texts[31]] is not None       # the secrets are really found
+
+
+def test_a_mixed_set_has_the_same_decisions_batched_and_single(tmp_path):
+    files = mixed_set(tmp_path)
+    policy = outbound.Policy(frozenset({"secretproj"}), False)
+    single = {p.name: outbound.gate(p, tmp_path, policy=policy) for p in files}
+    scan = outbound.primed_scan(None, lambda collect: [outbound.gate(p, tmp_path, policy=policy, scan=collect) for p in files])
+    assert isinstance(scan, outbound.BatchScan)
+    batched = {p.name: outbound.gate(p, tmp_path, policy=policy, scan=scan) for p in files}
+    for name in single:
+        assert (batched[name].allowed, batched[name].reasons, batched[name].text) == (single[name].allowed, single[name].reasons, single[name].text), name
+    assert single["clean-1.md"].allowed and single["clean-2.md"].allowed and single["clean-3.md"].allowed
+    assert not single["secret-aws.md"].allowed and not single["secret-key.md"].allowed and not single["excluded.md"].allowed
+
+
+def test_many_notes_cost_few_scanner_runs(tmp_path, monkeypatch):
+    docs = tmp_path / "documents"
+    docs.mkdir()
+    files = []
+    for i in range(60):
+        p = docs / f"n-{i}.md"
+        p.write_text(note(i))
+        files.append(p)
+    runs = []
+    real = subprocess.run
+    monkeypatch.setattr(outbound.subprocess, "run", lambda cmd, *a, **k: (runs.append(cmd[1]), real(cmd, *a, **k))[1])
+    policy = outbound.Policy(frozenset(), False)
+    scan = outbound.primed_scan(None, lambda collect: [outbound.gate(p, tmp_path, policy=policy, scan=collect) for p in files])
+    decisions = [outbound.gate(p, tmp_path, policy=policy, scan=scan) for p in files]
+    assert all(d.allowed for d in decisions)
+    assert runs.count("dir") == 1 and runs.count("stdin") == 0, runs
+
+
+def test_a_batch_run_that_fails_is_scanned_alone_and_nothing_is_cleared(monkeypatch):
+    texts = [note(1), note(2, AWS), note(3, GH)]
+    monkeypatch.setattr(outbound, "_scan_folder", lambda *a, **k: None)
+    got = outbound.gitleaks_scan_many(texts)
+    assert got == {t: outbound.gitleaks_scan(t) for t in texts}
+    assert got[texts[1]] is not None and got[texts[2]] is not None
+
+
+def test_a_finding_that_cannot_be_placed_sends_every_text_to_a_run_of_its_own(monkeypatch, tmp_path):
+    texts = [note(1), note(2, AWS), note(3, GH)]
+    real = subprocess.run
+
+    def odd(cmd, *a, **k):
+        done = real(cmd, *a, **k)
+        if "dir" in cmd and done.returncode == 1:
+            report = Path(cmd[cmd.index("--report-path") + 1])
+            report.write_text('[{"File": "' + str(Path(cmd[2]) / "t000001.txt") + '"}, {"File": "somewhere/else.txt"}]')
+        return done
+
+    monkeypatch.setattr(outbound.subprocess, "run", odd)
+    got = outbound.gitleaks_scan_many(texts)
+    assert got[texts[0]] is None and got[texts[1]] is not None and got[texts[2]] is not None     # the one that was not placed is not cleared
+
+
+def test_nothing_is_remembered_between_two_batches(monkeypatch):
+    calls = []
+    real = outbound.gitleaks_scan_many
+    monkeypatch.setattr(outbound, "gitleaks_scan_many", lambda texts: (calls.append(1), real(texts))[1])
+    for _ in range(2):
+        scan = outbound.primed_scan(None, lambda collect: collect(note(1)))
+        assert scan(note(1)) is None
+    assert len(calls) == 2
+    scan = outbound.primed_scan(None, lambda collect: collect(note(1)))
+    assert scan(note(2, AWS)) is not None                                          # a text that was not in the batch is scanned alone
+
+
+def test_a_scanner_given_by_the_caller_is_used_as_before():
+    given = lambda text: "secret:fake" if "x" in text else None  # noqa: E731
+    assert outbound.primed_scan(given, lambda collect: collect("x")) is given
+
+
+def test_a_sync_takes_the_clean_notes_of_another_machine_and_drops_the_secret_one_with_one_scanner_run(fleet, monkeypatch):
+    settled(fleet, "ab")
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(Path(GITLEAKS).parent))
+    write_main(fleet, "a", rel="documents/clean-new.md", text=note(500))
+    write_main(fleet, "a", rel="documents/leak-new.md", text=note(501, AWS))
+    runs = []
+    real = subprocess.run
+    monkeypatch.setattr(outbound.subprocess, "run", lambda cmd, *a, **k: (runs.append(cmd[1]) if len(cmd) > 1 and "gitleaks" in str(cmd[0]) else None, real(cmd, *a, **k))[1])
+    done = fleet.now("b")
+    assert done.exit_code == 0, done.output
+    repo = fleet.outbox_dir("b")
+    assert "documents/clean-new.md" in plain_git(repo, "ls-tree", "-r", "--name-only", "HEAD")
+    assert "documents/leak-new.md" not in plain_git(repo, "ls-tree", "-r", "--name-only", "HEAD")
+    assert "AKIA" not in plain_git(repo, "grep", "-l", "AKIA", "HEAD", check=False)
+    assert runs.count("dir") >= 1 and runs.count("stdin") <= 2, runs

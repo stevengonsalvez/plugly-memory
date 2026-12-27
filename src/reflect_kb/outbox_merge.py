@@ -370,6 +370,9 @@ def _gate_merged_tree(
         return {p for _, _, p in changes if outbound.classify(p) == "note"}
 
     in_index = set(git(repo, "ls-files", "-z").stdout.split("\0")) - {""}
+    scan = outbound.primed_scan(scan, lambda collect: [        # one scanner run for the notes of this merge, not one each
+        _why_not(repo, status, mode, path, policy, collect) for status, mode, path in changes
+        if status != "D" and not _unsafe_name(path) and not outbox_trust.is_host_path(path) and not _is_record(path)])
     records = []
     for status, mode, path in changes:
         if (outbound.classify(path) == "sidecar" and status != "D" and not _unsafe_name(path)

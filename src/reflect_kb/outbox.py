@@ -753,6 +753,14 @@ def _reconcile(repo: Path, kb: Path, policy: Any, scan: Any) -> dict[str, Any]:
     notes, unreadable = _walk_notes(kb)
     committed = failed = held_notes = removed = 0
     held: Counter[str] = Counter()
+
+    def gate_all(collect: Any) -> None:
+        for n in notes:
+            d_note = outbound.gate(n, kb, policy=policy, scan=collect)
+            if _sidecar_of(n).is_file():
+                outbound.gate(_sidecar_of(n), kb, policy=policy, scan=collect, _notes={n: d_note})
+
+    scan = outbound.primed_scan(scan, gate_all)     # one scanner run for many notes; a note that changed meanwhile is scanned alone
     for note in notes:
         outcome = _attempt(repo, kb, note, policy, scan)
         if outcome is None:

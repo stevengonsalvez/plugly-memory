@@ -29,6 +29,7 @@ import datetime
 import errno
 import hashlib
 import importlib
+import json
 import os
 import re
 import shutil
@@ -336,6 +337,104 @@ def gitleaks_scan(text: str) -> str | None:
     if done.returncode == 0:
         return None
     return "secret:gitleaks" if done.returncode == 1 else "scan_error:gitleaks"
+
+
+GITLEAKS_BATCH_FILES = 400                   # texts per scanner run (one process for this many)
+GITLEAKS_BATCH_BYTES = 16 * 1024 * 1024
+
+
+def gitleaks_scan_many(texts: Iterable[str]) -> dict[str, str | None]:
+    """text -> the same verdict gitleaks_scan gives it, for many texts with few scanner runs: each text is a file of its own in a
+    private empty folder (neutral names, no config), the scanner runs over the folder once, and each finding is read back to the
+    file it names. Nothing is remembered after the call. A text the folder mode may not read the same way (a NUL byte), a run
+    that did not give a clean 0 or 1, or a report that cannot be read, is scanned alone, as before, so no text is ever
+    cleared that the single run would not clear."""
+    unique = list(dict.fromkeys(texts))
+    out: dict[str, str | None] = {}
+    binary = shutil.which("gitleaks")
+    if binary is None:
+        return {t: gitleaks_scan(t) for t in unique}
+    alone = [t for t in unique if "\x00" in t or not t]
+    group: list[str] = []
+    size = 0
+    batches: list[list[str]] = []
+    for text in (t for t in unique if t not in set(alone)):
+        group.append(text)
+        size += len(text)
+        if len(group) >= GITLEAKS_BATCH_FILES or size >= GITLEAKS_BATCH_BYTES:
+            batches.append(group)
+            group, size = [], 0
+    if group:
+        batches.append(group)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS")}
+    for batch in batches:
+        verdicts = _scan_folder(binary, env, batch)
+        if verdicts is None:
+            alone += batch
+        else:
+            out.update(verdicts)
+    for text in alone:
+        out[text] = gitleaks_scan(text)
+    return out
+
+
+def _scan_folder(binary: str, env: dict[str, str], batch: list[str]) -> dict[str, str | None] | None:
+    try:
+        with tempfile.TemporaryDirectory(prefix="reflect-outbound-") as tmp:
+            folder = Path(tmp) / "texts"
+            folder.mkdir()
+            for i, text in enumerate(batch):
+                (folder / f"t{i:06d}.txt").write_bytes(text.encode("utf-8"))
+            report = Path(tmp) / "report.json"
+            done = subprocess.run(
+                [binary, "dir", str(folder), "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error",
+                 "--report-format", "json", "--report-path", str(report)],
+                capture_output=True, timeout=GITLEAKS_TIMEOUT_S * max(1, len(batch) // 20 + 1), check=False, cwd=tmp, env=env)
+            if done.returncode not in (0, 1):
+                return None
+            found = json.loads(report.read_text(encoding="utf-8")) if done.returncode == 1 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    hit: set[int] = set()
+    for item in found:
+        name = Path(str(item.get("File", ""))).name if isinstance(item, dict) else ""
+        if not (name.startswith("t") and name.endswith(".txt") and name[1:-4].isdigit() and int(name[1:-4]) < len(batch)):
+            return None                                       # a finding that cannot be placed: scan every text alone
+        hit.add(int(name[1:-4]))
+    if done.returncode == 1 and not hit:
+        return None
+    return {text: ("secret:gitleaks" if i in hit else None) for i, text in enumerate(batch)}
+
+
+class BatchScan:
+    """A scanner for the texts of one batch: prime() scans them all at once, and a text that was primed gets its verdict from that run;
+    any other text is scanned alone. It lives as long as the batch: nothing is kept for a later one."""
+
+    def __init__(self) -> None:
+        self._verdicts: dict[str, str | None] = {}
+
+    def prime(self, texts: Iterable[str]) -> None:
+        self._verdicts = gitleaks_scan_many(texts)
+
+    def __call__(self, text: str) -> str | None:
+        return self._verdicts[text] if text in self._verdicts else gitleaks_scan(text)
+
+
+def primed_scan(scan: GitleaksScan | None, run: Callable[[GitleaksScan], object]) -> GitleaksScan | None:
+    """The scanner to use for a batch of gates. run(collector) must perform the same gates with the collector in place of the
+    scanner (its results are thrown away); the texts the gates would scan are then scanned together. A scanner given by the
+    caller (tests), or no gitleaks, leaves things as they were."""
+    if scan is not None or not gitleaks_available():
+        return scan
+    seen: list[str] = []
+
+    def collect(text: str) -> None:
+        seen.append(text)
+
+    run(collect)
+    batch = BatchScan()
+    batch.prime(seen)
+    return batch
 
 
 def secret_reasons(
