@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reflect_kb import outbound, outbox, outbox_merge, sync_merge
+from reflect_kb import outbound, outbox, outbox_merge, outbox_trust, sync_merge
 
 GIT = shutil.which("git")
 pytestmark = pytest.mark.skipif(GIT is None or sys.platform == "win32", reason="needs git and sh")
@@ -190,6 +190,9 @@ class Machines:
         monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
             [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).resolve().parents[1] / "plugin" / "scripts")]))
         self.tmp = tmp
+        monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp / "machines-state"))   # the merge commit is signed with this key
+        (tmp / "machines-state").mkdir()
+        outbox_trust.ensure_key("0" * 16)
         origin = tmp / "base"
         origin.mkdir()
         run(origin, "init", "-q", "-b", "main")

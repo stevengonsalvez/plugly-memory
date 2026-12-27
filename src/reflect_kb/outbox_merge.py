@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reflect_kb import outbound, sync_merge
+from reflect_kb import outbound, outbox_hosts, outbox_trust, sync_merge
 from reflect_kb.outbox import OutboxError, git, sync_dir
 
 DRIVER_MODULE = "reflect_kb.sync_merge"
@@ -75,6 +75,7 @@ def _attributes() -> str:
         f"documents/{side} merge=reflect-sidecar\n"
         f"documents/**/{side} merge=reflect-sidecar\n"
         f"{_CONFLICTS_DIR}/*.yaml merge=reflect-conflicts\n"
+        "hosts/*.yaml merge=reflect-sidecar\n"          # one side; merge_ref then decides whether to take it
         ".gitignore merge=reflect-sidecar\n"          # one side, and merge_ref then keeps this machine's anyway
     )
 
@@ -327,7 +328,8 @@ def _gate_merged_tree(
     the gate's size cap, or acts on a path the merge did not change. A conflict record follows its note
     (no note, no record), records only ever grow (a removal is never taken, a replacement is merged with the
     old record), and a record that cannot be kept takes its changed notes with it, so a losing edit is
-    never silently lost."""
+    never silently lost. Who wrote it is not asked here: the merge happens only when main's tip is signed by a key
+    this machine trusts (see outbox_trust)."""
     raw = git(repo, "diff", "--cached", "--raw", "-z", "--no-renames", old).stdout.split("\0")
     changes: list[tuple[str, str, str]] = []                  # (status, mode after, path)
     it = iter(filter(None, raw))
@@ -377,6 +379,9 @@ def _gate_merged_tree(
             continue
         if _unsafe_name(path):
             drop(path, "path")                                 # a control character can make two names look alike
+        elif outbox_trust.is_host_path(path):
+            if reason := outbox_hosts.host_reason(repo, status, mode, path):
+                drop(path, reason)
         elif _is_record(path):
             records.append((status, mode, path))
         elif reason := _why_not(repo, status, mode, path, policy, scan):

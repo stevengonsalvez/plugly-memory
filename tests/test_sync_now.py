@@ -15,7 +15,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from reflect_kb import outbox, outbox_merge, sync_merge
+from reflect_kb import outbox, outbox_merge, outbox_trust, sync_merge
 from reflect_kb.cli import learnings_cli
 from reflect_kb.cli.learnings_cli import cli
 
@@ -32,11 +32,20 @@ REFUSAL = "remote sync arrives in slice 4"
 def plain_git(repo: Path, *args: str, check: bool = True) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    key = Path(repo).parent / "state" / "sync" / "signing" / "key"           # a machine's outbox: commit as that machine
+    sign = ("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "-c", "commit.gpgsign=true") \
+        if "commit" in args and key.is_file() else ()
     done = subprocess.run([GIT, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
-                           "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, env=env, check=False)
+                           "-c", "commit.gpgsign=false", *sign, *args], capture_output=True, text=True, env=env, check=False)
     if check and done.returncode:
         raise AssertionError(f"git {args}: {done.stderr}")
     return done.stdout
+
+
+def signing(fleet, name: str) -> tuple[str, ...]:
+    """git settings that sign as machine name (for a commit made by hand in the hub)."""
+    key = fleet.state(name) / "sync" / "signing" / "key"
+    return ("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}")
 
 
 class Fleet:
@@ -64,6 +73,33 @@ class Fleet:
 
         monkeypatch.setattr(learnings_cli, "_get_graph_engine", lambda: Engine())
         self.names: list[str] = []
+        self.auto_trust = True                  # machines trust each other, so these tests are about merging (see test_sync_trust)
+
+    def trust_everyone(self, names: list[str] | None = None) -> None:
+        """The owner pinned every machine on every other and each machine confirmed the others in a signed commit, so
+        all of them may write main (test_sync_trust is about how that happens for real)."""
+        keys = {}
+        for n in names or self.names:
+            folder = self.state(n) / "sync"
+            if (folder / "signing" / "key.pub").is_file() and (folder / "host-id").is_file():
+                keys[n] = ((folder / "host-id").read_text().strip(),
+                           outbox_trust.fingerprint((folder / "signing" / "key.pub").read_text()))
+        for n in keys:
+            confirmed = {fp: hid for m, (hid, fp) in keys.items() if m != n}
+            path = self.state(n) / "sync" / "trust.json"
+            current = json.loads(path.read_text()) if path.exists() else {"accepted": ""}
+            path.write_text(json.dumps({"confirmed": confirmed, "revoked": {}, "accepted": current.get("accepted", "")}))
+            self.use(n)
+            repo = self.outbox_dir(n)
+            for m, (hid, fp) in keys.items():
+                if m == n or (outbox_trust.own_fingerprint(), hid, fp) in [t[:3] for t in outbox_trust._trailers(repo, ["HEAD"])[0]]:
+                    continue
+                rel = f"hosts/{hid}.yaml"
+                (repo / "hosts").mkdir(exist_ok=True)
+                (repo / rel).write_text((self.outbox_dir(m) / rel).read_text())
+                outbox._run_git(repo, ("add", "--", rel))
+                outbox._run_git(repo, ("commit", "-q", "--allow-empty", "-m", "sync: confirm a machine", "-m",
+                                       f"Sync-Confirm: {hid} {fp}"))
 
     # -- machines
     def root(self, name: str) -> Path:
@@ -97,6 +133,9 @@ class Fleet:
         self.mp.chdir(self.tmp)
 
     def sync(self, name: str, *args: str):
+        hub_arg = args[args.index("--hub") + 1] if "--hub" in args else "/"
+        if self.auto_trust and args[:1] == ("now",) and hub_arg.startswith(("/", "file:///")):
+            self.trust_everyone()
         self.use(name)
         result = CliRunner().invoke(cli, ["sync", *args])
         if result.exception and not isinstance(result.exception, SystemExit):
@@ -324,7 +363,7 @@ def test_a_main_that_moves_between_the_fetch_and_the_push_is_retried(fleet, monk
         if op == "push" and any(r.endswith(":refs/heads/main") for r in refspecs) and not moved:
             moved.append(1)
             tree = plain_git(fleet.hub, "rev-parse", "main^{tree}").strip()
-            new = plain_git(fleet.hub, "commit-tree", tree, "-p", "main", "-m", "someone else").strip()
+            new = plain_git(fleet.hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", "main", "-m", "someone else").strip()
             plain_git(fleet.hub, "update-ref", "refs/heads/main", new)
         return real(repo, op, hub, *refspecs, **kw)
 
@@ -351,7 +390,7 @@ def test_a_main_that_always_moves_ends_in_a_bounded_error(fleet, monkeypatch):
         if op == "push" and any(r.endswith(":refs/heads/main") for r in refspecs):
             pushes.append(1)
             tree = plain_git(fleet.hub, "rev-parse", "main^{tree}").strip()
-            new = plain_git(fleet.hub, "commit-tree", tree, "-p", "main", "-m", f"move {len(pushes)}").strip()
+            new = plain_git(fleet.hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", "main", "-m", f"move {len(pushes)}").strip()
             plain_git(fleet.hub, "update-ref", "refs/heads/main", new)
         return real(repo, op, hub, *refspecs, **kw)
 

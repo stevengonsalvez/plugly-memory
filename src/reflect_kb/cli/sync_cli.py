@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import click
 
-from reflect_kb import outbound, outbox, outbox_index, outbox_sync
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_index, outbox_sync, outbox_trust
 from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
@@ -120,6 +121,8 @@ def sync_init(local: str | None, kb: Path | None, commit_existing: bool):
         click.echo(f"{exc}", err=True)
         raise click.exceptions.Exit(2) from exc
     click.echo("outbox ready; host branch " + outbox.BRANCH_PREFIX + outbox.host_id())
+    click.echo(f"signing key: {outbox_trust.own_fingerprint()}")
+    click.echo(f"to pair another machine: run 'reflect sync trust {outbox.host_id()}' there and type this fingerprint")
     if not outbox.enabled():
         click.echo("sync.enabled is off: nothing is committed on write until a user-level reflect.toml sets it")
     if commit_existing:
@@ -208,9 +211,15 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
                f"retries: {result.retries}")
     if not result.ok:
         said = {"busy": "main kept moving (busy), try again",
-                "held_list": "the held-back list is unreadable, nothing was published"}.get(result.reason, result.reason)
+                "held_list": "the held-back list is unreadable, nothing was published",
+                "untrusted_tip": _untrusted_tip_text(result),
+                "unsigned_tip": "the commit to publish is not signed by this machine's key, so it was not pushed to main"}.get(
+                    result.reason, result.reason)
         click.echo(f"sync stopped: {said}", err=True)
         raise click.exceptions.Exit(1)
+    if result.unconfirmed:
+        click.echo("this machine's key is not part of main yet: only its branch was pushed. On a machine you trust run "
+                   f"'reflect sync trust {outbox.host_id()}' (type this machine's fingerprint), sync there, then sync here again")
     if reindex:
         try:
             done = outbox_index.update_index(_kb_root(kb))
@@ -254,6 +263,14 @@ def sync_status(as_json: bool):
         click.echo("policy: the stored policy is missing or damaged; commits are refused (run reflect sync policy --refresh)")
     elif report["policy"]["drift"]:
         click.echo("policy: the user sync config differs from the stored policy; run reflect sync policy --refresh")
+    if report["signing"]["fingerprint"]:
+        trust = report["trust"]
+        click.echo(f"signing key: {report['signing']['fingerprint']}; machines pinned here: {trust['trusted']}; "
+                   f"revoked: {trust['revoked']}")
+        if trust["damaged"]:
+            click.echo("trust: the trust list is missing or unreadable; no sync runs until it is restored")
+    elif report["initialised"]:
+        click.echo("signing: this outbox has no signing key; commits are refused (run reflect sync init)")
     if report["stale"]:
         click.echo(f"stale: {report['stale']} notes changed since they were last committed "
                    "(run sync init --commit-existing)")
@@ -267,6 +284,180 @@ def sync_status(as_json: bool):
                f"not taken here: {s['dropped']}; last sync: {s['last_sync'] or 'never'}; hub: {'set' if s['hub'] else 'none'}")
     if _project_sync_refused():
         raise click.exceptions.Exit(2)
+
+
+def _untrusted_tip_text(result) -> str:
+    if result.tip_reason == "rewrite":
+        return ("main did not move forward from the last main this machine accepted (it was rewritten or removed on the hub). "
+                "Nothing was taken or published. Remove the access of whoever did it; the command that puts a trusted tip "
+                "back on top comes in 4b")
+    if result.tip_reason == "revoked_signer":
+        return ("main's new commits include one signed by a key revoked here. Nothing was taken or published. "
+                "Remove that machine's access to the hub and put a trusted tip back (4b brings the command)")
+    if not result.tip_fingerprint:
+        return ("main's last commit has no valid ssh signature, so this machine does not trust it. Nothing was taken or "
+                "published. If this hub was made before signing, start with a new, empty hub folder; otherwise remove "
+                "the access of whoever wrote it")
+    who = (f"machine {result.tip_host}" if result.tip_host else f"an unknown key ({result.tip_fingerprint})")
+    return (f"main's last commit was written by {who}, which this machine does not trust. Nothing was taken or published. "
+            "If it is yours, run reflect sync trust <id>; if not, remove its access to the hub")
+
+
+def _interactive() -> bool:
+    """Is a person at a terminal? Confirming a machine cannot be done by a script or an agent's pipe."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _need_outbox() -> Path:
+    repo = outbox.outbox_repo()
+    if repo is None:
+        click.echo("run reflect sync init first", err=True)
+        raise click.exceptions.Exit(2)
+    return repo
+
+
+@sync_group.command("hosts")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
+def sync_hosts(as_json: bool):
+    """List the machines whose host files this machine has seen, and whether it trusts each key.
+
+    States: this machine; trusted (confirmed here, or by a trusted machine); pending (new, not confirmed);
+    changed (another key of that id is trusted: the new one is not); revoked. Local only.
+
+    Examples:
+        reflect sync hosts
+        reflect sync hosts --json
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    repo = _need_outbox()
+    try:
+        rows = outbox_hosts.host_rows(repo)
+    except outbox.OutboxError as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    if as_json:
+        click.echo(json.dumps({"this": outbox.host_id(), "hosts": rows}, indent=2, sort_keys=True))
+        return
+    for row in rows:
+        click.echo(f"{row['id']}  {row['state']:<12} {row['fingerprint']}" + ("  (retired)" if row["retired"] else ""))
+    if not rows:
+        click.echo("no host files yet")
+
+
+@sync_group.command("trust")
+@click.argument("host")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_trust(host: str, kb: Path | None):
+    """Pin another machine's signing key, by typing its fingerprint.
+
+    Run this yourself in a terminal: it will not take the fingerprint from a pipe or a script. Read the
+    fingerprint on the other machine (reflect sync status there), compare, then type it. After that this
+    machine merges main when that machine wrote its last commit, and a signed confirmation lets the machines
+    that trust this one follow (and lets that machine write main) after the next sync now.
+
+    Examples:
+        reflect sync trust 0123456789abcdef
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    if not _interactive():
+        click.echo("confirming a machine needs a terminal: run this yourself, it cannot be scripted", err=True)
+        raise click.exceptions.Exit(2)
+    repo = _need_outbox()
+    try:
+        rows = [r for r in outbox_hosts.host_rows(repo) if r["id"] == host]
+    except outbox.OutboxError as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    if not rows:
+        click.echo("no host file for that machine has arrived here: run reflect sync now first", err=True)
+        raise click.exceptions.Exit(2)
+    for row in rows:
+        click.echo(f"machine {host}: state {row['state']}; key {row['fingerprint']}")
+    typed = click.prompt("Type the fingerprint shown on that machine to confirm it", prompt_suffix=": ", err=True)
+    try:
+        outbox_sync.trust_machine(_kb_root(kb), host, typed)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"trusted {host}. Run reflect sync now to share the confirmation.")
+
+
+@sync_group.command("rekey")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_rekey(kb: Path | None):
+    """Give this machine a new id and a new key. This is how a revoked machine comes back.
+
+    A new key is a new machine: a new id, a new key and a new branch with one commit signed by the new key, whose tree
+    is this machine's current tree and whose parent is the last main this machine accepted. The old id and branch stay.
+    The owner trusts the new id on a machine that is trusted (reflect sync trust <new id>, typing the fingerprint
+    printed here) and revokes the old id there. Run it yourself in a terminal.
+
+    Examples:
+        reflect sync rekey
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    if not _interactive():
+        click.echo("changing this machine's key needs a terminal: run this yourself, it cannot be scripted", err=True)
+        raise click.exceptions.Exit(2)
+    _need_outbox()
+    try:
+        old_id, new_id, fingerprint = outbox_sync.rekey_machine(_kb_root(kb))
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"new machine id: {new_id}; new signing key: {fingerprint}")
+    click.echo(f"on a machine you trust run 'reflect sync trust {new_id}' (type this fingerprint) and 'reflect sync revoke {old_id}'; "
+               "until then this machine pushes only its own branch")
+
+
+@sync_group.command("revoke")
+@click.argument("host")
+@click.option("--drop-notes", "--drop", "drop_notes", is_flag=True,
+              help="Also remove the notes whose first adding commit that machine's key signed")
+@click.option("--anyway", is_flag=True,
+              help="Revoke even though machines trusted only through it would drop to pending")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_revoke(host: str, drop_notes: bool, anyway: bool, kb: Path | None):
+    """Stop trusting a machine's key.
+
+    A signed Sync-Revoke commit makes the machines that trust this one follow. Machines that are trusted only
+    through the revoked one drop to pending: the command lists them and stops unless they are pinned first
+    (reflect sync trust <id>) or --anyway is given. It does NOT stop that machine pushing: remove its key from the
+    remote (for a hub, take away its write access or its deploy key). With --drop-notes the notes whose first adding
+    commit its key signed are removed here and, with the next sync, everywhere. Notes stay without it.
+
+    Examples:
+        reflect sync revoke 0123456789abcdef
+        reflect sync revoke 0123456789abcdef --drop-notes
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    _need_outbox()
+    try:
+        done = outbox_sync.revoke_machine(_kb_root(kb), host, drop_notes=drop_notes, anyway=anyway)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"revoked {host} here: main is no longer merged when its key wrote the last commit")
+    if done.dependants:
+        click.echo("dropped to pending (trusted only through it): " + ", ".join(done.dependants))
+    if drop_notes:
+        click.echo(f"removed what it added: {done.dropped} paths; run reflect sync now --reindex to share the removal "
+                   "and bring the search index in line")
+        for host_id, count in sorted(done.kept.items()):
+            click.echo(f"kept: {count} note(s) edited since by machine {host_id}")
+    if done.closed_main:
+        click.echo("main's last commit was signed by that key and this machine had not accepted it yet: main stays closed to "
+                   "this machine, so the revoke does not spread (run reflect sync now before revoking next time). Reset main on the hub "
+                   "to a trusted commit by hand until 4b brings the command")
+    click.echo("This does not stop that machine pushing. Remove its key from the remote: for a hub, take away its "
+               "write access (its deploy key or its account). Until then it can still push.")
 
 
 @sync_group.command("commit", hidden=True)

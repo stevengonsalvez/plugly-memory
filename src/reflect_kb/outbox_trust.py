@@ -1,0 +1,461 @@
+"""Signing and trust (slice 4a): whose main a machine will merge.
+
+Every commit a machine makes in its outbox is signed with its own ssh key (made by sync init, private, never in the
+outbox). hosts/<id>.yaml names a machine's id and public key. Trust is about the last writer of main:
+
+1. A machine merges main only when its tip is signed with an ssh key it trusts (a signed tip fixes the whole tree and
+   history under it), main descends from the last main it accepted, and none of the commits new since then names a
+   key that was revoked before them. Otherwise it takes and publishes nothing, and says who wrote the tip.
+2. It writes main only when main does not exist and it never accepted one, or when it trusts the tip and its own key
+   is already part of main (it signed a commit there, or a trusted machine confirmed it).
+3. A key is trusted when it is this machine's own, when the owner pinned it (sync trust: the fingerprint is typed
+   in a terminal), or when a trusted machine signed "Sync-Confirm: <id> <fingerprint>" and a host file names that id
+   and key, the id is not this machine's and has no other trusted key. A "Sync-Revoke: <id> <fingerprint>" signed by
+   a trusted machine is followed by everyone (never for the follower's own key) and a revoked key stays revoked.
+
+Trust is read from the key fingerprint, never the author field. Only ssh signatures are read; gpg is never started.
+A git command that fails while checking stops the sync. No network path.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from reflect_kb import outbox
+from reflect_kb.outbox import OutboxError, git
+
+HOSTS_DIR = "hosts"
+CONFIRM_KEY, REVOKE_KEY = "Sync-Confirm", "Sync-Revoke"
+HOST_PATH = re.compile(r"hosts/([0-9a-f]{16})\.yaml")
+FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_TRAILER = re.compile(r"(Sync-Confirm|Sync-Revoke): ([0-9a-f]{16}) (SHA256:[A-Za-z0-9+/]{43})")
+MAX_HOST_FILE, MAX_HOST_FILES, MIN_GIT, _BATCH = 1024, 256, (2, 34), 100
+_ED25519 = struct.pack(">I", 11) + b"ssh-ed25519"
+HOST_REFS = "refs/sync/hosts"                                 # other machines' branches, fetched as data only
+
+
+class TrustError(OutboxError):
+    """A trust command was refused (an unknown machine, a fingerprint that does not match, this machine itself)."""
+
+
+# ---------------------------------------------------------------------------
+# This machine's key
+# ---------------------------------------------------------------------------
+
+
+def _folder() -> Path:
+    return outbox.sync_dir() / outbox.SIGNING_DIR
+
+
+def _fp_of_blob(blob: bytes) -> str:
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def fingerprint(public: str) -> str | None:
+    """SHA256 fingerprint of an ssh-ed25519 public key line (a comment is ignored), as ssh-keygen prints it."""
+    parts = public.split()
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        return None
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return None
+    return _fp_of_blob(blob) if len(blob) == len(_ED25519) + 4 + 32 and blob.startswith(_ED25519) else None
+
+
+def git_can_sign() -> bool:
+    """Is git new enough (2.34) to sign and check commits with an ssh key?"""
+    binary = shutil.which("git")
+    if binary is None:
+        return False
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.match(r"git version (\d+)\.(\d+)", out)
+    return found is not None and (int(found[1]), int(found[2])) >= MIN_GIT
+
+
+def _ssh_keygen(*args: str) -> subprocess.CompletedProcess[str]:
+    binary = shutil.which("ssh-keygen")
+    if binary is None:
+        raise OutboxError("ssh-keygen is not installed: it is needed to sign what this machine shares")
+    try:
+        return subprocess.run([binary, *args], capture_output=True, text=True, timeout=30, check=False,
+                              env=outbox._git_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OutboxError("ssh-keygen could not run") from exc
+
+
+def ensure_key(host: str) -> bool:
+    """Make this machine's signing key (ed25519, no passphrase, 0600 in a 0700 folder) once. True when it was made now."""
+    if not git_can_sign():
+        raise OutboxError("signing needs git 2.34 or newer (it signs and checks commits with an ssh key)")
+    folder = outbox._private_dir(_folder())
+    key, pub = folder / "key", folder / "key.pub"
+    made = not key.exists()
+    if made and _ssh_keygen("-q", "-t", "ed25519", "-N", "", "-C", f"reflect-sync-{host}", "-f", str(key)).returncode:
+        raise OutboxError("ssh-keygen could not make the signing key")
+    key.chmod(0o600)
+    if not pub.is_file():
+        done = _ssh_keygen("-y", "-f", str(key))
+        if done.returncode:
+            raise OutboxError("the signing key is damaged")
+        pub.write_text(done.stdout, encoding="utf-8")
+    own_fingerprint()
+    if not (folder / "allowed-signers").exists():             # git needs the file; it stays empty (trust is decided here)
+        (folder / "allowed-signers").write_text("", encoding="utf-8")
+    return made
+
+
+def start_trust_list() -> None:
+    """A new, empty trust list: nothing is trusted until the owner types a fingerprint, and no main was accepted yet."""
+    _save_trust({"confirmed": {}, "revoked": {}, "accepted": ""})
+
+
+def public_key() -> str:
+    try:
+        return " ".join((_folder() / "key.pub").read_text(encoding="utf-8").split()[:2])
+    except OSError as exc:
+        raise OutboxError("this machine has no signing key: run reflect sync init") from exc
+
+
+def own_fingerprint() -> str:
+    fp = fingerprint(public_key())
+    if fp is None:
+        raise OutboxError("the signing key is damaged")
+    return fp
+
+
+# ---------------------------------------------------------------------------
+# Host files
+# ---------------------------------------------------------------------------
+
+
+def is_host_path(path: str) -> bool:
+    return HOST_PATH.fullmatch(path) is not None
+
+
+def parse_host_file(rel: str, text: str) -> dict[str, str] | None:
+    """{id, key, fingerprint, status} of a well-formed host file, else None. The id must be the file's name."""
+    found = HOST_PATH.fullmatch(rel)
+    if found is None or len(text.encode("utf-8", "replace")) > MAX_HOST_FILE:
+        return None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(data, dict) or set(data) - {"id", "key", "status"} or data.get("id") != found[1]:
+        return None
+    key, status = data.get("key"), data.get("status", "active")
+    if not isinstance(key, str) or len(key.split()) != 2 or (fp := fingerprint(key)) is None or status not in ("active", "retired"):
+        return None
+    return {"id": found[1], "key": " ".join(key.split()), "fingerprint": fp, "status": status}
+
+
+# ---------------------------------------------------------------------------
+# The trust list: pinned keys, revoked keys and the last accepted main, in one file (missing means damaged)
+# ---------------------------------------------------------------------------
+
+
+def _trust_path() -> Path:
+    return outbox.sync_dir() / "trust.json"
+
+
+def load_trust() -> dict:
+    """{"confirmed": {fp: id}, "revoked": {fp: id}, "accepted": sha or ""}. A list that is missing or unreadable stops
+    the sync: reading it as empty would trust a revoked machine again and forget the last accepted main."""
+    try:
+        data = json.loads(_trust_path().read_text(encoding="utf-8"))
+        for name in ("confirmed", "revoked"):
+            if not isinstance(data[name], dict) or not all(
+                    FP_RE.fullmatch(k) and isinstance(v, str) and outbox.HOST_ID_RE.fullmatch(v) for k, v in data[name].items()):
+                raise ValueError(name)
+        if data["accepted"] != "" and not (isinstance(data["accepted"], str) and _SHA.fullmatch(data["accepted"])):
+            raise ValueError("accepted")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise OutboxError("the trust list is missing or unreadable: no sync runs until it is restored "
+                          "(reflect sync init makes a new one from the history; pinned keys must be typed again)") from exc
+    return data
+
+
+def _save_trust(data: dict) -> None:
+    outbox._write_state(_trust_path(), json.dumps(data, sort_keys=True))
+
+
+def accepted_main() -> str | None:
+    return load_trust()["accepted"] or None
+
+
+def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
+    return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def advance_accepted(repo: Path, sha: str) -> None:
+    """Remember sha as the last accepted main, but only forward: an older main put back on the hub never moves it back."""
+    data = load_trust()
+    current = data["accepted"]
+    if _SHA.fullmatch(sha) and not (current and current != sha and _exists(repo, current) and _is_ancestor(repo, sha, current)):
+        _save_trust({**data, "accepted": sha, "revoked": {**data["revoked"], **trust_state(repo).revoked}})   # keep what was followed
+
+
+# ---------------------------------------------------------------------------
+# Reading the history (local git only; a git failure raises)
+# ---------------------------------------------------------------------------
+
+
+def _verify_args() -> tuple[str, ...]:
+    never = shutil.which("false") or "/bin/false"              # a pgp or x509 signature must never start gpg or gpgsm
+    return ("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={_folder() / 'allowed-signers'}",
+            "-c", f"gpg.program={never}", "-c", f"gpg.openpgp.program={never}", "-c", f"gpg.x509.program={never}")
+
+
+def _rev_list(repo: Path, revs: list[str], *options: str) -> list[str]:
+    return [s for s in git(repo, "rev-list", *options, *revs).stdout.split("\n") if _SHA.fullmatch(s)]
+
+
+def _exists(repo: Path, ref: str) -> bool:
+    return git(repo, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", check=False).returncode == 0
+
+
+def _signers(repo: Path, shas: list[str]) -> dict[str, str]:
+    """sha -> fingerprint of a VALID ssh signature (git checks it). Unsigned, altered, gpg or x509 commits are not in
+    the result. A valid signature never changes, so it is remembered."""
+    path = outbox.sync_dir() / "signatures.json"
+    cache = outbox._read_json(path, {})
+    cache = cache if isinstance(cache, dict) else {}
+    found = {s: cache[s] for s in shas if isinstance(cache.get(s), str) and FP_RE.fullmatch(cache[s])}
+    todo = [s for s in dict.fromkeys(shas) if s not in found]
+    for i in range(0, len(todo), _BATCH):
+        chunk = todo[i:i + _BATCH]
+        raw = git(repo, "log", "--no-walk=unsorted", "--format=%H%x00%G?%x00%GF", *chunk, extra=_verify_args()).stdout
+        for line in raw.split("\n"):
+            parts = line.split("\0")
+            if len(parts) == 3 and parts[0] in chunk and parts[1] in ("G", "U") and FP_RE.fullmatch(parts[2]):
+                found[parts[0]] = cache[parts[0]] = parts[2]
+    if todo:
+        with contextlib.suppress(OSError, OutboxError):
+            outbox._write_state(path, json.dumps(cache))
+    return found
+
+
+def _embedded_keys(repo: Path, shas: list[str]) -> dict[str, str]:
+    """sha -> fingerprint of the key a commit's ssh signature NAMES, read from the signature text with one git process
+    and not verified. For a range that a verified tip vouches for, and for labels."""
+    keys: dict[str, str] = {}
+    blobs = outbox.cat_blobs(repo, shas)
+    if any(s not in blobs for s in shas):
+        raise OutboxError("a commit to check could not be read: nothing was checked")
+    for sha, body in blobs.items():
+        head = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").split("\n")
+        armor, inside = [], False
+        for line in head:
+            if line.startswith("gpgsig "):
+                inside, line = True, line[len("gpgsig "):]
+            elif inside and line.startswith(" "):
+                line = line[1:]
+            else:
+                inside = False
+            if inside:
+                armor.append(line)
+        try:
+            blob = base64.b64decode("".join(x for x in armor if x and not x.startswith("-----")), validate=True)
+            if blob.startswith(b"SSHSIG"):
+                size = struct.unpack(">I", blob[10:14])[0]
+                keys[sha] = _fp_of_blob(blob[14:14 + size])
+        except (ValueError, struct.error):
+            continue
+    return keys
+
+
+def _trailers(repo: Path, revs: list[str]) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str, str]]]:
+    """(confirmations, revokes) as (signer fingerprint, id, fingerprint, commit) of every validly signed commit with the trailer."""
+    shas = _rev_list(repo, revs, "-E", f"--grep=^({CONFIRM_KEY}|{REVOKE_KEY}): ")
+    signers = _signers(repo, shas)
+    confirms: list[tuple[str, str, str, str]] = []
+    revokes: list[tuple[str, str, str, str]] = []
+    for sha in (s for s in shas if s in signers):
+        message = git(repo, "cat-file", "commit", sha).stdout.partition("\n\n")[2]
+        for line in message.rstrip("\n").rsplit("\n\n", 1)[-1].split("\n"):      # the trailer block: the last paragraph
+            if (m := _TRAILER.fullmatch(line)):
+                (confirms if m[1] == CONFIRM_KEY else revokes).append((signers[sha], m[2], m[3], sha))
+    return confirms, revokes
+
+
+def _host_blob(repo: Path, spec: str, rel: str) -> tuple[dict[str, str], str] | None:
+    size = git(repo, "cat-file", "-s", spec, check=False).stdout.strip()
+    done = git(repo, "cat-file", "blob", spec, check=False) if size.isdigit() and int(size) <= MAX_HOST_FILE else None
+    info = parse_host_file(rel, done.stdout) if done is not None and done.returncode == 0 else None
+    return (info, done.stdout) if info is not None and done is not None else None
+
+
+def _host_branches(repo: Path) -> list[str]:
+    """Ids of the machines whose branches were fetched as data (refs/sync/hosts/<id>)."""
+    prefix = HOST_REFS + "/"
+    names = git(repo, "for-each-ref", "--format=%(refname)", prefix, check=False).stdout.split("\n")
+    return sorted({n[len(prefix):] for n in names if n.startswith(prefix) and outbox.HOST_ID_RE.fullmatch(n[len(prefix):])})
+
+
+def _seen_hosts(repo: Path, revs: tuple[str, ...] = ("HEAD",)) -> dict[tuple[str, str], tuple[dict[str, str], str]]:
+    """(id, fingerprint) -> (host file info, text) from the trees of revs and from the branches fetched as data."""
+    sources: list[tuple[str, str]] = []
+    for rev in revs:
+        names = git(repo, "ls-tree", "-r", "-z", "--name-only", rev, "--", HOSTS_DIR, check=False).stdout.split("\0")
+        sources += [(f"{rev}:{rel}", rel) for rel in sorted(p for p in names if p)]
+    sources += [(f"{HOST_REFS}/{b}:{HOSTS_DIR}/{b}.yaml", f"{HOSTS_DIR}/{b}.yaml") for b in _host_branches(repo)]
+    seen: dict[tuple[str, str], tuple[dict[str, str], str]] = {}
+    for spec, rel in sources[:MAX_HOST_FILES]:
+        if (blob := _host_blob(repo, spec, rel)) is not None:
+            seen.setdefault((blob[0]["id"], blob[0]["fingerprint"]), blob)
+    return seen
+
+
+# ---------------------------------------------------------------------------
+# Who is trusted
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TrustState:
+    ok: dict[str, str] = field(default_factory=dict)          # fingerprint -> id of every key trusted now
+    revoked: dict[str, str] = field(default_factory=dict)
+    revoked_at: dict[str, list[str]] = field(default_factory=dict)   # fingerprint -> the trusted commits that revoke it
+
+
+def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: dict[str, str] | None = None) -> TrustState:
+    """Trusted and revoked keys, from this machine's own list and from signed confirmations and revokes in the history of
+    HEAD and extra_revs. also_revoked asks "what if these were revoked too" (to name the machines that would drop)."""
+    data = load_trust()
+    pinned = data["confirmed"]
+    state = TrustState(revoked={**data["revoked"], **(also_revoked or {})})
+    me, mine = own_fingerprint(), outbox.host_id()
+    revs = ["HEAD", *[r for r in (extra_revs or []) if _exists(repo, r)]]
+    confirms, revokes = _trailers(repo, revs)
+    host_keys: dict[str, set[str]] = {}
+    for host, fp in _seen_hosts(repo, tuple(revs)):
+        host_keys.setdefault(host, set()).add(fp)
+    for _ in range(32):                                       # until nothing changes (a chain of trust settles quickly)
+        state.ok = {fp: host for fp, host in pinned.items() if fp not in state.revoked} | {me: mine}
+        grown = True
+        while grown:
+            grown = False
+            for signer, host, fp, _sha in confirms:
+                if (signer in state.ok and fp not in state.ok and fp not in state.revoked and host != mine
+                        and fp in host_keys.get(host, ())):
+                    state.ok[fp] = host
+                    grown = True
+        more = {fp: host for signer, host, fp, _sha in revokes if signer in state.ok and fp != me and fp not in state.revoked}
+        if not more:
+            break
+        state.revoked.update(more)
+    state.revoked_at = {}
+    for signer, _host, fp, sha in revokes:
+        if signer in state.ok and fp in state.revoked:
+            state.revoked_at.setdefault(fp, []).append(sha)
+    return state
+
+
+@dataclass
+class Tip:
+    trusted: bool
+    sha: str = ""
+    fingerprint: str | None = None
+    host: str | None = None                                   # the machine that wrote the tip, when its key is known
+    member: bool = False                                      # this machine's own key is already part of main
+    reason: str = ""                                          # untrusted, rewrite or revoked_signer
+    nothing_new: bool = False                                 # main is what this machine accepted, or older
+
+
+def judge_tip(repo: Path, ref: str) -> Tip:
+    """May this machine merge ref (main)? See the module doc. member: may this machine also write main."""
+    tip = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
+    state, accepted = trust_state(repo, [ref]), accepted_main()
+    behind = accepted is not None and _exists(repo, accepted) and (tip == accepted or _is_ancestor(repo, tip, accepted))
+    if behind:                                                # what we accepted, or a replay of older: nothing new to judge
+        return Tip(True, tip, member=_own_key_in(repo, ref, state), nothing_new=True)
+    fp = _signers(repo, [tip]).get(tip)
+    host = state.ok.get(fp or "") or state.revoked.get(fp or "") or next((h for (h, f) in _seen_hosts(repo) if f == fp), None)
+    if fp is None or fp not in state.ok:
+        return Tip(False, tip, fp, host, reason="untrusted")
+    if accepted is not None and (not _exists(repo, accepted) or not _is_ancestor(repo, accepted, tip)):
+        return Tip(False, tip, fp, host, reason="rewrite")          # main did not move forward from what we accepted
+    # the new commits (all of them when nothing was accepted yet): one naming a revoked key is fine only at or below a
+    # trusted commit that revokes that key
+    named = _embedded_keys(repo, _rev_list(repo, [tip, *([f"^{accepted}"] if accepted else [])]))
+    if any(key in state.revoked and not any(_is_ancestor(repo, sha, r) for r in state.revoked_at.get(key, []))
+           for sha, key in named.items()):
+        return Tip(False, tip, fp, host, reason="revoked_signer")
+    return Tip(True, tip, fp, host, member=_own_key_in(repo, ref, state))
+
+
+def own_commit_signed(repo: Path, sha: str) -> bool:
+    """Is this commit signed by this machine's own key, checked the way every receiver checks it? Run before main is pushed."""
+    return _signers(repo, [sha]).get(sha) == own_fingerprint()
+
+
+def _own_key_in(repo: Path, ref: str, state: TrustState) -> bool:
+    """Is this machine part of main? A machine it trusts now has confirmed its key (one this machine revoked itself still
+    counts: a lone machine may revoke its partner); or main holds no confirmation of it at all and it signed a commit
+    there (the first machine). A machine dropped by someone else's revoke is not."""
+    me = own_fingerprint()
+    mine = [signer for signer, _h, fp, _s in _trailers(repo, [ref])[0] if fp == me]
+    if mine:
+        by_me = {fp for signer, _h, fp, _s in _trailers(repo, ["HEAD", ref])[1] if signer == me}
+        return any((signer in state.ok and signer != me) or signer in by_me for signer in mine)
+    candidates = _rev_list(repo, [ref], "-n", "50", f"--author=host-{outbox.host_id()}@reflect-sync.invalid", "--fixed-strings")
+    return any(sig == me for sig in _signers(repo, candidates).values())
+
+
+# ---------------------------------------------------------------------------
+# Who wrote a note: a label for recall, and the scope of --drop-notes
+# ---------------------------------------------------------------------------
+
+
+def _writers(repo: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """(path -> the commit that first added it, path -> the newest commit that wrote it), in one walk of the history. A
+    merge writes nothing and a rename adds nothing. Record boundaries carry a random token, so a path cannot fake one."""
+    token = secrets.token_hex(8)
+    start, end = f"S{token}", f"E{token}"
+    out = git(repo, "log", "--no-merges", "-M", "--name-status", "-z", f"--format=%x00{start}%x00%H%x00{end}", "HEAD").stdout
+    adds: dict[str, str] = {}
+    last: dict[str, str] = {}
+    for chunk in out.split(f"\0{start}\0")[1:]:                # newest first
+        sha, _, rest = chunk.partition(f"\0{end}")
+        if not _SHA.fullmatch(sha):
+            continue
+        tokens = iter(rest.lstrip("\0\n").split("\0"))
+        for status in tokens:
+            if not status:
+                continue
+            names = [next(tokens, "") for _ in range(2 if status[0] in "RC" else 1)]
+            if status[0] != "D":
+                last.setdefault(names[-1], sha)
+            if status[0] == "A":
+                adds[names[0]] = sha                           # the oldest add is the one left at the end
+    return adds, last
+
+
+def source_hosts(repo: Path, rels: list[str]) -> dict[str, str]:
+    """rel -> the machine whose key signed the commit that first added it, or "unknown". A label only."""
+    if not rels:
+        return {}
+    adds = _writers(repo)[0]
+    keys = _embedded_keys(repo, sorted({adds[r] for r in rels if r in adds}))
+    state = trust_state(repo)
+    names = {**state.revoked, **state.ok}
+    return {r: names.get(keys.get(adds.get(r, ""), ""), "unknown") for r in rels}
+
+
