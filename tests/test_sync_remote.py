@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from test_sync_now import Fleet, fleet, md, plain_git  # noqa: F401  (fleet is a fixture)
+from test_sync_trust import make
 
 from reflect_kb import outbox, outbox_merge, outbox_remote, outbox_sync, outbox_trust
 
@@ -417,3 +418,68 @@ def test_a_rekeyed_machine_does_not_carry_the_unpushed_history_either(fleet, mon
     fleet.auto_trust = False
     fleet.now("a")
     assert KEY not in hub_text(fleet)
+
+
+# ---------------------------------------------------------------- the lead's four leaks
+
+MARK = "HELDMARKER77"
+
+
+def hub_log_text(f, hub=None):
+    return plain_git(hub or f.hub, "log", "-p", "--all", "--no-color", "-m", check=False)
+
+
+def base(f):
+    make(f, "a")
+    f.add("a", "First")
+    assert f.now("a").exit_code == 0
+    return f.outbox_dir("a"), md(f, "a")[0]
+
+
+def commit(repo, *rels, message="edit"):
+    plain_git(repo, "add", "-f", "--", *rels)
+    plain_git(repo, "commit", "-q", "-m", message)
+
+
+def test_twin_held_files_are_both_removed(fleet):
+    repo, _rel = base(fleet)
+    for name in ("x1.txt", "x2.txt"):
+        (repo / name).write_text(MARK)
+    commit(repo, "x1.txt", "x2.txt")
+    assert fleet.now("a").exit_code == 0
+    assert MARK not in hub_log_text(fleet)
+
+
+def test_the_same_text_as_a_sidecar_and_as_another_file_is_judged_at_both_paths(fleet):
+    repo, rel = base(fleet)
+    side = rel[:-3] + ".entities.yaml"
+    (repo / side).write_text(MARK)
+    (repo / "zz.txt").write_text(MARK)
+    commit(repo, side, "zz.txt")
+    assert fleet.now("a").exit_code == 0
+    assert "zz.txt" not in plain_git(fleet.hub, "log", "--all", "--name-only", "--format=", "-m")
+
+
+def test_a_secret_in_the_gitignore_does_not_go_out(fleet):
+    repo, _rel = base(fleet)
+    path = repo / ".gitignore"
+    path.write_text(path.read_text() + f"# {KEY}\n")
+    commit(repo, ".gitignore")
+    fleet.now("a")
+    assert KEY not in hub_log_text(fleet)
+
+
+def test_a_new_empty_hub_gets_nothing_the_gate_holds_now(fleet):
+    import subprocess
+
+    repo, _rel = base(fleet)
+    (repo / "old.txt").write_text(MARK)                                              # what an older gate let through
+    commit(repo, "old.txt")
+    head = plain_git(repo, "rev-parse", "HEAD").strip()
+    branch = plain_git(repo, "symbolic-ref", "--short", "HEAD").strip()
+    plain_git(repo, "push", "-q", str(fleet.hub), f"{head}:refs/heads/{branch}")    # it is on the first hub
+    assert fleet.now("a").exit_code in (0, 1)
+    second = fleet.tmp / "two.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(second)], check=True)
+    fleet.sync("a", "now", "--hub", str(second))
+    assert MARK not in hub_log_text(fleet, second)
