@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from reflect_kb import outbound, outbox, outbox_hosts, outbox_merge, outbox_trust
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_merge, outbox_remote, outbox_trust
 from reflect_kb.outbox import OutboxError, RemoteRefused, git
 
 RETRIES = 3                                   # how often main may move under us before we give up (busy)
@@ -43,6 +43,8 @@ class SyncResult:
     tip_host: str | None = None                # who wrote main's last commit (an id), when its key is known
     tip_fingerprint: str | None = None         # and the key that signed it (None: unsigned or not an ssh signature)
     unconfirmed: bool = False                  # this machine's key is not part of main yet: only its branch was pushed
+    removed_before_push: int = 0               # files the check before a push took out of the commits to send (a count; never named)
+    push_refused: int = 0                      # 1 when a secret stopped the push
     tip_reason: str = ""                       # why main's tip was refused (see outbox_trust.Tip.reason)
     not_taken: int = 0                         # paths this machine holds back now
     old_head: str = ""
@@ -89,14 +91,25 @@ def _hub_has_main(hub: Path) -> bool:
     return git(hub, "rev-parse", "-q", "--verify", "refs/heads/main", check=False).returncode == 0
 
 
-def _transfer(repo: Path, op: str, hub: Path, *refspecs: str):
-    """The one place that fetches or pushes. op is "fetch" or "push"; hub is an absolute local folder.
-    Network protocols are off (only the file transport is allowed), the hub's hooks do not run (the
-    setting reaches the receiving process too), and there is no force: a "+" refspec is refused."""
-    if op not in ("fetch", "push") or not hub.is_absolute() or not hub.is_dir():
+def _transfer(repo: Path, op: str, hub: Path | outbox_remote.Remote, *refspecs: str):
+    """The one place that fetches or pushes. op is "fetch" or "push"; hub is an absolute local folder, or a Remote
+    (outbox_remote: only the protocol of that remote is allowed, no redirect, no credential helper, no prompt, and for
+    ssh only this machine's own key). For a local folder network protocols are off (only the file transport is allowed)
+    and the hub's hooks do not run (the setting reaches the receiving process too). There is no force: a "+" refspec
+    is refused, and so is anything that looks like an option."""
+    if op not in ("fetch", "push", "ls-remote") or any(r.startswith("-") or (op == "push" and r.startswith("+")) for r in refspecs):
+        raise OutboxError("no forced push and no options in a refspec")
+    outbox_remote.check_repo_config(repo)
+    if op == "push" and any(r.partition(":")[0] not in _APPROVED for r in refspecs):
+        raise OutboxError("nothing is pushed that was not judged right before")
+    quiet = () if op == "ls-remote" else ("-q",)
+    if isinstance(hub, outbox_remote.Remote) and hub.network:
+        extra, env = outbox_remote.transport(hub, outbox.signing_key())
+        return outbox._run_git(repo, (op, *quiet, hub.spec, *refspecs), check=False, env=env, extra=extra)
+    if isinstance(hub, outbox_remote.Remote):
+        hub = Path(hub.spec)
+    if not hub.is_absolute() or not hub.is_dir():
         raise OutboxError("a transfer needs a local hub folder")
-    if any(r.startswith("+") for r in refspecs if op == "push"):
-        raise OutboxError("no forced push")
     binary = shutil.which("git")
     if binary is None:
         raise OutboxError("git is not installed")
@@ -106,7 +119,7 @@ def _transfer(repo: Path, op: str, hub: Path, *refspecs: str):
     side = "receive-pack" if op == "push" else "upload-pack"
     command = f"{shlex.quote(binary)} -c core.hooksPath={os.devnull} {side}"
     extra = ("-c", "protocol.allow=never", "-c", "protocol.file.allow=always")
-    args = (op, "-q", f"--{side}={command}", str(hub), *refspecs)
+    args = (op, *quiet, f"--{side}={command}", str(hub), *refspecs)
     return outbox._run_git(repo, args, check=False, env={"GIT_ALLOW_PROTOCOL": "file"}, extra=extra)
 
 
@@ -329,6 +342,186 @@ def _catch_up_own_branch(repo: Path, branch: str, policy, scan, result: SyncResu
     return outbox_merge.merge_ref(repo, ref, policy=policy, scan=scan, before_commit=_remember(repo, result)).ok
 
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_APPROVED: set[str] = set()                     # commits whose new content was judged in this run; only these may be pushed
+
+
+def _tree_full(repo: Path, rev: str = "HEAD") -> dict[str, tuple[str, str]]:
+    tree: dict[str, tuple[str, str]] = {}
+    for line in filter(None, git(repo, "ls-tree", "-r", "-z", rev).stdout.split("\0")):
+        meta, _, path = line.partition("\t")
+        mode, _kind, blob = meta.split()
+        tree[path] = (mode, blob)
+    return tree
+
+
+def _new_files(repo: Path, sha: str, tips: list[str]) -> set[tuple[str, str, str]]:
+    """(blob, path, mode) of every file that any commit new to the hub adds or changes (a merge: against each parent), so the
+    same text at two paths is two entries. Read from the commits' own diffs, not from a list of objects, which names a blob
+    only once."""
+    out = git(repo, "log", "-z", "-m", "--raw", "--no-renames", "--no-abbrev", "--format=", sha, *[f"^{t}" for t in tips]).stdout
+    tokens = out.split("\0")
+    files: set[tuple[str, str, str]] = set()
+    i = 0
+    while i < len(tokens):
+        if tokens[i].startswith(":"):
+            parts = tokens[i][1:].split()
+            path = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if len(parts) >= 5 and parts[4][0] != "D" and set(parts[3]) != {"0"}:
+                files.add((parts[3], path, parts[1]))
+            i += 2
+        else:
+            i += 1
+    on_hub = [_tree_full(repo, t) for t in tips]                    # a merge is diffed against each parent: what the hub's tips have is not new
+    return {(b, p, m) for b, p, m in files if not any(t.get(p, ("", ""))[1] == b for t in on_hub)}
+
+
+def _judge_new_content(repo: Path, sha: str, policy, scan, tips: list[str]) -> dict[tuple[str, str], str]:
+    """(blob, path) -> reason for every file, in the whole history of this commit that the hub does not have yet (the
+    commit's own history without the hub's answer for this machine's branch and for main), that the stored policy holds.
+    The committed content is judged, never the working copy. A note is judged as a note, a record as a record, a host file
+    by its shape, the .gitignore by being exactly what the outbox writes, a sidecar for secrets only (it is held with its
+    note); a link or any other path is held. No verdict is remembered. The text goes into a scratch folder at its own
+    relative path, so the folder rules see it."""
+    todo = _new_files(repo, sha, tips)
+    texts = outbox.cat_blobs(repo, sorted({b for b, _p, _m in todo}))
+    scratch = outbox._private_dir(outbox.sync_dir() / "regate-scratch")
+    held: dict[tuple[str, str], str] = {}
+    for blob, path, mode in sorted(todo):
+        raw = texts.get(blob)
+        text = raw.decode("utf-8", "replace") if raw is not None else None
+        if raw is None or mode not in ("100644", "100755") or outbox_merge._unsafe_name(path):
+            held[(blob, path)] = "path"
+        elif path == ".gitignore":
+            if text != outbox.outbox_ignore_text():
+                held[(blob, path)] = "path"                         # the outbox writes this file; nothing else may be in it
+        elif outbox_trust.is_host_path(path):
+            if outbox_trust.parse_host_file(path, text or "") is None:
+                held[(blob, path)] = "host_file"
+        elif outbound.classify(path) == "sidecar":
+            hits = outbound.secret_reasons([text or ""], scan, allow_without_scanner=policy.allow_without_gitleaks)
+            if hits:
+                held[(blob, path)] = hits[0]
+        elif outbox_merge._is_record(path):
+            if reason := outbox_merge._record_reason(text or "", policy, scan):
+                held[(blob, path)] = reason
+        elif outbound.classify(path) == "note":
+            target = scratch / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            try:
+                reason = outbox_merge._why_not(scratch, "M", "100644", path, policy, scan)
+            finally:
+                target.unlink(missing_ok=True)
+            if reason:
+                held[(blob, path)] = reason
+        else:
+            held[(blob, path)] = "path"                             # nothing else may be shared
+    return held
+
+
+def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[str], build_on: list[str]) -> None:
+    """The commits that were never pushed held content the gate holds: replace them by ONE signed commit with the same
+    tree, where each held file goes back to the version the hub already has (or is removed when it has none). Its parents
+    are what already left (this machine's branch on the hub, the hub's main), so nothing that was pushed is rewritten
+    and no force is needed. Sync-Confirm and Sync-Revoke lines of the replaced commits are carried over."""
+    tree = _tree_full(repo)
+    gone = {p for p, (_m, b) in tree.items() if (b, p) in held}
+    gone |= {p[: -len(".md")] + outbound.SIDECAR_SUFFIX for p in gone if p.endswith(".md")}
+    older = [_tree_full(repo, t) for t in build_on]
+    scratch_index = outbox.sync_dir() / "replace.index"
+    env = {"GIT_INDEX_FILE": str(scratch_index)}
+    try:
+        git(repo, "read-tree", "HEAD", env=env)
+        listed = set(git(repo, "ls-files", "-z", env=env).stdout.split("\0"))
+        for path in sorted(gone & listed):
+            before = next((t[path] for t in older if path in t), None)
+            if before is None:
+                git(repo, "update-index", "--force-remove", "--", path, env=env)
+            else:
+                git(repo, "update-index", "--add", "--cacheinfo", f"{before[0]},{before[1]},{path}", env=env)
+        new_tree = git(repo, "write-tree", env=env).stdout.strip()
+    finally:
+        scratch_index.unlink(missing_ok=True)
+    lines: list[str] = []
+    for sha in outbox_trust._rev_list(repo, ["HEAD", *[f"^{t}" for t in tips]]):
+        message = git(repo, "cat-file", "commit", sha).stdout.partition("\n\n")[2]
+        lines += [x for x in message.rstrip("\n").rsplit("\n\n", 1)[-1].split("\n") if outbox_trust._TRAILER.fullmatch(x)]
+    parents = list(build_on)
+    if not parents:
+        root = git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
+        if git(repo, "rev-parse", f"{root}^{{tree}}").stdout.strip() != EMPTY_TREE:
+            raise OutboxError("the shared root commit is not empty: nothing was replaced")
+        parents = [root]
+    args = ["commit-tree", "-S", new_tree, *[x for p in parents for x in ("-p", p)],
+            "-m", "sync: replace commits that held a file the gate holds"]
+    if lines:
+        args += ["-m", "\n".join(dict.fromkeys(lines))]
+    sha = git(repo, *args).stdout.strip()
+    git(repo, "update-ref", git(repo, "symbolic-ref", "HEAD").stdout.strip(), sha)
+    git(repo, "reset", "-q", "--hard", "HEAD")
+    outbox._update_state(commits=1)
+
+
+def _hub_tips(repo: Path, hub) -> tuple[list[str], str | None]:
+    """(what this hub has, this machine's branch there). Asked of the hub NOW (never local refs, which can be stale or belong
+    to another hub) and only commits this machine has. The first list only leaves objects out of the judging: it may hold a
+    main this machine does not trust. No answer: nothing, so everything is judged."""
+    own = f"refs/heads/{outbox.BRANCH_PREFIX}{outbox.host_id()}"
+    done = _transfer(repo, "ls-remote", hub, "refs/heads/main", own)
+    if done.returncode != 0:
+        return [], None
+    found = {}
+    for line in done.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if outbox_trust._SHA.fullmatch(sha) and outbox_trust._exists(repo, sha):
+            found[ref] = sha
+    return list(dict.fromkeys(found.values())), found.get(own)
+
+
+def _build_on(repo: Path, own_tip: str | None) -> list[str]:
+    """What a replacement commit may have as a parent and restore files from: this machine's branch on the hub when its
+    own key signed that tip, and the main this machine accepted. Never a main it did not accept (an untrusted tip)."""
+    out = []
+    if own_tip and outbox_trust.own_commit_signed(repo, own_tip):
+        out.append(own_tip)
+    accepted = outbox_trust.accepted_main()
+    if accepted and outbox_trust._exists(repo, accepted) and accepted not in out:
+        out.append(accepted)
+    return out
+
+
+def _send(repo: Path, hub, src: str, dest: str, policy, scan, result: SyncResult) -> str:
+    """The one function that sends. It judges exactly the content the hub does not have yet in the commit it is about to
+    push, right before the push (_judge_new_content), and pushes that exact commit: _transfer refuses a push of any commit
+    this run did not judge. Held content in the never-pushed commits is replaced by one clean commit (_replace_unpushed);
+    a secret stops this sync (push_refused), anything else goes on in the same run. Returns "sent", "failed" or "refused"."""
+    tips, own_tip = _hub_tips(repo, hub)
+    sha = git(repo, "rev-parse", f"{src}^{{commit}}").stdout.strip()
+    held = _judge_new_content(repo, sha, policy, scan, tips)
+    if held:
+        if src != "HEAD":
+            raise OutboxError("a commit built from the judged one holds content that was not judged")
+        _replace_unpushed(repo, held, tips, _build_on(repo, own_tip))
+        sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        result.removed_before_push += len({p for _b, p in held})
+        still = _judge_new_content(repo, sha, policy, scan, tips)       # the replacement is judged like anything else
+        if still or any(r.startswith("secret") for r in held.values()):
+            outbox._update_state(push_refused=1)
+            result.push_refused += 1
+            return "refused"
+    _APPROVED.add(sha)
+    try:
+        pushed = _transfer(repo, "push", hub, f"{sha}:{dest}").returncode == 0
+    finally:
+        _APPROVED.discard(sha)                             # an approval is for this one push
+    if not pushed:
+        return "failed"
+    if dest.startswith("refs/heads/host/"):
+        git(repo, "update-ref", f"{outbox_trust.HOST_REFS}/{dest[len('refs/heads/host/'):]}", sha)    # the hub has it now
+    return "sent"
+
+
 def _fail(result: SyncResult, reason: str) -> SyncResult:
     result.ok, result.reason = False, reason
     return result
@@ -339,7 +532,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
     cfg = outbox._queue().read_config()
     spec = hub_spec if hub_spec is not None else cfg.get("hub")
     if not spec:
-        raise OutboxError("no hub given: run sync now --hub <folder> once")
+        raise OutboxError("no hub given: run sync now --hub <folder> once (a stored remote is not used yet: syncing with it comes in a later part)")
     hub = parse_hub(spec)                                  # refuses a URL before anything else runs
     repo = outbox.outbox_repo()
     if repo is None:
@@ -370,8 +563,8 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 return _fail(result, "fetch")              # the other machines' host files, as data only: never merged
             if not has_main and outbox_trust.accepted_main() is not None:
                 # a machine that accepted a main before does not take a missing one for "first machine": it is a rewrite
-                if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
-                    return _fail(result, "push")
+                if (sent := _send(repo, hub, "HEAD", f"refs/heads/{branch}", policy, scan, result)) != "sent":
+                    return _fail(result, "push_refused" if sent == "refused" else "push")
                 result.tip_reason = "rewrite"
                 return _fail(result, "untrusted_tip")
             if not outbox_merge.recover(repo):                     # a crashed run's merge or stuck mark goes first
@@ -382,8 +575,8 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 tip = outbox_trust.judge_tip(repo, "refs/sync/main")
                 result.tip_host, result.tip_fingerprint, result.tip_reason = tip.host, tip.fingerprint, tip.reason
                 if not tip.trusted:                        # take nothing, publish nothing to main; the own branch may go
-                    if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
-                        return _fail(result, "push")
+                    if (sent := _send(repo, hub, "HEAD", f"refs/heads/{branch}", policy, scan, result)) != "sent":
+                        return _fail(result, "push_refused" if sent == "refused" else "push")
                     return _fail(result, "untrusted_tip")
                 member = tip.member
                 accepted = outbox_trust.accepted_main()
@@ -399,18 +592,20 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
                 outbox_trust.advance_accepted(repo, tip.sha)       # main moves forward from here
+            if (sent := _send(repo, hub, "HEAD", f"refs/heads/{branch}", policy, scan, result)) != "sent":
+                return _fail(result, "push_refused" if sent == "refused" else "push")     # a secret was about to leave: nothing went
             publish = _publish_commit(repo, has_main) if member else None
-            if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
-                return _fail(result, "push")
             if not member:                                 # its key is not part of main yet: only the branch goes
                 result.unconfirmed = True
                 break
-            sha = git(repo, "rev-parse", publish or "HEAD").stdout.strip()
-            if publish is not None and not outbox_trust.own_commit_signed(repo, sha):
+            if publish is None:
+                result.pushed = True
+                break
+            sha = git(repo, "rev-parse", publish).stdout.strip()
+            if not outbox_trust.own_commit_signed(repo, sha):
                 return _fail(result, "unsigned_tip")       # a commit the receivers would refuse is never pushed to main
-            if publish is None or _transfer(repo, "push", hub, f"{publish}:refs/heads/main").returncode == 0:
-                if publish is not None:
-                    outbox_trust.advance_accepted(repo, sha)
+            if _send(repo, hub, publish, "refs/heads/main", policy, scan, result) == "sent":
+                outbox_trust.advance_accepted(repo, sha)
                 result.pushed = True
                 break
             result.retries += 1                            # main moved: merge it in and try again
