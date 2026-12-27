@@ -220,12 +220,12 @@ def test_every_transfer_is_a_local_path_with_network_protocols_off(fleet):
     two_machines(fleet)
     fleet.add("a", "From a")
     assert fleet.now("a").exit_code == 0
-    moves = [c for c in fleet.git_calls() if " fetch " in f" {c} " or " push " in f" {c} "]
+    moves = [c for c in fleet.git_calls() if any(f" {w} " in f" {c} " for w in ("fetch", "push", "ls-remote"))]   # ls-remote: the tips, asked of the hub itself
     assert moves
     for call in moves:
         assert "protocol.allow=never" in call and "protocol.file.allow=always" in call, call
         assert str(fleet.hub) in call and "://" not in call, call
-    assert not [c for c in fleet.git_calls() if any(w in c.split() for w in ("clone", "remote", "ls-remote", "pull"))]
+    assert not [c for c in fleet.git_calls() if any(w in c.split() for w in ("clone", "remote", "pull"))]
 
 
 def test_a_hook_in_the_hub_never_runs(fleet):
