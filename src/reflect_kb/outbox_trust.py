@@ -193,7 +193,7 @@ def load_trust() -> dict:
             raise ValueError("accepted")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise OutboxError("the trust list is missing or unreadable: no sync runs until it is restored "
-                          "(reflect sync init makes a new one from the history; pinned keys must be typed again)") from exc
+                          "(restore it, or run reflect sync rekey to start again as a new machine; pinned keys must be typed again)") from exc
     return data
 
 

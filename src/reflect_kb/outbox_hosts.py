@@ -91,8 +91,16 @@ def rekey(repo: Path, *, anyway: bool = False) -> tuple[str, str, str]:
         if outbox.host_id() != new_id:
             raise OutboxError("this machine's id is not the one the rekey made: nothing was changed further")
         ensure_key(new_id)
-        if state.get("lost") and not _trust_path().exists():
-            start_trust_list()                                 # empty: nothing is trusted until the owner types a fingerprint
+        if state.get("lost") and not state.get("trust_made"):
+            try:
+                load_trust()
+            except OutboxError:                                # still unreadable: the damaged file is set aside, then a new empty list
+                damaged = _trust_path()
+                if damaged.exists():
+                    damaged.replace(damaged.with_name(f"trust.json.damaged-{old_id}"))
+                start_trust_list()                             # empty: nothing is trusted until the owner types a fingerprint
+            state["trust_made"] = True                         # a rerun never empties a list this rekey already made
+            outbox._write_state(journal, json.dumps(state))
         if state.get("revoked"):                               # not trust: only a warning when a key it revoked comes back (see confirm_host)
             data = load_trust()
             data["advisory"] = {**data.get("advisory", {}), **state["revoked"]}

@@ -6,6 +6,7 @@ from __future__ import annotations
 import shutil
 import sys
 import tracemalloc
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -104,9 +105,10 @@ def test_the_files_of_a_long_history_are_read_in_batches(fleet, monkeypatch):
     monkeypatch.setattr(outbox_sync, "JUDGE_BATCH_BYTES", 1_000_000)
     reads = []
     real = outbox.cat_blobs
-    monkeypatch.setattr(outbox, "cat_blobs", lambda r, specs: (reads.append(len(specs)), real(r, specs))[1])
+    sizes_of = outbox.blob_sizes
+    monkeypatch.setattr(outbox, "cat_blobs", lambda r, specs: (reads.append(sum(sizes_of(r, list(specs)).values())), real(r, specs))[1])
     outbox_sync._judge_new_content(repo, plain_git(repo, "rev-parse", "HEAD").strip(), outbound.load_stored_policy(), None, [])
-    assert len(reads) >= 3 and max(reads) <= 4, reads                    # 12 files of 400 KB, one read per about 1 MB
+    assert len(reads) >= 3 and max(reads) <= 1_000_000 + outbound.MAX_NOTE_BYTES, reads    # bytes per read, whatever the order of the blobs
 
 
 # ---------------------------------------------------------------- #99: a rekey that stopped can be finished
@@ -182,3 +184,81 @@ def test_the_rekey_can_be_forced_when_the_decision_cannot_be_published(fleet, mo
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 1
     assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
     assert rekey(fleet, monkeypatch, "b", "--anyway").exit_code == 0
+
+
+# ---------------------------------------------------------------- the review of #114
+
+
+def test_a_damaged_trust_list_is_replaced_by_rekey(fleet, monkeypatch):
+    settled(fleet)
+    (fleet.state("a") / "sync" / "trust.json").write_text("{ damaged")
+    done = rekey(fleet, monkeypatch, "a", "--anyway")
+    assert done.exit_code == 0, done.output
+    old_id = next((fleet.state("a") / "sync").glob("host-id.*")).name.split(".", 1)[1]
+    assert (fleet.state("a") / "sync" / f"trust.json.damaged-{old_id}").read_text() == "{ damaged"      # set aside, not lost
+    stopped = fleet.now("a")
+    assert stopped.exit_code == 1                                           # only because nobody is trusted yet
+    assert trust(fleet, monkeypatch, "a", "b").exit_code == 0
+
+
+def test_a_rerun_does_not_empty_a_list_the_rekey_already_made(fleet, monkeypatch):
+    settled(fleet)
+    (fleet.state("a") / "sync" / "trust.json").write_text("{ damaged")
+    real = outbox_hosts.public_key
+    calls = []
+
+    def stop_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise outbox.OutboxError("stopped")
+        return real(*a, **k)
+
+    monkeypatch.setattr(outbox_hosts, "public_key", stop_once)
+    assert rekey(fleet, monkeypatch, "a", "--anyway").exit_code == 2         # after the new list was made
+    fleet.use("a")
+    data = outbox_trust.load_trust()
+    data["confirmed"] = {"SHA256:" + "A" * 43: "0123456789abcdef"}           # something the owner pinned meanwhile
+    outbox_trust._save_trust(data)
+    assert rekey(fleet, monkeypatch, "a", "--anyway").exit_code == 0
+    assert outbox_trust.load_trust()["confirmed"] == data["confirmed"]
+
+
+def test_a_stop_between_the_two_key_files_is_finished(fleet, monkeypatch):
+    settled(fleet)
+    real = Path.replace
+
+    def stop(self, target):
+        if self.name == "key.pub":
+            raise KeyboardInterrupt
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "replace", stop)
+    fleet.use("a")
+    with pytest.raises(KeyboardInterrupt):
+        outbox_sync.rekey_machine(fleet.kb("a"))
+    monkeypatch.setattr(Path, "replace", real)
+    done = rekey(fleet, monkeypatch, "a")
+    assert done.exit_code == 0, done.output
+    fleet.add("a", "After")
+    assert fleet.now("a").exit_code == 0 and len(md(fleet, "a")) == 4
+
+
+def test_a_note_written_while_a_rekey_is_unfinished_is_shared_afterwards(fleet, monkeypatch):
+    settled(fleet)
+    real = outbox_hosts.ensure_key
+
+    def stop(*a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(outbox_hosts, "ensure_key", stop)
+    fleet.use("a")
+    with pytest.raises(KeyboardInterrupt):
+        outbox_sync.rekey_machine(fleet.kb("a"))
+    monkeypatch.setattr(outbox_hosts, "ensure_key", real)
+    fleet.add("a", "Meanwhile")
+    assert rekey(fleet, monkeypatch, "a").exit_code == 0
+    fleet.now("a")
+    fleet.add("a", "Next")
+    fleet.now("a")
+    texts = [(fleet.outbox_dir("a") / p).read_text() for p in md(fleet, "a")]
+    assert any("Meanwhile" in t for t in texts) and any("Next" in t for t in texts)
