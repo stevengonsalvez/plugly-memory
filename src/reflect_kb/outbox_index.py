@@ -25,7 +25,7 @@ from typing import Any
 
 from reflect_kb import okf, outbound, outbox, outbox_sync, outbox_trust
 from reflect_kb.cli import reindex_job
-from reflect_kb.outbox import OutboxError, git
+from reflect_kb.outbox import OutboxError
 
 TRACKED = "incoming-indexed.json"
 _OURS = re.compile(r"""(?i)^\s*["']?(source_host|shared_copy)["']?\s*:""")
@@ -66,21 +66,6 @@ def real_kit() -> Kit:
                lambda live: LearningsGraphEngine(live).clear_cache())
 
 
-def _source_host(repo: Path, rel: str) -> str:
-    """The machine whose commit last wrote this path (merge commits do not count), named by the key that signed
-    that commit, or "unknown". The author field is never read: any machine can write anything there."""
-    return outbox_trust.source_host(repo, rel)
-
-
-def _committed_text(repo: Path, rel: str) -> str | None:
-    """The text of a note as committed in HEAD, within the gate's size cap: never a file a merge is writing."""
-    size = git(repo, "cat-file", "-s", f"HEAD:{rel}", check=False).stdout.strip()
-    if not size.isdigit() or int(size) > outbound.MAX_NOTE_BYTES:
-        return None
-    done = git(repo, "cat-file", "blob", f"HEAD:{rel}", check=False)
-    return done.stdout if done.returncode == 0 else None
-
-
 def label(text: str, host: str) -> str | None:
     """text with source_host and shared_copy set by us (any the sender wrote are dropped); None if not a note."""
     lines = text.split("\n")
@@ -109,15 +94,17 @@ def incoming_docs(repo: Path, kb: Path) -> list[dict]:
     held, damaged = outbox_sync.held_list()
     if damaged:
         raise OutboxError("the held-back list is unreadable: nothing from other machines is indexed")
+    rels = sorted(r for r in outbox._head_notes(repo) if r not in synced and r not in held and outbound.classify(r) == "note")
+    if not rels:
+        return []                                          # nothing came from elsewhere: no trust list is asked for
+    texts = outbox.cat_blobs(repo, [f"HEAD:{r}" for r in rels])    # committed content, one git process
+    sources = outbox_trust.source_hosts(repo, rels)        # one walk of the history; named by the signing key
     docs: list[dict] = []
-    rels = sorted(outbox._head_notes(repo))
-    sources = outbox_trust.source_hosts(repo, rels)            # one walk of the history; named by the signing key
     for rel in rels:
-        if rel in synced or rel in held or outbound.classify(rel) != "note":
+        raw = texts.get(f"HEAD:{rel}")
+        if raw is None or len(raw) > outbound.MAX_NOTE_BYTES:
             continue
-        text = _committed_text(repo, rel)
-        if text is None:
-            continue
+        text = raw.decode("utf-8", "replace")
         try:
             fm, _body = okf.parse_note(text)
         except ValueError:

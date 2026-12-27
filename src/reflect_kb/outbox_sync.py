@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from reflect_kb import outbound, outbox, outbox_merge, outbox_trust
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_merge, outbox_trust
 from reflect_kb.outbox import OutboxError, RemoteRefused, git
 
 RETRIES = 3                                   # how often main may move under us before we give up (busy)
@@ -202,7 +202,7 @@ def trust_machine(kb: Path, host: str, typed: str) -> None:
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        outbox_trust.confirm_host(repo, host, typed)
+        outbox_hosts.confirm_host(repo, host, typed)
 
 
 def rekey_machine(kb: Path) -> str:
@@ -215,10 +215,10 @@ def rekey_machine(kb: Path) -> str:
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        return outbox_trust.rekey(repo)
+        return outbox_hosts.rekey(repo)
 
 
-def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = False) -> outbox_trust.Revoked:
+def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = False) -> outbox_hosts.Revoked:
     """Stop trusting a machine here; with drop_notes remove what it added. Returns what was done."""
     repo = outbox.outbox_repo()
     if repo is None:
@@ -228,7 +228,7 @@ def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = Fals
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        return outbox_trust.revoke_host(repo, host, drop_notes=drop_notes, anyway=anyway)
+        return outbox_hosts.revoke_host(repo, host, drop_notes=drop_notes, anyway=anyway)
 
 
 def _retake_if_policy_changed(repo: Path, policy, scan) -> None:

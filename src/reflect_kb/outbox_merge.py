@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reflect_kb import outbound, outbox_trust, sync_merge
+from reflect_kb import outbound, outbox_hosts, outbox_trust, sync_merge
 from reflect_kb.outbox import OutboxError, git, sync_dir
 
 DRIVER_MODULE = "reflect_kb.sync_merge"
@@ -380,7 +380,7 @@ def _gate_merged_tree(
         if _unsafe_name(path):
             drop(path, "path")                                 # a control character can make two names look alike
         elif outbox_trust.is_host_path(path):
-            if reason := outbox_trust.host_reason(repo, status, mode, path):
+            if reason := outbox_hosts.host_reason(repo, status, mode, path):
                 drop(path, reason)
         elif _is_record(path):
             records.append((status, mode, path))

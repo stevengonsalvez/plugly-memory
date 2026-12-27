@@ -86,11 +86,13 @@ class Fleet:
                            outbox_trust.fingerprint((folder / "signing" / "key.pub").read_text()))
         for n in keys:
             confirmed = {fp: hid for m, (hid, fp) in keys.items() if m != n}
-            (self.state(n) / "sync" / "trust.json").write_text(json.dumps({"confirmed": confirmed, "revoked": {}}))
+            path = self.state(n) / "sync" / "trust.json"
+            current = json.loads(path.read_text()) if path.exists() else {"accepted": ""}
+            path.write_text(json.dumps({"confirmed": confirmed, "revoked": {}, "accepted": current.get("accepted", "")}))
             self.use(n)
             repo = self.outbox_dir(n)
             for m, (hid, fp) in keys.items():
-                if m == n or (outbox_trust.own_fingerprint(), hid, fp) in outbox_trust._trailers(repo, ["HEAD"])[0]:
+                if m == n or (outbox_trust.own_fingerprint(), hid, fp) in [t[:3] for t in outbox_trust._trailers(repo, ["HEAD"])[0]]:
                     continue
                 rel = f"hosts/{hid}.yaml"
                 (repo / "hosts").mkdir(exist_ok=True)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import click
 
-from reflect_kb import outbound, outbox, outbox_index, outbox_sync, outbox_trust
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_index, outbox_sync, outbox_trust
 from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
@@ -269,9 +269,6 @@ def sync_status(as_json: bool):
                    f"revoked: {trust['revoked']}")
         if trust["damaged"]:
             click.echo("trust: the trust list is missing or unreadable; no sync runs until it is restored")
-        for pending in trust["pending_revokes"]:
-            click.echo(f"REVOKE PENDING for machine {pending}: a machine you trust asked to revoke a key you pinned; tips it signs "
-                       f"are refused until you run reflect sync revoke {pending} or reflect sync trust {pending}")
     elif report["initialised"]:
         click.echo("signing: this outbox has no signing key; commits are refused (run reflect sync init)")
     if report["stale"]:
@@ -297,11 +294,11 @@ def _untrusted_tip_text(result) -> str:
     if result.tip_reason == "revoked_signer":
         return ("main's new commits include one signed by a key revoked here. Nothing was taken or published. "
                 "Remove that machine's access to the hub and put a trusted tip back (4b brings the command)")
-    if result.tip_reason == "pending_revoke":
-        return (f"main's last commit was written by machine {result.tip_host}, whose revoke is pending: a machine you trust asked "
-                f"to revoke it. Decide on this machine: reflect sync revoke {result.tip_host}, or reflect sync trust {result.tip_host} to keep it")
-    who = (f"machine {result.tip_host}" if result.tip_host
-           else f"an unknown key ({result.tip_fingerprint})" if result.tip_fingerprint else "an unsigned or unreadable signature")
+    if not result.tip_fingerprint:
+        return ("main's last commit has no valid ssh signature, so this machine does not trust it. Nothing was taken or "
+                "published. If this hub was made before signing, start with a new, empty hub folder; otherwise remove "
+                "the access of whoever wrote it")
+    who = (f"machine {result.tip_host}" if result.tip_host else f"an unknown key ({result.tip_fingerprint})")
     return (f"main's last commit was written by {who}, which this machine does not trust. Nothing was taken or published. "
             "If it is yours, run reflect sync trust <id>; if not, remove its access to the hub")
 
@@ -335,7 +332,7 @@ def sync_hosts(as_json: bool):
         raise click.exceptions.Exit(2)
     repo = _need_outbox()
     try:
-        rows = outbox_trust.host_rows(repo)
+        rows = outbox_hosts.host_rows(repo)
     except outbox.OutboxError as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
@@ -370,7 +367,7 @@ def sync_trust(host: str, kb: Path | None):
         raise click.exceptions.Exit(2)
     repo = _need_outbox()
     try:
-        rows = [r for r in outbox_trust.host_rows(repo) if r["id"] == host]
+        rows = [r for r in outbox_hosts.host_rows(repo) if r["id"] == host]
     except outbox.OutboxError as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc

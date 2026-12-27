@@ -16,7 +16,7 @@ import yaml
 from click.testing import CliRunner
 from test_sync_now import Fleet, fleet, md, plain_git, signing, two_machines  # noqa: F401  (fleet is a fixture)
 
-from reflect_kb import outbox, outbox_trust
+from reflect_kb import outbox, outbox_hosts, outbox_trust
 from reflect_kb.cli import sync_cli
 from reflect_kb.cli.learnings_cli import cli
 
@@ -301,7 +301,7 @@ def test_a_confirmation_without_a_host_file_naming_the_key_counts_for_nothing(fl
     assert fleet.now("a").exit_code == 0
     plain_git(fleet.outbox_dir("b"), "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
     fleet.use("b")
-    assert any(t[1:] == (cid, cfp) for t in outbox_trust._trailers(fleet.outbox_dir("b"), ["refs/sync/main"])[0])
+    assert any(t[1:3] == (cid, cfp) for t in outbox_trust._trailers(fleet.outbox_dir("b"), ["refs/sync/main"])[0])
     assert cfp not in outbox_trust.trust_state(fleet.outbox_dir("b"), ["refs/sync/main"]).ok
 
 
@@ -459,9 +459,8 @@ def test_a_confirmation_that_failed_halfway_is_finished_by_running_it_again(flee
     fleet.now("a")
     fleet.now("b")
     aid, _ = machine(fleet, "a")
-    real = outbox_trust._save_trust
     with monkeypatch.context() as patch:
-        patch.setattr(outbox_trust, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        patch.setattr(outbox_hosts, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
         monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
         fleet.use("b")
         done = CliRunner().invoke(cli, ["sync", "trust", aid], input=machine(fleet, "a")[1] + "\n")
@@ -471,7 +470,6 @@ def test_a_confirmation_that_failed_halfway_is_finished_by_running_it_again(flee
     assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
     assert hosts(fleet, "b")[aid]["state"] == "trusted"
     assert len(plain_git(fleet.outbox_dir("b"), "log", "--grep=^Sync-Confirm", "--format=%H").split()) == 1
-    assert real is outbox_trust._save_trust
 
 
 def test_a_confirmation_is_published_even_when_the_tree_did_not_change(fleet, monkeypatch):
@@ -509,7 +507,8 @@ def test_a_trusted_machine_cannot_replace_the_key_in_this_machines_own_host_file
     assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
     own = yaml.safe_load(plain_git(fleet.outbox_dir("a"), "show", f"HEAD:hosts/{aid}.yaml"))
     assert outbox_trust.fingerprint(own["key"]) == afp
-    assert hosts(fleet, "a")[aid]["state"] == "this machine"
+    rows = json.JSONDecoder().raw_decode((out := fleet.sync("a", "hosts", "--json").output)[out.index("{"):])[0]["hosts"]
+    assert {r["fingerprint"]: r["state"] for r in rows if r["id"] == aid}[afp] == "this machine"
 
 
 def test_a_host_file_that_is_not_well_formed_is_not_taken(fleet):
@@ -618,7 +617,7 @@ def test_a_revoke_that_failed_halfway_is_finished_by_running_it_again(fleet, mon
     fleet.now("b")
     bid, _ = machine(fleet, "b")
     with monkeypatch.context() as patch:
-        patch.setattr(outbox_trust, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        patch.setattr(outbox_hosts, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
         fleet.use("a")
         assert CliRunner().invoke(cli, ["sync", "revoke", bid]).exit_code != 0
     assert fleet.sync("a", "revoke", bid).exit_code == 0
@@ -762,7 +761,7 @@ def test_status_shows_counts_and_the_key_but_no_names(fleet):
     fleet.now("b")
     report = fleet.status("b")
     assert report["signing"]["fingerprint"] == machine(fleet, "b")[1]
-    assert report["trust"] == {"trusted": 0, "revoked": 0, "damaged": False, "pending_revokes": []}
+    assert report["trust"] == {"trusted": 0, "revoked": 0, "damaged": False}
     assert "Secret title" not in fleet.sync("b", "status").output
 
 
@@ -789,39 +788,117 @@ def test_the_source_machine_is_the_one_whose_key_signed_the_first_commit_of_the_
 
     fleet.use("c")
     assert "more" in (fleet.outbox_dir("c") / rel).read_text()
-    assert outbox_index._source_host(fleet.outbox_dir("c"), rel) == aid        # a started it, whatever b's edit or any author says
+    assert outbox_trust.source_hosts(fleet.outbox_dir("c"), [rel])[rel] == aid        # a started it, whatever b's edit or any author says
     assert aid != bid
 
 
 # ---------------------------------------------------------------- cost
 
 
-def test_the_trust_check_on_5000_notes_and_2000_commits_takes_seconds(fleet):
+def test_the_trust_check_on_5000_notes_and_2000_signed_commits_takes_seconds(fleet):
     make(fleet, "a", "b")
     fleet.now("a")
     hub = fleet.hub
-    stream = []
-    for c in range(2000):
-        stream.append(f"commit refs/heads/big\ncommitter t <t@t> {1700000000 + c} +0000\ndata 3\nc{c % 10}\n")
-        if c == 0:
-            stream.append(f"from refs/heads/main\n")
-        for k in range(c * 5 // 2, (c + 1) * 5 // 2):
-            text = f"---\nuid: U{k:07d}\ntitle: Note {k}\n---\n\nbody {k}\n"
-            stream.append(f"M 100644 inline documents/note-{k}.md\ndata {len(text)}\n{text}\n")
+    stream = ["commit refs/heads/big\ncommitter t <t@t> 1700000000 +0000\ndata 1\nc\nfrom refs/heads/main\n"]
+    for k in range(5000):
+        text = f"---\nuid: U{k:07d}\ntitle: Note {k}\n---\n\nbody {k}\n"
+        stream.append(f"M 100644 inline documents/note-{k}.md\ndata {len(text)}\n{text}\n")
     subprocess.run([shutil.which("git"), "-C", str(hub), "fast-import", "--quiet"], input="".join(stream), text=True, check=True)
-    top = plain_git(hub, "rev-parse", "big").strip()
+    base = plain_git(hub, "rev-parse", "big").strip()
     tree = plain_git(hub, "rev-parse", "big^{tree}").strip()
-    tip = plain_git(hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", top, "-m", "a publishes").strip()
+    parent = base
+    for c in range(2000):                                                      # every commit really signed by a
+        parent = plain_git(hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", parent, "-m", f"c{c}").strip()
+    tip = plain_git(hub, *signing(fleet, "a"), "commit-tree", "-S", tree, "-p", parent, "-m", "a publishes").strip()
     plain_git(hub, "update-ref", "refs/heads/main", tip)
     assert int(plain_git(hub, "rev-list", "--count", "main").strip()) > 2000
     repo = fleet.outbox_dir("b")
     plain_git(repo, "fetch", "-q", str(hub), "+refs/heads/main:refs/sync/main")
     fleet.use("b")
+    data = json.loads((outbox.sync_dir() / "trust.json").read_text())
+    data["accepted"] = base                                                    # b last accepted main before the 2000 commits
+    (outbox.sync_dir() / "trust.json").write_text(json.dumps(data))
     started = time.perf_counter()
     verdict = outbox_trust.judge_tip(repo, "refs/sync/main")
-    assert verdict.trusted
-    assert outbox_trust.host_rows(repo) is not None
+    assert verdict.trusted, verdict.reason
+    assert outbox_hosts.host_rows(repo) is not None
     assert time.perf_counter() - started < 10
+
+
+def test_notes_are_read_for_the_index_with_one_git_process_and_need_no_trust_list_when_all_are_local(fleet):
+    from reflect_kb import outbox_index
+
+    make(fleet, "a")
+    for n in range(40):
+        fleet.add("a", f"Local {n}")
+    fleet.use("a")
+    os.unlink(outbox.sync_dir() / "trust.json")                                # an outbox from before signing has no list
+    before = len(fleet.git_calls())
+    assert outbox_index.incoming_docs(fleet.outbox_dir("a"), fleet.kb("a")) == []
+    assert len(fleet.git_calls()) - before < 5
+
+
+def test_an_honest_revoke_does_not_lock_out_a_machine_that_had_not_taken_the_old_commits(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "From a")
+    fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")
+    for n in "abca":                                                           # c is a member too, but does not sync with b's note
+        pass
+    join(fleet, monkeypatch, "c", "a")
+    fleet.add("b", "Old note of b")
+    assert fleet.now("b").exit_code == 0                                       # b writes main, c has not taken it
+    assert fleet.now("a").exit_code == 0
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    result = fleet.now("c")                                                    # c meets b's commits for the first time, after the revoke
+    assert result.exit_code == 0, result.output
+    assert has_note(fleet, "c", "Old note of b")
+
+
+def test_a_machine_dropped_by_a_revoke_does_not_close_main_for_the_others(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "From a")
+    fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")
+    assert fleet.now("c").exit_code == 1                                       # c joins through b, and also trusts a
+    assert trust(fleet, monkeypatch, "c", "b").exit_code == 0 and trust(fleet, monkeypatch, "c", "a").exit_code == 0
+    assert fleet.now("c").exit_code == 0                                       # only its branch goes: its key is not part of main
+    assert fleet.now("b").exit_code == 0
+    assert trust(fleet, monkeypatch, "b", "c").exit_code == 0
+    assert fleet.now("b").exit_code == 0                                       # b confirms c in main
+    assert fleet.now("a").exit_code == 0                                       # main's last commit is a's; a knows c only through b
+    cid, bid = machine(fleet, "c")[0], machine(fleet, "b")[0]
+    assert hosts(fleet, "a")[cid]["state"] == "trusted"
+    assert fleet.sync("a", "revoke", bid, "--anyway").exit_code == 0
+    assert fleet.now("a").exit_code == 0
+    fleet.add("c", "From c")
+    tip = hub_tip(fleet)
+    result = fleet.now("c")                                                    # c follows a's revoke: b's confirmation of c is gone
+    assert result.exit_code == 0 and "not part of main yet" in result.output
+    assert hub_tip(fleet) == tip and fleet.now("a").exit_code == 0
+
+
+def test_a_drop_notes_that_was_killed_after_the_removal_is_finished_by_running_it_again(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "Started by a")
+    for n in "abcabc":
+        fleet.now(n)
+    aid, _ = machine(fleet, "a")
+    real = outbox_hosts.git
+
+    def die_at_the_commit(repo, *args, **kw):
+        if args and args[0] == "commit" and "-m" in args and "sync: drop what a revoked machine added" in args:
+            raise outbox.OutboxError("killed")
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox_hosts, "git", die_at_the_commit)
+        assert fleet.sync("c", "revoke", aid, "--drop-notes").exit_code == 2
+    assert plain_git(fleet.outbox_dir("c"), "status", "--porcelain").strip() == ""
+    done = fleet.sync("c", "revoke", aid, "--drop-notes")
+    assert done.exit_code == 0 and not has_note(fleet, "c", "Started by a")
 
 
 def tree_with(fleet, repo, base: str, rel: str, text: str) -> str:
@@ -852,7 +929,7 @@ def test_a_confirmation_signed_by_a_key_nobody_trusts_counts_for_nothing(fleet):
     plain_git(repo, "push", "-q", str(fleet.hub), f"{second}:refs/heads/main")      # a trusted tip over x's confirmation
     assert fleet.now("b").exit_code == 0                                            # b trusts a: the tip is fine
     fleet.use("b")
-    assert any(t[1:] == (yid, yfp) for t in outbox_trust._trailers(fleet.outbox_dir("b"), ["HEAD"])[0])
+    assert any(t[1:3] == (yid, yfp) for t in outbox_trust._trailers(fleet.outbox_dir("b"), ["HEAD"])[0])
     assert yfp not in outbox_trust.trust_state(fleet.outbox_dir("b")).ok            # but x's word makes y no friend
     assert hosts(fleet, "b")[yid]["state"] == "pending"
 
@@ -884,7 +961,7 @@ def test_a_commit_that_fails_leaves_the_trust_list_and_the_outbox_as_they_were(f
     fleet.now("a")
     fleet.now("b")
     aid, afp = machine(fleet, "a")
-    real = outbox_trust.git
+    real = outbox_hosts.git
 
     def no_commit(repo, *args, **kw):
         if args and args[0] == "commit":
@@ -894,7 +971,7 @@ def test_a_commit_that_fails_leaves_the_trust_list_and_the_outbox_as_they_were(f
     head = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
     monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
     with monkeypatch.context() as patch:
-        patch.setattr(outbox_trust, "git", no_commit)
+        patch.setattr(outbox_hosts, "git", no_commit)
         fleet.use("b")
         done = CliRunner().invoke(cli, ["sync", "trust", aid], input=afp + "\n")
     assert done.exit_code == 2
@@ -909,7 +986,7 @@ def test_a_revoke_whose_commit_fails_leaves_the_machine_trusted_and_the_index_cl
     fleet.now("a")
     fleet.now("b")
     bid, _ = machine(fleet, "b")
-    real = outbox_trust.git
+    real = outbox_hosts.git
 
     def no_commit(repo, *args, **kw):
         if args and args[0] == "commit":
@@ -917,7 +994,7 @@ def test_a_revoke_whose_commit_fails_leaves_the_machine_trusted_and_the_index_cl
         return real(repo, *args, **kw)
 
     with monkeypatch.context() as patch:
-        patch.setattr(outbox_trust, "git", no_commit)
+        patch.setattr(outbox_hosts, "git", no_commit)
         assert fleet.sync("a", "revoke", bid).exit_code == 2
     assert hosts(fleet, "a")[bid]["state"] == "trusted"
     assert plain_git(fleet.outbox_dir("a"), "status", "--porcelain").strip() == ""
@@ -976,26 +1053,6 @@ def test_a_main_that_was_deleted_is_a_rewrite_for_a_machine_that_had_one(fleet):
     for name in "ab":
         assert fleet.now(name).exit_code == 1                                    # n's new main is not a forward move (nor trusted)
         assert has_note(fleet, name, "From a")
-
-
-def test_a_revoke_passed_on_for_a_key_pinned_here_waits_for_the_owner(fleet, monkeypatch):
-    make(fleet, "a", "b", "c")
-    fleet.add("a", "From a")
-    for n in "abca":
-        fleet.now(n)
-    cid, _ = machine(fleet, "c")
-    assert fleet.sync("a", "revoke", cid).exit_code == 0
-    assert fleet.now("a").exit_code == 0
-    assert fleet.now("b").exit_code == 0                                         # b pinned c itself: the revoke is only pending
-    assert fleet.status("b")["trust"]["pending_revokes"] == [cid]
-    assert "REVOKE PENDING" in fleet.sync("b", "status").output and hosts(fleet, "b")[cid]["state"] == "revoke pending"
-    fleet.add("c", "From c")
-    assert fleet.now("c").exit_code == 0
-    refused = fleet.now("b")
-    assert refused.exit_code == 1 and "revoke is pending" in refused.output and not has_note(fleet, "b", "From c")
-    assert trust(fleet, monkeypatch, "b", "c").exit_code == 0                    # the owner keeps c
-    assert fleet.now("b").exit_code == 0 and has_note(fleet, "b", "From c")
-    assert fleet.status("b")["trust"]["pending_revokes"] == []
 
 
 def test_a_passed_on_revoke_never_applies_to_this_machines_own_key(fleet):
@@ -1087,7 +1144,7 @@ def test_a_machine_that_may_not_write_main_does_not_move_accepted_back_either(fl
     make(fleet, "c", trusted=False)
     ids = {n: machine(fleet, n) for n in "ab"}
     (fleet.state("c") / "sync" / "trust.json").write_text(
-        json.dumps({"confirmed": {ids[m][1]: ids[m][0] for m in "ab"}, "revoked": {}, "kept": {}}))
+        json.dumps({"confirmed": {ids[m][1]: ids[m][0] for m in "ab"}, "revoked": {}, "accepted": ""}))
     fleet.add("a", "One")
     fleet.now("a")
     old = hub_tip(fleet)
@@ -1138,16 +1195,19 @@ def test_a_machine_restored_from_a_backup_catches_up_with_its_own_branch_on_the_
     assert has_note(fleet, "b", "Two")
 
 
-def test_a_pending_revoke_that_was_decided_leaves_status(fleet, monkeypatch):
+
+def test_a_revoke_by_a_trusted_machine_is_followed_even_for_a_key_pinned_here(fleet, monkeypatch):
     make(fleet, "a", "b", "c")
     fleet.add("a", "From a")
     for n in "abca":
         fleet.now(n)
     cid, _ = machine(fleet, "c")
     assert fleet.sync("a", "revoke", cid).exit_code == 0
-    fleet.now("a")
-    fleet.now("b")
-    assert fleet.status("b")["trust"]["pending_revokes"] == [cid]
-    assert fleet.sync("b", "revoke", cid).exit_code == 0                           # the owner revokes it here too
-    assert fleet.status("b")["trust"]["pending_revokes"] == []
-    assert "REVOKE PENDING" not in fleet.sync("b", "status").output
+    assert fleet.now("a").exit_code == 0
+    assert fleet.now("b").exit_code == 0                                         # b pinned c itself, and follows a's revoke
+    assert hosts(fleet, "b")[cid]["state"] == "revoked"
+    fleet.add("c", "From c")
+    assert fleet.now("c").exit_code == 0
+    refused = fleet.now("b")
+    assert refused.exit_code == 1 and "does not trust" in refused.output and not has_note(fleet, "b", "From c")
+    assert trust(fleet, monkeypatch, "b", "c").exit_code == 2                    # and it stays revoked

@@ -231,12 +231,13 @@ def _git_env() -> dict[str, str]:
 
 def git(
     repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None, extra: tuple[str, ...] = (),
-) -> subprocess.CompletedProcess[str]:
+    input: bytes | None = None, raw: bool = False,
+) -> subprocess.CompletedProcess[Any]:
     """Run one allowed git subcommand in repo. Anything else raises before a process starts."""
     sub = next((a for a in args if not a.startswith("-")), "")
     if sub not in ALLOWED_GIT:
         raise OutboxError(f"git {sub or '(none)'} is not allowed in the outbox")
-    return _run_git(repo, args, check=check, env=env, extra=extra)
+    return _run_git(repo, args, check=check, env=env, extra=extra, input=input, raw=raw)
 
 
 def _author_email() -> str:
@@ -246,6 +247,26 @@ def _author_email() -> str:
     except OSError:
         return "reflect-sync@localhost"
     return f"host-{value}@reflect-sync.invalid" if HOST_ID_RE.fullmatch(value) else "reflect-sync@localhost"
+
+
+def cat_blobs(repo: Path, specs: list[str]) -> dict[str, bytes]:
+    """spec -> content for each object that exists, with one git process (git cat-file --batch)."""
+    if not specs:
+        return {}
+    data = git(repo, "cat-file", "--batch", input="".join(f"{s}\n" for s in specs).encode(), raw=True, check=False).stdout
+    found: dict[str, bytes] = {}
+    pos = 0
+    for spec in specs:
+        end = data.find(b"\n", pos)
+        if end < 0:
+            break
+        head = data[pos:end].split()
+        pos = end + 1
+        if len(head) == 3 and head[1] != b"missing" and head[2].isdigit():
+            size = int(head[2])
+            found[spec] = data[pos:pos + size]
+            pos += size + 1
+    return found
 
 
 def signing_key() -> Path | None:
@@ -267,8 +288,8 @@ def _signing_config(sub: str, args: tuple[str, ...]) -> tuple[str, ...]:
 
 def _run_git(
     repo: Path, args: tuple[str, ...], *, check: bool = True, env: dict[str, str] | None = None,
-    extra: tuple[str, ...] = (),
-) -> subprocess.CompletedProcess[str]:
+    extra: tuple[str, ...] = (), input: bytes | None = None, raw: bool = False,
+) -> subprocess.CompletedProcess[Any]:
     """Run git with the outbox's fixed configuration. Callers choose the subcommand: git() only allows the
     local ones, outbox_sync._transfer is the one place that runs fetch and push, and only on a local path."""
     sub = next((a for a in args if not a.startswith("-")), "")
@@ -282,14 +303,15 @@ def _run_git(
            "-c", "user.name=reflect-sync", "-c", f"user.email={_author_email()}",
            "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *extra, *args]
     try:
-        raw = subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S,
+        out = subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S, input=input,
                              check=False, env={**_git_env(), **(env or {})})
     except (OSError, subprocess.SubprocessError) as exc:
         raise OutboxError(f"git {sub} could not run") from exc
     # decoded by hand: text mode would turn a carriage return into a newline, also inside -z output, and
     # a path with one would be read as another path
     done = subprocess.CompletedProcess(
-        raw.args, raw.returncode, raw.stdout.decode("utf-8", "surrogateescape"), raw.stderr.decode("utf-8", "surrogateescape"))
+        out.args, out.returncode, out.stdout if raw else out.stdout.decode("utf-8", "surrogateescape"),
+        out.stderr.decode("utf-8", "surrogateescape"))
     if check and done.returncode != 0:
         raise OutboxError(f"git {sub} failed (exit {done.returncode})")
     return done
@@ -347,7 +369,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
     _private_dir(repo)
     ignore = repo / ".gitignore"
     wanted = outbox_ignore_text()
-    from reflect_kb import outbox_trust
+    from reflect_kb import outbox_hosts, outbox_trust
 
     with _locked(repo if (repo / ".git").is_dir() else None):
         outbox_trust.ensure_key(host)                  # before the first commit that is signed
@@ -357,7 +379,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
             git(repo, "commit", "-q", NO_SIGN, "--allow-empty", "-m", ROOT_MESSAGE, env=ROOT_ENV)   # the same root everywhere, so never signed
             ignore.write_text(wanted, encoding="utf-8")
             git(repo, "add", "--", ".gitignore")
-            outbox_trust.stage_host_file(repo)             # the first signed commit also carries this machine's key
+            outbox_hosts.stage_host_file(repo)             # the first signed commit also carries this machine's key
             git(repo, "commit", "-q", "-m", "sync: init")
             _update_state(commits=1)
         elif not ignore.is_file() or ignore.read_text(encoding="utf-8") != wanted:
@@ -367,7 +389,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
             _update_state(commits=1)
         from reflect_kb import outbox_merge
 
-        outbox_trust.commit_host_file(repo)            # this machine's id and public key (idempotent)
+        outbox_hosts.commit_host_file(repo)            # this machine's id and public key (idempotent)
         outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
         config = _read_json(sync_dir() / "config.json", {})        # keep what other commands recorded (the hub)
         config.update({"outbox": str(repo), "kb": str(kb_real)})
@@ -823,7 +845,11 @@ def _signing_status() -> dict[str, Any]:
     """This machine's key fingerprint (public), read from files: status starts no process."""
     from reflect_kb import outbox_trust
 
-    return {"fingerprint": outbox_trust.own_fingerprint_or_none(), "host": _read_host_id()}
+    try:
+        fingerprint = outbox_trust.own_fingerprint()
+    except OutboxError:
+        fingerprint = None
+    return {"fingerprint": fingerprint, "host": _read_host_id()}
 
 
 def _read_host_id() -> str | None:
@@ -838,12 +864,11 @@ def _trust_status() -> dict[str, Any]:
     from reflect_kb import outbox_trust
 
     try:
-        confirmed, revoked = outbox_trust.load_trust()
+        data = outbox_trust.load_trust()
         damaged = False
     except OutboxError:
-        confirmed, revoked, damaged = {}, {}, True
-    return {"trusted": len(confirmed), "revoked": len(revoked), "damaged": damaged,
-            "pending_revokes": outbox_trust.pending_revokes()}
+        data, damaged = {"confirmed": {}, "revoked": {}}, True
+    return {"trusted": len(data["confirmed"]), "revoked": len(data["revoked"]), "damaged": damaged}
 
 
 def status() -> dict[str, Any]:

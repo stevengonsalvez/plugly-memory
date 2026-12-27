@@ -1,0 +1,249 @@
+"""Host files and the owner's commands: confirm (pin) a machine, revoke it, give this machine a new key (slice 4a).
+
+The rules they serve are in outbox_trust. Every command is a signed commit first and this machine's trust list second,
+so a run that failed halfway is finished by running it again."""
+
+from __future__ import annotations
+
+import contextlib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from reflect_kb import outbound, outbox
+from reflect_kb.outbox import OutboxError, git
+from reflect_kb.outbox_trust import (
+    CONFIRM_KEY, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, _folder, _is_ancestor,
+    _save_trust, _seen_hosts, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint,
+    parse_host_file, public_key, trust_state,
+)
+
+
+def rekey(repo: Path) -> str:
+    """A new signing key for this machine (the old pair is moved aside, never deleted) and its host file committed with
+    it. This is how a revoked machine comes back. Caller holds the outbox lock. Returns the new fingerprint."""
+    folder, old = _folder(), own_fingerprint()
+    aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old[len("SHA256:"):])[:12])
+    aside.mkdir(mode=0o700, exist_ok=True)
+    for name in ("key", "key.pub"):
+        (folder / name).replace(aside / name)
+    ensure_key(outbox.host_id())
+    commit_host_file(repo)
+    return own_fingerprint()
+
+
+def stage_host_file(repo: Path) -> str | None:
+    """Write this machine's own host file into the outbox and stage it; its path, or None when it is already there."""
+    host = outbox.host_id()
+    rel = f"{HOSTS_DIR}/{host}.yaml"
+    text = yaml.safe_dump({"id": host, "key": public_key()}, sort_keys=True)
+    with contextlib.suppress(OSError):
+        if (repo / rel).read_text(encoding="utf-8") == text:
+            return None
+    (repo / HOSTS_DIR).mkdir(exist_ok=True)
+    (repo / rel).write_text(text, encoding="utf-8")
+    git(repo, "add", "--", rel)
+    return rel
+
+
+def commit_host_file(repo: Path) -> bool:
+    """Commit this machine's own host file (signed) when it is missing or changed. Caller holds the outbox lock."""
+    rel = stage_host_file(repo)
+    if rel is None:
+        return False
+    git(repo, "commit", "-q", "-m", "sync: host key", "--", rel)
+    outbox._update_state(commits=1)
+    return True
+
+
+def host_reason(repo: Path, status: str, mode: str, path: str) -> str | None:
+    """Why an incoming host file may not be taken (this machine keeps its own), or None: host files only grow, this
+    machine's own is never replaced, and one that is not well formed is not taken."""
+    if status == "D":
+        return "host_removed"
+    if mode not in ("100644", "100755"):
+        return "not_a_regular_file"
+    if path == f"{HOSTS_DIR}/{outbox.host_id()}.yaml":
+        return "host_file"
+    text, _why = outbound.read_capped(repo / path)
+    return "host_file" if text is None or parse_host_file(path, text) is None else None
+
+
+# ---------------------------------------------------------------------------
+# Hosts, confirming, revoking
+# ---------------------------------------------------------------------------
+
+
+def host_rows(repo: Path) -> list[dict]:
+    """Every host file this machine has seen, with its state: "this machine", "trusted", "pending" (new), "changed"
+    (another key of this id is trusted) or "revoked"."""
+    state = trust_state(repo, ["refs/sync/main"])
+    own, me = outbox.host_id(), own_fingerprint()
+    rows = []
+    for (host, fp), (info, _text) in sorted(_seen_hosts(repo, ("HEAD", "refs/sync/main") if _exists(repo, "refs/sync/main") else ("HEAD",)).items()):
+        if host == own:
+            status = "this machine" if fp == me else "changed"
+        elif fp in state.revoked:
+            status = "revoked"
+        elif fp in state.ok:
+            status = "trusted"
+        else:
+            status = "changed" if host in state.ok.values() else "pending"
+        rows.append({"id": host, "fingerprint": fp, "state": status, "retired": info["status"] == "retired"})
+    return rows[:MAX_HOST_FILES]
+
+
+def _reset(repo: Path) -> None:
+    with contextlib.suppress(OutboxError):
+        git(repo, "reset", "-q", "--hard", "HEAD", check=False)
+
+
+def confirm_host(repo: Path, host: str, typed: str) -> str:
+    """The owner pins another machine's key: the typed fingerprint must equal the one in a host file seen here. First a
+    signed "Sync-Confirm" commit (it carries the host file, so main names the key), then this machine's list; a re-run
+    after a failure in between completes it. A revoked key stays revoked. Caller holds the lock."""
+    if not outbox.HOST_ID_RE.fullmatch(host):
+        raise TrustError("that is not a machine id")
+    if host == outbox.host_id():
+        raise TrustError("this machine is already trusted")
+    seen = _seen_hosts(repo, ("HEAD", "refs/sync/main") if _exists(repo, "refs/sync/main") else ("HEAD",))
+    row = next(((info, text) for (h, fp), (info, text) in seen.items() if h == host and fp == typed.strip()), None)
+    if row is None:
+        if not any(h == host for h, _fp in seen):
+            raise TrustError("no host file for that machine has arrived here: run reflect sync now first")
+        raise TrustError("the fingerprint typed does not match: nothing was confirmed")
+    info, text = row
+    fp = info["fingerprint"]
+    state = trust_state(repo, ["refs/sync/main"])
+    if fp in state.revoked:
+        raise TrustError("that key was revoked and stays revoked everywhere: on that machine run reflect sync rekey, "
+                         "then confirm the new key")
+    data = load_trust()
+    if fp in data["confirmed"]:
+        raise TrustError("that machine is already confirmed here")
+    older = {old: owner for old, owner in state.ok.items() if owner == host and old != fp}     # a new key replaces the old
+    if (own_fingerprint(), host, fp) not in [t[:3] for t in _trailers(repo, ["HEAD"])[0]]:
+        try:
+            rel = f"{HOSTS_DIR}/{host}.yaml"
+            if not ((repo / rel).exists() and (repo / rel).read_text(encoding="utf-8") == text):
+                (repo / HOSTS_DIR).mkdir(exist_ok=True)
+                (repo / rel).write_text(text, encoding="utf-8")
+                git(repo, "add", "--", rel)
+            lines = [f"{CONFIRM_KEY}: {host} {fp}", *[f"{REVOKE_KEY}: {host} {old}" for old in sorted(older)]]
+            git(repo, "commit", "-q", "--allow-empty", "-m", "sync: confirm a machine", "-m", "\n".join(lines))
+            outbox._update_state(commits=1)
+        except BaseException:
+            _reset(repo)
+            raise
+    for old in older:
+        data["confirmed"].pop(old, None)
+        data["revoked"][old] = host
+    data["confirmed"][fp] = host
+    _save_trust(data)
+    return fp
+
+
+class DependantsError(TrustError):
+    """Revoking would drop machines that are trusted only through the revoked one."""
+
+    def __init__(self, dependants: list[str]):
+        super().__init__("these machines are trusted only through that machine and would drop to pending: "
+                         + ", ".join(dependants) + ". Pin each first with reflect sync trust <id>, or run again with --anyway")
+        self.dependants = dependants
+
+
+@dataclass
+class Revoked:
+    dropped: int = 0
+    kept: dict[str, int] = field(default_factory=dict)         # host id -> notes it added that another trusted machine edited since
+    dependants: list[str] = field(default_factory=list)
+    closed_main: bool = False                                  # the revoked key signed main's tip: main stays closed
+
+
+def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool = False) -> Revoked:
+    """Stop trusting a machine's keys, for good. First a signed "Sync-Revoke" commit (every machine that trusts this
+    one follows it) with the host file marked retired, then the removal when asked, then this machine's list; a re-run
+    after a failure completes it. With drop_notes the notes whose FIRST adding commit one of its keys signed are
+    removed, except those another trusted machine wrote last. Caller holds the lock."""
+    if not outbox.HOST_ID_RE.fullmatch(host):
+        raise TrustError("that is not a machine id")
+    me = own_fingerprint()
+    if host == outbox.host_id():
+        raise TrustError("this machine cannot revoke itself: use another machine")
+    has_main = _exists(repo, "refs/sync/main")
+    state = trust_state(repo, ["refs/sync/main"])
+    confirms, _revokes = _trailers(repo, ["HEAD", *(["refs/sync/main"] if has_main else [])])
+    keys = {fp for fp, owner in {**state.revoked, **state.ok}.items() if owner == host}
+    keys |= {fp for (h, fp) in _seen_hosts(repo, ("HEAD", "refs/sync/main") if has_main else ("HEAD",)) if h == host}
+    keys |= {fp for _s, h, fp, _sha in confirms if h == host}
+    keys.discard(me)
+    if not keys:
+        raise TrustError("no such machine is known here")
+    after = trust_state(repo, ["refs/sync/main"], also_revoked={fp: host for fp in keys})
+    dependants = sorted({owner for fp, owner in state.ok.items() if fp not in after.ok and fp not in keys})
+    if dependants and not anyway:
+        raise DependantsError(dependants)
+    result = Revoked(dependants=dependants)
+    if has_main:
+        tip, accepted = git(repo, "rev-parse", "refs/sync/main^{commit}").stdout.strip(), accepted_main()
+        old_news = accepted is not None and _exists(repo, accepted) and (tip == accepted or _is_ancestor(repo, tip, accepted))
+        result.closed_main = not old_news and _signers(repo, [tip]).get(tip) in keys
+    try:
+        _commit_revoke(repo, host, keys, me)
+        if drop_notes:
+            result.dropped, result.kept = _drop_added_by(repo, keys, state)
+    except BaseException:
+        _reset(repo)
+        raise
+    data = load_trust()
+    for fp in keys:
+        data["confirmed"].pop(fp, None)
+        data["revoked"][fp] = host
+    _save_trust(data)
+    return result
+
+
+def _commit_revoke(repo: Path, host: str, keys: set[str], me: str) -> None:
+    done = {fp for signer, h, fp, _s in _trailers(repo, ["HEAD"])[1] if signer == me and h == host}
+    rel = f"{HOSTS_DIR}/{host}.yaml"
+    text, _why = outbound.read_capped(repo / rel)
+    info = parse_host_file(rel, text) if text is not None else None
+    retire = info is not None and info["status"] != "retired"
+    todo = sorted(keys - done)
+    if not retire and not todo:
+        return
+    if retire and info is not None:
+        (repo / rel).write_text(yaml.safe_dump({"id": host, "key": info["key"], "status": "retired"}, sort_keys=True), encoding="utf-8")
+        git(repo, "add", "--", rel)
+    git(repo, "commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m",
+        "\n".join(f"{REVOKE_KEY}: {host} {fp}" for fp in todo) or "no new key")
+    outbox._update_state(commits=1)
+
+
+def _drop_added_by(repo: Path, keys: set[str], state: TrustState) -> tuple[int, dict[str, int]]:
+    """Remove the notes whose first adding commit one of these keys signed, unless another trusted key wrote them last
+    (that machine's work stays; the count per machine is returned)."""
+    from reflect_kb import outbox_merge
+
+    adds, last = _writers(repo)
+    in_head = set(git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD").stdout.split("\0")) - {""}
+    wanted = {p: s for p, s in adds.items() if p in in_head and not outbox_merge._unsafe_name(p)
+              and (outbound.classify(p) in ("note", "sidecar") or outbox_merge._is_record(p))}
+    signers = _signers(repo, sorted(set(wanted.values()) | {last[p] for p in wanted if p in last}))
+    mine = {p for p, s in wanted.items() if signers.get(s) in keys}
+    kept: dict[str, int] = {}
+    for p in sorted(mine):
+        later = signers.get(last.get(p, ""))
+        if later is not None and later not in keys and later in state.ok:
+            mine.discard(p)
+            kept[state.ok[later]] = kept.get(state.ok[later], 0) + (outbound.classify(p) == "note")
+    side = outbound.SIDECAR_SUFFIX
+    mine |= {p[: -len(".md")] + side for p in list(mine) if outbound.classify(p) == "note" and p[: -len(".md")] + side in in_head}
+    if not mine:
+        return 0, kept
+    git(repo, "rm", "-q", "-f", "--ignore-unmatch", "--", *sorted(mine))
+    git(repo, "commit", "-q", "-m", "sync: drop what a revoked machine added")
+    outbox._update_state(commits=1)
+    return len(mine), kept
