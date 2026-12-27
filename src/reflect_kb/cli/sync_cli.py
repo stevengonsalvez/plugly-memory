@@ -296,21 +296,20 @@ def _untrusted_tip_text(result) -> str:
     if result.tip_reason == "no_main":
         return ("the hub has no main, but this machine accepted one before. If you moved to a new, empty remote, "
                 "that move is not available yet (it comes in a later part): nothing was lost here and only this machine's "
-                "own branch was sent. If you did not, main was removed on the hub: remove the access of whoever did it")
+                "own branch was sent. If you did not, main was removed on the hub: remove the access of whoever did it, then run reflect sync reclaim")
     if result.tip_reason == "rewrite":
         return ("main did not move forward from the last main this machine accepted (it was rewritten or removed on the hub). "
-                "Nothing was taken or published. Remove the access of whoever did it; the command that puts a trusted tip "
-                "back on top comes in 4b")
+                "Nothing was taken or published. Remove the access of whoever did it, then run reflect sync reclaim")
     if result.tip_reason == "revoked_signer":
         return ("main's new commits include one signed by a key revoked here. Nothing was taken or published. "
-                "Remove that machine's access to the hub and put a trusted tip back (4b brings the command)")
+                "Remove that machine's access to the hub, then run reflect sync reclaim to put a trusted tip back")
     if not result.tip_fingerprint:
         return ("main's last commit has no valid ssh signature, so this machine does not trust it. Nothing was taken or "
                 "published. If this hub was made before signing, start with a new, empty hub folder; otherwise remove "
-                "the access of whoever wrote it")
+                "the access of whoever wrote it, then run reflect sync reclaim")
     who = (f"machine {result.tip_host}" if result.tip_host else f"an unknown key ({result.tip_fingerprint})")
     return (f"main's last commit was written by {who}, which this machine does not trust. Nothing was taken or published. "
-            "If it is yours, run reflect sync trust <id>; if not, remove its access to the hub")
+            "If it is yours, run reflect sync trust <id>; if not, remove its access to the hub, then run reflect sync reclaim")
 
 
 def _interactive() -> bool:
@@ -413,6 +412,45 @@ def sync_join(remote: str | None, hub: str | None, kb: Path | None, reindex: boo
         else:
             if indexed is not None:
                 click.echo(f"index: {indexed.indexed} added; {'complete' if indexed.complete else 'stopped early'}")
+
+
+@sync_group.command("reclaim")
+@click.option("--hub", "hub", type=str, default=None, help="The hub folder, when this machine syncs with a folder given for the run")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_reclaim(hub: str | None, kb: Path | None):
+    """Put the main this machine accepted back on top of a main that is untrusted or was rewritten.
+
+    First remove the access of whoever wrote that main on the remote (sync cannot do it). Then run this yourself in a
+    terminal and type that machine's id or fingerprint (shown below) to say its access is gone. One signed commit goes to
+    the remote's main on top of what is there: its tree is exactly the main this machine accepted, and it names what it
+    replaced. Other machines accept it when they trust its signer and its tree is a main they accept too. Only a machine
+    whose key is part of main can do this. If main moves while it runs, it stops: nothing is retried.
+
+    Examples:
+        reflect sync reclaim
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    if not _interactive():
+        click.echo("reclaiming needs a terminal: you type the writer's id or fingerprint, it cannot be scripted", err=True)
+        raise click.exceptions.Exit(2)
+    _need_outbox()
+
+    def ask(info: dict) -> str:
+        click.echo(f"main on the remote is not one this machine trusts. Written by: "
+                   f"{info['host'] or 'an unknown machine'} ({info['fingerprint'] or 'no valid signature'})")
+        click.echo(f"it will be covered by a commit holding the main accepted here ({info['accepted'][:12]})")
+        return click.prompt("Type the id or fingerprint above once its access to the remote is removed "
+                            "(or 'unknown' when nothing is shown)", prompt_suffix=": ", err=True)
+
+    try:
+        done = outbox_sync.reclaim_machine(_kb_root(kb), hub, ask=ask)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"main put back ({done.commit[:12]}); writer {done.writer}. Run reflect sync now here, and on the other machines "
+               "(they accept it when its tree is a main they accept). Revoke that machine's key with reflect sync revoke")
 
 
 @sync_group.command("leave")

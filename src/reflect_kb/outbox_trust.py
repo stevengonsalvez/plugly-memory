@@ -41,6 +41,9 @@ CONFIRM_KEY, REVOKE_KEY = "Sync-Confirm", "Sync-Revoke"
 HOST_PATH = re.compile(r"hosts/([0-9a-f]{16})\.yaml")
 FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+RECLAIM_KEY = "Sync-Reclaim"
+NO_MAIN = "0" * 40                                          # the bad sha of a reclaim when the hub had no main
+_RECLAIM = re.compile(rf"{RECLAIM_KEY}: ([0-9a-f]{{40}}|[0-9a-f]{{64}}) ([0-9a-f]{{16}}|SHA256:[A-Za-z0-9+/]{{43}}|unknown)")
 _TRAILER = re.compile(r"(Sync-Confirm|Sync-Revoke): ([0-9a-f]{16}) (SHA256:[A-Za-z0-9+/]{43})")
 MAX_HOST_FILE, MAX_HOST_FILES, MIN_GIT, _BATCH = 1024, 256, (2, 34), 100
 _ED25519 = struct.pack(">I", 11) + b"ssh-ed25519"
@@ -377,9 +380,68 @@ class Tip:
     member: bool = False                                      # this machine's own key is already part of main
     reason: str = ""                                          # untrusted, rewrite or revoked_signer
     nothing_new: bool = False                                 # main is what this machine accepted, or older
+    reclaimed: bool = False                                   # a trusted machine put a main on top of an untrusted or rewritten one
 
 
-def judge_tip(repo: Path, ref: str) -> Tip:
+def reclaim_trailer(repo: Path, sha: str) -> tuple[str, str] | None:
+    """(the sha it replaced, the writer) from a Sync-Reclaim trailer, or None. Whether it counts is judge_tip's decision."""
+    message = git(repo, "cat-file", "commit", sha).stdout.partition("\n\n")[2]
+    for line in message.rstrip("\n").rsplit("\n\n", 1)[-1].split("\n"):
+        if (m := _RECLAIM.fullmatch(line)):
+            return m[1], m[2]
+    return None
+
+
+def is_reclaim(repo: Path, sha: str) -> bool:
+    return reclaim_trailer(repo, sha) is not None
+
+
+def _reclaim_covered(repo: Path, tip: str, state: TrustState, accepted: str | None) -> list[str]:
+    """The tips that trusted reclaim commits in tip's history replaced. They and what is below them do not count as new
+    commits when the keys are checked: the reclaim's tree covers their content, and a machine that was behind would otherwise
+    stay closed for a revoked writer that was already put back."""
+    out = []
+    for sha in _rev_list(repo, [tip], "-n", "20", f"--grep=^{RECLAIM_KEY}: "):
+        found = reclaim_trailer(repo, sha)
+        if (found and found[0] != NO_MAIN and _exists(repo, found[0]) and _signers(repo, [sha]).get(sha) in state.ok
+                and _reclaim_restores_an_accepted_main(repo, sha, accepted)):
+            out.append(found[0])
+    return out
+
+
+def tree_seen_before(repo: Path, tip: str) -> bool:
+    """Is the tree of tip one this machine already had: the tree of the main it accepted, or of a commit in its own history?"""
+    tree = git(repo, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
+    accepted = accepted_main()
+    if accepted and _exists(repo, accepted) and git(repo, "rev-parse", f"{accepted}^{{tree}}").stdout.strip() == tree:
+        return True
+    return tree in git(repo, "log", "-n", "500", "--format=%T", "HEAD", check=False).stdout.split()
+
+
+def _reclaim_restores_an_accepted_main(repo: Path, tip: str, accepted: str | None) -> bool:
+    """A reclaim brings nothing new: its tree is one this machine already had (see tree_seen_before), or the tree of an
+    earlier main in its history that this machine would accept by the usual rules."""
+    tree = git(repo, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
+    if tree_seen_before(repo, tip):
+        return True
+    for line in git(repo, "log", "-n", "500", "--format=%H %T", f"{tip}^@", check=False).stdout.splitlines():
+        sha, _, found = line.partition(" ")
+        if found == tree and _SHA.fullmatch(sha) and judge_tip(repo, sha, _inner=True).trusted:
+            return True
+    return False
+
+
+def _reclaim_base(repo: Path, tip: str, state: TrustState, accepted: str | None) -> str | None:
+    """The newest reclaim commit in tip's history that a trusted machine signed and that puts back a main this machine
+    accepts. Main moved on after it (a machine published on top), so this is where the new commits start."""
+    for sha in _rev_list(repo, [tip], "-n", "20", f"--grep=^{RECLAIM_KEY}: "):
+        fp = _signers(repo, [sha]).get(sha)
+        if fp in state.ok and is_reclaim(repo, sha) and _reclaim_restores_an_accepted_main(repo, sha, accepted):
+            return sha
+    return None
+
+
+def judge_tip(repo: Path, ref: str, *, _inner: bool = False) -> Tip:
     """May this machine merge ref (main)? See the module doc. member: may this machine also write main."""
     tip = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
     state, accepted = trust_state(repo, [ref]), accepted_main()
@@ -388,13 +450,19 @@ def judge_tip(repo: Path, ref: str) -> Tip:
         return Tip(True, tip, member=_own_key_in(repo, ref, state), nothing_new=True)
     fp = _signers(repo, [tip]).get(tip)
     host = state.ok.get(fp or "") or state.revoked.get(fp or "") or next((h for (h, f) in _seen_hosts(repo) if f == fp), None)
+    if not _inner and fp in state.ok and is_reclaim(repo, tip) and _reclaim_restores_an_accepted_main(repo, tip, accepted):
+        return Tip(True, tip, fp, host, member=_own_key_in(repo, ref, state), reclaimed=True)    # an accepted main, put back on top
     if fp is None or fp not in state.ok:
         return Tip(False, tip, fp, host, reason="untrusted")
     if accepted is not None and (not _exists(repo, accepted) or not _is_ancestor(repo, accepted, tip)):
-        return Tip(False, tip, fp, host, reason="rewrite")          # main did not move forward from what we accepted
+        base = None if _inner else _reclaim_base(repo, tip, state, accepted)         # a reclaim below the tip is a new start
+        if base is None:
+            return Tip(False, tip, fp, host, reason="rewrite")      # main did not move forward from what we accepted
+        accepted = base
     # the new commits (all of them when nothing was accepted yet): one naming a revoked key is fine only at or below a
     # trusted commit that revokes that key
-    named = _embedded_keys(repo, _rev_list(repo, [tip, *([f"^{accepted}"] if accepted else [])]))
+    covered = [] if _inner else _reclaim_covered(repo, tip, state, accepted)
+    named = _embedded_keys(repo, _rev_list(repo, [tip, *([f"^{accepted}"] if accepted else []), *[f"^{c}" for c in covered]]))
     if any(key in state.revoked and not any(_is_ancestor(repo, sha, r) for r in state.revoked_at.get(key, []))
            for sha, key in named.items()):
         return Tip(False, tip, fp, host, reason="revoked_signer")
