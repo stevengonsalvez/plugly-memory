@@ -358,6 +358,92 @@ def sync_remote_set(url: str):
                "(its signing key) with write access, no other keys or tokens on it, no CI that can push.")
 
 
+@sync_group.command("join")
+@click.option("--remote", "remote", type=str, default=None, help="The remote of your set: ssh://host/path, user@host:path or https://host/path, no credentials")
+@click.option("--hub", "hub", type=str, default=None, help="A bare git repository in a local folder, instead of a remote")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+@click.option("--reindex/--no-reindex", default=True, help="Then bring the search index in line with the notes that came (default: yes)")
+def sync_join(remote: str | None, hub: str | None, kb: Path | None, reindex: bool):
+    """Bring this machine into your set of machines.
+
+    The repository must exist already: join never creates it. It makes a copy of the notes first, makes this machine's
+    key, takes the remote's main into quarantine, and trusts nothing until you type the fingerprint of one machine you
+    already use (reflect sync hosts there, or reflect sync status). This machine writes main once a machine in the set
+    confirms it (reflect sync trust <this id> there). Run it yourself in a terminal. It stops without changes to the notes;
+    run it again to carry on.
+
+    Examples:
+        reflect sync join --remote git@github.com:me/kb.git
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    if not _interactive():
+        click.echo("joining needs a terminal: you type a fingerprint, it cannot be scripted", err=True)
+        raise click.exceptions.Exit(2)
+
+    def ask(rows: list[dict]) -> str:
+        for row in rows:
+            click.echo(f"machine {row['id']} (not trusted yet)")
+        return click.prompt("Type the fingerprint of one machine you already use (shown there by reflect sync status)",
+                            prompt_suffix=": ", err=True)
+
+    try:
+        done = outbox_sync.join_machine(_kb_root(kb), hub_spec=hub, remote_spec=remote, ask=ask)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    if done.backup:
+        click.echo(f"a copy of the notes was made first: {done.backup}")
+        click.echo("the copy stays on this machine until you remove it")
+    click.echo(f"this machine: {outbox.host_id()}; signing key {done.fingerprint}")
+    if done.first:
+        click.echo("the repository had no main: this machine wrote it and is the first machine")
+    else:
+        click.echo(f"trusted machine {done.pinned}. This machine's key is part of main once a machine in the set confirms it: "
+                   f"there run 'reflect sync trust {outbox.host_id()}' (type the key above), sync there, then sync here again")
+    click.echo("Owner's checklist: " + "A private repository, no collaborators, one deploy key per machine (its signing key) with write access, no other keys or tokens on it, no CI that can push.")
+    if not outbox.enabled():
+        click.echo("sync.enabled is off: nothing is committed on write until a user-level reflect.toml sets it")
+    if reindex:
+        try:
+            indexed = outbox_index.update_index(_kb_root(kb))
+        except (outbox.OutboxError, ImportError) as exc:
+            click.echo(f"index: not updated ({exc}); run reflect sync now --reindex", err=True)
+        else:
+            if indexed is not None:
+                click.echo(f"index: {indexed.indexed} added; {'complete' if indexed.complete else 'stopped early'}")
+
+
+@sync_group.command("leave")
+@click.option("--hub", "hub", type=str, default=None, help="The hub folder, when this machine syncs with a folder given for the run")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+@click.option("--yes", "yes", is_flag=True, help="Do not ask")
+def sync_leave(hub: str | None, kb: Path | None, yes: bool):
+    """Leave your set of machines. The notes on every machine, and on main, stay.
+
+    A last sync; this machine's host file is marked retired (signed) and shared; the tag retired/host/<id> is put on the
+    remote and this machine's branch there is deleted. To come back, run reflect sync rekey (a new machine) and have
+    it confirmed. Removing this machine's key from the remote is still yours to do.
+
+    Examples:
+        reflect sync leave
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    _need_outbox()
+    if not yes:
+        click.confirm("Leave the set? This machine stops syncing; its notes stay everywhere", abort=True, err=True)
+    try:
+        host = outbox_sync.leave_machine(_kb_root(kb), hub)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"machine {host} left: retired, tagged retired/host/{host}, its branch on the remote deleted. "
+               "Remove its deploy key from the remote yourself: until then it can still push")
+
+
 @sync_group.command("hosts")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
 def sync_hosts(as_json: bool):
@@ -382,7 +468,7 @@ def sync_hosts(as_json: bool):
         click.echo(json.dumps({"this": outbox.host_id(), "hosts": rows}, indent=2, sort_keys=True))
         return
     for row in rows:
-        click.echo(f"{row['id']}  {row['state']:<12} {row['fingerprint']}" + ("  (retired)" if row["retired"] else ""))
+        click.echo(f"{row['id']}  {row['state']:<12} {row['fingerprint']}" + (("  (retired; its key stays trusted until you revoke it)" if row["state"] == "trusted" else "  (retired)") if row["retired"] else ""))
     if not rows:
         click.echo("no host files yet")
 
@@ -420,7 +506,14 @@ def sync_trust(host: str, kb: Path | None):
         click.echo(f"machine {host}: state {row['state']}; key {row['fingerprint']}")
     typed = click.prompt("Type the fingerprint shown on that machine to confirm it", prompt_suffix=": ", err=True)
     try:
-        outbox_sync.trust_machine(_kb_root(kb), host, typed)
+        try:
+            outbox_sync.trust_machine(_kb_root(kb), host, typed)
+        except outbox_hosts.AdvisoryError as exc:
+            click.echo(str(exc), err=True)
+            again = click.prompt(f"Type the id of the machine this one revoked ({exc.machines[0]}) to go on", prompt_suffix=": ", err=True)
+            if again.strip() not in exc.machines:
+                raise outbox.OutboxError("not confirmed") from exc
+            outbox_sync.trust_machine(_kb_root(kb), host, typed, again=True)
     except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc

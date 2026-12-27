@@ -15,8 +15,8 @@ import yaml
 from reflect_kb import outbound, outbox
 from reflect_kb.outbox import OutboxError, git
 from reflect_kb.outbox_trust import (
-    CONFIRM_KEY, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, _folder, _is_ancestor,
-    _save_trust, _seen_hosts, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
+    CONFIRM_KEY, HOST_REFS, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, _folder, _is_ancestor,
+    _rev_list, _save_trust, _seen_hosts, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
     parse_host_file, public_key, trust_state,
 )
 
@@ -32,6 +32,7 @@ def rekey(repo: Path) -> tuple[str, str, str]:
     except OutboxError:                                        # a lost trust list: this machine starts again as a new one
         accepted, lost = None, True
     old_id, old_fp = outbox.host_id(), own_fingerprint()
+    revoked_by_me = {fp: h for signer, h, fp, _s in _trailers(repo, ["HEAD"])[1] if signer == old_fp}    # #104: kept as advice
     parent = accepted if accepted and _exists(repo, accepted) else git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
     folder = _folder()
     aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old_fp[len("SHA256:"):])[:12])
@@ -43,6 +44,10 @@ def rekey(repo: Path) -> tuple[str, str, str]:
     ensure_key(new_id)
     if lost:
         start_trust_list()                                     # empty: nothing is trusted until the owner types a fingerprint
+    if revoked_by_me:                                          # not trust: only a warning when a key it revoked comes back (see confirm_host)
+        data = load_trust()
+        data["advisory"] = {**data.get("advisory", {}), **revoked_by_me}
+        _save_trust(data)
     rel = f"{HOSTS_DIR}/{new_id}.yaml"
     scratch = outbox.sync_dir() / "rekey.index"
     env = {"GIT_INDEX_FILE": str(scratch)}
@@ -71,6 +76,8 @@ def stage_host_file(repo: Path) -> str | None:
     with contextlib.suppress(OSError):
         if (repo / rel).read_text(encoding="utf-8") == text:
             return None
+        if (info := parse_host_file(rel, (repo / rel).read_text(encoding="utf-8"))) and info["status"] == "retired":
+            return None                                        # this machine left: its file is not made active again
     (repo / HOSTS_DIR).mkdir(exist_ok=True)
     (repo / rel).write_text(text, encoding="utf-8")
     git(repo, "add", "--", rel)
@@ -129,7 +136,16 @@ def _reset(repo: Path) -> None:
         git(repo, "reset", "-q", "--hard", "HEAD", check=False)
 
 
-def confirm_host(repo: Path, host: str, typed: str) -> str:
+class AdvisoryError(TrustError):
+    """The machine to pin carries commits signed by a key this machine revoked before it got a new key (#104)."""
+
+    def __init__(self, machines: list[str]):
+        super().__init__("this machine revoked " + ", ".join(machines) + " before it got a new key, and what you are pinning "
+                         "carries commits signed by that key. Pin it only if you are sure; it needs a second confirmation")
+        self.machines = machines
+
+
+def confirm_host(repo: Path, host: str, typed: str, *, again: bool = False) -> str:
     """The owner pins another machine's key: the typed fingerprint must equal the one in a host file seen here. First a
     signed "Sync-Confirm" commit (it carries the host file, so main names the key), then this machine's list; a re-run
     after a failure in between completes it. A revoked key stays revoked. Caller holds the lock."""
@@ -152,6 +168,12 @@ def confirm_host(repo: Path, host: str, typed: str) -> str:
     data = load_trust()
     if fp in data["confirmed"]:
         raise TrustError("that machine is already confirmed here")
+    if data.get("advisory") and not again:
+        refs = [r for r in (f"{HOST_REFS}/{host}", "refs/sync/main", "refs/sync/quarantine/main") if _exists(repo, r)]
+        if refs:
+            signers = _signers(repo, _rev_list(repo, [*refs, "^HEAD"]))
+            if hit := sorted({data["advisory"][k] for k in signers.values() if k in data["advisory"]}):
+                raise AdvisoryError(hit)
     if (own_fingerprint(), host, fp) not in [t[:3] for t in _trailers(repo, ["HEAD"])[0]]:
         try:
             rel = f"{HOSTS_DIR}/{host}.yaml"

@@ -180,7 +180,7 @@ def load_trust() -> dict:
     the sync: reading it as empty would trust a revoked machine again and forget the last accepted main."""
     try:
         data = json.loads(_trust_path().read_text(encoding="utf-8"))
-        for name in ("confirmed", "revoked"):
+        for name in ("confirmed", "revoked", *(("advisory",) if "advisory" in data else ())):
             if not isinstance(data[name], dict) or not all(
                     FP_RE.fullmatch(k) and isinstance(v, str) and outbox.HOST_ID_RE.fullmatch(v) for k, v in data[name].items()):
                 raise ValueError(name)
