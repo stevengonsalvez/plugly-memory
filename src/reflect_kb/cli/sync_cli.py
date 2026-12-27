@@ -207,6 +207,7 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
     except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
+    click.echo(f"syncing with: {result.source}")
     click.echo(f"conflicts: {result.conflicts}; false conflicts: {result.false_conflicts}; "
                f"edits kept against a removal: {result.kept_edit}; not taken here: {result.not_taken}; "
                f"retries: {result.retries}")

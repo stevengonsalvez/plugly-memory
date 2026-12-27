@@ -142,3 +142,65 @@ def test_a_tip_the_hub_names_as_ours_counts_only_when_this_machine_pushed_it(fle
     fleet.use("a")
     assert unpushed not in outbox_sync._build_on(repo, unpushed)
     assert pushed in outbox_sync._build_on(repo, pushed)
+
+
+def bare(path):
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", str(path)], check=True)
+    return path
+
+
+def test_a_remote_set_after_a_local_hub_is_used_and_named(fleet):
+    make(fleet, "a")
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0                                          # the folder is saved as the hub
+    two = bare(fleet.tmp / "two.git")
+    store_remote(fleet, "a", two)
+    result = fleet.sync("a", "now")
+    assert "syncing with: remote" in result.output                                 # an empty remote after a main was accepted is a rewrite: migration is part 5
+    assert plain_git(two, "for-each-ref").strip()                                  # but the branch went to the remote, not to the old folder
+    assert str(two) not in result.output
+
+
+def test_a_folder_given_on_the_command_line_wins_for_that_run(fleet):
+    make(fleet, "a")
+    fleet.add("a", "First")
+    two = bare(fleet.tmp / "two.git")
+    store_remote(fleet, "a", two)
+    result = fleet.now("a")
+    assert result.exit_code == 0 and "syncing with: folder" in result.output
+    assert plain_git(fleet.hub, "for-each-ref").strip() and not plain_git(two, "for-each-ref").strip()
+
+
+def other_machines_branch(fleet, commits: int) -> None:
+    work = fleet.tmp / "w"
+    subprocess.run(["git", "clone", "-q", str(fleet.hub), str(work)], check=True)
+    plain_git(work, "config", "user.name", "x")
+    plain_git(work, "config", "user.email", "x@x.invalid")
+    for i in range(commits):
+        plain_git(work, "commit", "-q", "--allow-empty", "-m", str(i))
+    plain_git(work, "push", "-q", "origin", "HEAD:refs/heads/host/0123456789abcdef")
+
+
+def test_the_caps_count_other_machines_branches_too_and_nothing_is_kept(fleet, monkeypatch):
+    make(fleet, "a")
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0
+    other_machines_branch(fleet, 30)
+    monkeypatch.setattr(outbox_sync, "MAX_RANGE_COMMITS", 10)
+    repo = fleet.outbox_dir("a")
+    result = fleet.now("a")
+    assert result.exit_code == 1 and "bigger than a pull may be" in result.output
+    assert plain_git(repo, "for-each-ref", "refs/sync/quarantine").strip() == ""      # nothing stays for git to keep
+    assert ref(repo, f"{outbox_trust.HOST_REFS}/0123456789abcdef") == ""              # and the branch was not taken
+    monkeypatch.setattr(outbox_sync, "MAX_RANGE_COMMITS", 50_000)
+    assert fleet.now("a").exit_code == 0
+    assert ref(repo, f"{outbox_trust.HOST_REFS}/0123456789abcdef") != ""              # under the cap it is kept as data
+
+
+def test_a_pull_over_the_cap_leaves_no_quarantine_refs(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0
+    monkeypatch.setattr(outbox_sync, "MAX_RANGE_COMMITS", 1)
+    assert fleet.now("b").exit_code == 1
+    assert plain_git(fleet.outbox_dir("b"), "for-each-ref", "refs/sync/quarantine").strip() == ""
