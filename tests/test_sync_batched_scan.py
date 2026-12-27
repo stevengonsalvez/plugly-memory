@@ -144,3 +144,84 @@ def test_a_sync_takes_the_clean_notes_of_another_machine_and_drops_the_secret_on
     assert "documents/leak-new.md" not in plain_git(repo, "ls-tree", "-r", "--name-only", "HEAD")
     assert "AKIA" not in plain_git(repo, "grep", "-l", "AKIA", "HEAD", check=False)
     assert runs.count("dir") >= 1 and runs.count("stdin") <= 2, runs
+
+
+# ---------------------------------------------------------------- a clean verdict needs proof that the text was read
+
+TWILIO = "SK" + "a3f9c1e7b20d48a6951c3be7d04f82ac"
+HEADS = [b"MZ", b"PK\x03\x04", b"%PDF-", b"{\\rtf", b"CWS", b"MSCF", b"!<arch>", b"SQLite format 3"]
+
+
+@pytest.mark.parametrize("head", HEADS)
+def test_a_text_with_an_odd_first_line_is_still_read(head):
+    text = head.decode("latin-1") + "\n" + note(1, TWILIO)
+    assert outbound.gitleaks_scan(text) == "secret:gitleaks"
+    assert outbound.gitleaks_scan_many([text, note(2)]) == {text: "secret:gitleaks", note(2): None}
+
+
+def padded_note(marker: str, at: int) -> str:
+    raw = note(3)
+    body_start = raw.index("\n---\n", 4) + 5
+    pad = at - body_start
+    assert pad > 0
+    return raw[:body_start] + "a" * (pad - 1) + "\n" + marker + " " + TWILIO + "\n" + raw[body_start:]
+
+
+@pytest.mark.parametrize(("marker", "at"), [("DICM", 128), ("ustar", 257)])
+def test_a_note_with_a_marker_inside_it_goes_through_the_whole_gate_read(tmp_path, marker, at):
+    docs = tmp_path / "documents"
+    docs.mkdir()
+    path = docs / "odd.md"
+    path.write_text(padded_note(marker, at))
+    assert path.read_bytes()[at : at + len(marker)] == marker.encode()
+    policy = outbound.Policy(frozenset(), False)
+    single = outbound.gate(path, tmp_path, policy=policy)
+    scan = outbound.primed_scan(None, lambda collect: outbound.gate(path, tmp_path, policy=policy, scan=collect))
+    batched = outbound.gate(path, tmp_path, policy=policy, scan=scan)
+    assert not single.allowed and "secret:gitleaks" in single.reasons
+    assert (batched.allowed, batched.reasons) == (single.allowed, single.reasons)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a user that file modes apply to")
+def test_a_file_the_scanner_cannot_open_in_a_batch_is_not_called_clean(monkeypatch):
+    texts = [note(1), note(2, TWILIO), note(3)]
+    real = subprocess.run
+
+    def unreadable(cmd, *a, **k):
+        if "dir" in cmd:
+            folder = Path(cmd[cmd.index("dir") + 1])
+            (folder / "t000001.txt").chmod(0)
+        return real(cmd, *a, **k)
+
+    monkeypatch.setattr(outbound.subprocess, "run", unreadable)
+    got = outbound.gitleaks_scan_many(texts)
+    assert got[texts[1]] == "secret:gitleaks"                                  # read again on its own and found
+    assert got[texts[0]] is None and got[texts[2]] is None
+
+
+def test_a_scanner_that_reports_nothing_clears_nothing(monkeypatch):
+    real = subprocess.run
+
+    def silent(cmd, *a, **k):
+        done = real(cmd, *a, **k)
+        report = cmd[cmd.index("--report-path") + 1]
+        Path(report).write_text("[]")
+        return subprocess.CompletedProcess(cmd, 0, done.stdout, done.stderr)
+
+    monkeypatch.setattr(outbound.subprocess, "run", silent)
+    texts = [note(1), note(2, TWILIO)]
+    assert outbound.gitleaks_scan(texts[1]) == "scan_error:gitleaks"
+    assert outbound.gitleaks_scan_many(texts) == {t: "scan_error:gitleaks" for t in texts}
+
+
+def test_a_report_without_the_proof_is_not_clean(monkeypatch):
+    real = subprocess.run
+
+    def empty_report(cmd, *a, **k):
+        done = real(cmd, *a, **k)
+        Path(cmd[cmd.index("--report-path") + 1]).write_text("[]")
+        return subprocess.CompletedProcess(cmd, 1, done.stdout, done.stderr)
+
+    monkeypatch.setattr(outbound.subprocess, "run", empty_report)
+    assert outbound.gitleaks_scan(note(1)) == "scan_error:gitleaks"
+    assert outbound.gitleaks_scan_many([note(1), note(2)]) == {note(1): "scan_error:gitleaks", note(2): "scan_error:gitleaks"}
