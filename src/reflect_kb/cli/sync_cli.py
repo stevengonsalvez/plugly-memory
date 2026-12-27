@@ -184,7 +184,7 @@ def sync_policy(refresh: bool, kb: Path | None):
 
 @sync_group.command("now")
 @click.option("--hub", "hub", type=str, default=None,
-              help="The hub: a bare git repo in a local folder (path or file:// URL). Remembered after the first run.")
+              help="The hub for this run: a bare git repo in a local folder (path or file:// URL). Without it the stored remote is used, else the folder of an earlier run.")
 @click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
               help="KB home: the directory that holds documents/ (default: the live KB)")
 @click.option("--reindex", "reindex", is_flag=True,
@@ -192,9 +192,10 @@ def sync_policy(refresh: bool, kb: Path | None):
 def sync_now(hub: str | None, kb: Path | None, reindex: bool):
     """Meet the other machines through a local hub: merge its main into this host's branch, then publish.
 
-    Local only, no network: a hub that is not a local folder exits 2 ("remote sync arrives in
-    slice 4"). Needs sync init first and the stored policy; refuses while a project-level sync
-    setting or REFLECT_SYNC_EXCLUDE_PROJECTS exists. Prints counts only.
+    With --hub, or with no remote stored, the hub is a local folder (a URL there exits 2). Without
+    --hub, the remote stored by sync remote set is used and this sync sends to it and pulls from
+    it; the output says which kind was used. Needs sync init first and the stored policy; refuses
+    while a project-level sync setting or REFLECT_SYNC_EXCLUDE_PROJECTS exists. Prints counts only.
 
     Examples:
         reflect sync now --hub ~/shared/kb-hub.git
@@ -292,6 +293,10 @@ def sync_status(as_json: bool):
 
 
 def _untrusted_tip_text(result) -> str:
+    if result.tip_reason == "no_main":
+        return ("the hub has no main, but this machine accepted one before. If you moved to a new, empty remote, "
+                "that move is not available yet (it comes in a later part): nothing was lost here and only this machine's "
+                "own branch was sent. If you did not, main was removed on the hub: remove the access of whoever did it")
     if result.tip_reason == "rewrite":
         return ("main did not move forward from the last main this machine accepted (it was rewritten or removed on the hub). "
                 "Nothing was taken or published. Remove the access of whoever did it; the command that puts a trusted tip "
@@ -331,8 +336,8 @@ def sync_remote():
 def sync_remote_set(url: str):
     """Store the remote address: ssh://host/path, user@host:path or https://host/path, without credentials.
 
-    A private repository that only your machines can write. This part only stores and checks the address (the address is
-    never shown again, not in sync status either); syncing with it comes in a later part. The deploy key of each
+    A private repository that only your machines can write. The address is stored and checked, and never shown again (not
+    in sync status either). After this, sync now without --hub pulls from it and sends to it. The deploy key of each
     machine is its signing key (reflect sync status shows its fingerprint).
 
     Examples:

@@ -630,7 +630,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 # a machine that accepted a main before does not take a missing one for "first machine": it is a rewrite
                 if (sent := _send(repo, hub, "HEAD", f"refs/heads/{branch}", policy, scan, result)) != "sent":
                     return _fail(result, "push_refused" if sent == "refused" else "push")
-                result.tip_reason = "rewrite"
+                result.tip_reason = "no_main"
                 return _fail(result, "untrusted_tip")
             if not outbox_merge.recover(repo):                     # a crashed run's merge or stuck mark goes first
                 return _fail(result, "cleanup")

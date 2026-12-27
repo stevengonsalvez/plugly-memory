@@ -156,7 +156,7 @@ def test_a_remote_set_after_a_local_hub_is_used_and_named(fleet):
     two = bare(fleet.tmp / "two.git")
     store_remote(fleet, "a", two)
     result = fleet.sync("a", "now")
-    assert "syncing with: remote" in result.output                                 # an empty remote after a main was accepted is a rewrite: migration is part 5
+    assert "syncing with: remote" in result.output and "new, empty remote" in result.output    # moving to a new remote is part 5; the message says so
     assert plain_git(two, "for-each-ref").strip()                                  # but the branch went to the remote, not to the old folder
     assert str(two) not in result.output
 
@@ -204,3 +204,27 @@ def test_a_pull_over_the_cap_leaves_no_quarantine_refs(fleet, monkeypatch):
     monkeypatch.setattr(outbox_sync, "MAX_RANGE_COMMITS", 1)
     assert fleet.now("b").exit_code == 1
     assert plain_git(fleet.outbox_dir("b"), "for-each-ref", "refs/sync/quarantine").strip() == ""
+
+
+def test_revoke_still_warns_that_main_stays_closed_when_the_rejected_tip_is_in_quarantine(fleet):
+    make(fleet, "a", "b", trusted=False)
+    fleet.add("a", "First")
+    assert fleet.now("a").exit_code == 0                                           # a is the first machine: it writes main
+    assert fleet.now("b").exit_code == 1                                           # b does not trust it: the tip waits in quarantine
+    repo = fleet.outbox_dir("b")
+    assert ref(repo, "refs/sync/quarantine/main") != "" and ref(repo, "refs/sync/main") == ""
+    fleet.use("a")
+    aid = outbox.host_id()
+    done = fleet.sync("b", "revoke", aid)
+    assert done.exit_code == 0 and "main stays closed" in done.output
+
+
+def test_the_help_of_sync_now_and_remote_set_say_the_remote_is_used(fleet):
+    from click.testing import CliRunner
+
+    from reflect_kb.cli.learnings_cli import cli
+
+    for args in (["sync", "now", "--help"], ["sync", "remote", "set", "--help"]):
+        text = CliRunner().invoke(cli, args).output
+        assert "Local only, no network" not in text and "comes in a later part" not in text
+        assert "stored remote" in text or "sync now without --hub" in text
