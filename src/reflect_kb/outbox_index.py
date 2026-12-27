@@ -23,12 +23,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reflect_kb import okf, outbound, outbox, outbox_sync
+from reflect_kb import okf, outbound, outbox, outbox_sync, outbox_trust
 from reflect_kb.cli import reindex_job
-from reflect_kb.outbox import OutboxError, git
+from reflect_kb.outbox import OutboxError
 
 TRACKED = "incoming-indexed.json"
-_HOST_EMAIL = re.compile(r"^host-([0-9a-f]{16})@reflect-sync\.invalid$")
 _OURS = re.compile(r"""(?i)^\s*["']?(source_host|shared_copy)["']?\s*:""")
 
 
@@ -67,11 +66,10 @@ def real_kit() -> Kit:
                lambda live: LearningsGraphEngine(live).clear_cache())
 
 
-def _source_host(repo: Path, rel: str) -> str:
-    """The machine whose commit last wrote this path (merge commits do not count), or "unknown"."""
-    email = git(repo, "log", "--no-merges", "-1", "--format=%ae", "--", rel, check=False).stdout.strip()
-    found = _HOST_EMAIL.match(email)
-    return found.group(1) if found else "unknown"
+def _source_host(repo: Path, rel: str, ok: dict[str, str] | None = None) -> str:
+    """The machine whose commit last wrote this path (merge commits do not count), named by the key that signed
+    that commit, or "unknown". The author field is never read: any machine can write anything there."""
+    return outbox_trust.source_host(repo, rel, ok)
 
 
 def label(text: str, host: str) -> str | None:
@@ -103,6 +101,7 @@ def incoming_docs(repo: Path, kb: Path) -> list[dict]:
     if damaged:
         raise OutboxError("the held-back list is unreadable: nothing from other machines is indexed")
     docs: list[dict] = []
+    ok = outbox_trust.trusted(repo)                            # once: the source of each note is named by its signing key
     for rel in sorted(outbox._head_notes(repo)):
         if rel in synced or rel in held or outbound.classify(rel) != "note":
             continue
@@ -115,7 +114,7 @@ def incoming_docs(repo: Path, kb: Path) -> list[dict]:
             continue
         if okf.is_tombstone(fm.get("status"), fm.get("superseded_by")):
             continue
-        host = _source_host(repo, rel)
+        host = _source_host(repo, rel, ok)
         labelled = label(text, host)
         if labelled is None:
             continue

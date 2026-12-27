@@ -152,7 +152,8 @@ class Box:
         return f"host/{self.host_id}"
 
     def tracked(self) -> list[str]:
-        return self.git("ls-tree", "-r", "--name-only", self.branch).splitlines()
+        """The notes and ignore file shared; the machine's own host file (hosts/) is not a note and is left out."""
+        return [p for p in self.git("ls-tree", "-r", "--name-only", self.branch).splitlines() if not p.startswith("hosts/")]
 
     def shown(self, rel: str) -> str:
         return self.git("show", f"{self.branch}:{rel}")

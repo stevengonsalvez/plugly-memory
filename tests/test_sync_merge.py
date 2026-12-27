@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reflect_kb import outbound, outbox, outbox_merge, sync_merge
+from reflect_kb import outbound, outbox, outbox_merge, outbox_trust, sync_merge
 
 GIT = shutil.which("git")
 pytestmark = pytest.mark.skipif(GIT is None or sys.platform == "win32", reason="needs git and sh")
@@ -173,11 +173,17 @@ def test_two_conflict_files_merge_to_the_union_of_their_entries():
 # ---------------------------------------------------------------- real git merges between machines
 
 
+SIGN: dict[str, Path | None] = {"key": None}      # the key the machine repos of a test commit with (see Machines)
+
+
 def run(repo: Path, *args: str, check: bool = True) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    key = SIGN["key"]
+    sign = ("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "-c", "commit.gpgsign=true") \
+        if key is not None and "commit" in args else ()
     done = subprocess.run([GIT, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
-                           "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, env=env, check=False)
+                           "-c", "commit.gpgsign=false", *sign, *args], capture_output=True, text=True, env=env, check=False)
     if check and done.returncode:
         raise AssertionError(f"git {args}: {done.stderr}")
     return done.stdout
@@ -190,6 +196,10 @@ class Machines:
         monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
             [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).resolve().parents[1] / "plugin" / "scripts")]))
         self.tmp = tmp
+        monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp / "machines-state"))   # one key signs every repo here, so all are trusted
+        (tmp / "machines-state").mkdir()
+        outbox_trust.ensure_key("0" * 16)
+        monkeypatch.setitem(SIGN, "key", outbox.sync_dir() / "signing" / "key")
         origin = tmp / "base"
         origin.mkdir()
         run(origin, "init", "-q", "-b", "main")
@@ -441,10 +451,15 @@ def test_independently_initialised_outboxes_share_a_root_and_merge_both_ways(tmp
     time.sleep(1.1)                                                  # another second: commits made now differ
     two = make_outbox(tmp_path, monkeypatch, "two")
     assert run(one, "rev-list", "--max-parents=0", "HEAD") == run(two, "rev-list", "--max-parents=0", "HEAD")
+    folder = tmp_path / "state-one" / "sync"                         # the merges below run as machine two, which trusts one
+    one_key = outbox_trust.fingerprint(" ".join((folder / "signing" / "key.pub").read_text().split()[:2]))
+    (tmp_path / "state-two" / "sync" / "trust.json").write_text(
+        json.dumps({"confirmed": {one_key: (folder / "host-id").read_text().strip()}, "revoked": {}}))
     for repo, name in ((one, "one"), (two, "two")):
         (repo / "documents").mkdir(exist_ok=True)
         (repo / "documents" / f"{name}.md").write_text(note({"uid": name.upper() * 9 + "XX", "title": name}))
         run(repo, "add", "-A")
+        monkeypatch.setitem(SIGN, "key", tmp_path / f"state-{name}" / "sync" / "signing" / "key")   # each commits as itself
         run(repo, "commit", "-q", "-m", "note")
     for into, source in ((one, two), (two, one)):
         run(into, "fetch", "-q", str(source), "+HEAD:refs/sync/other")

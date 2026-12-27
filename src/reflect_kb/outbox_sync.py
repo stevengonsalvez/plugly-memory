@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from reflect_kb import outbound, outbox, outbox_merge
+from reflect_kb import outbound, outbox, outbox_merge, outbox_trust
 from reflect_kb.outbox import OutboxError, RemoteRefused, git
 
 RETRIES = 3                                   # how often main may move under us before we give up (busy)
@@ -108,7 +108,7 @@ def _transfer(repo: Path, op: str, hub: Path, *refspecs: str):
 
 # Dropped for these reasons, a path is not put back on main: they are the one removal a machine may make for
 # all (a path that is not a note, sidecar or record, a link or a special file, an unsafe name).
-_NOT_PUT_BACK = frozenset({"path", "not_a_regular_file"})
+_NOT_PUT_BACK = frozenset({"path", "not_a_regular_file", "host_file", "host_removed"})
 
 
 def _not_taken_path() -> Path:
@@ -188,6 +188,51 @@ def hold_back_stricter(repo: Path, policy, scan) -> int:
     return len(refuse)
 
 
+def retake_trusted(repo: Path, policy, scan) -> int:
+    """Look again at the paths held back because their key was not trusted: when a key has become trusted since
+    (the owner confirmed it here, or a machine that is trusted confirmed it), take them. Returns how many were taken.
+    The caller holds the outbox lock."""
+    held = _load_held()
+    paths = sorted(p for p, e in held.items() if e.get("reason") == outbox_trust.UNTRUSTED)
+    if not paths or not outbox_trust._exists(repo, "refs/sync/main"):
+        return 0
+    taken = outbox_merge.retake(repo, "refs/sync/main", paths, policy, scan)
+    on_host, on_main = _blobs(repo, "HEAD", paths), _blobs(repo, "refs/sync/main", paths)
+    left = {p: e for p, e in held.items() if not (p in paths and on_host.get(p) == on_main.get(p))}
+    if left != held:
+        outbox._write_state(_not_taken_path(), json.dumps(left, sort_keys=True))
+    return taken
+
+
+def trust_machine(kb: Path, host: str, typed: str) -> int:
+    """The owner's confirmation of a machine's key (see outbox_trust.confirm_host), then the paths held back for
+    that key are taken. Returns how many. No network."""
+    repo = outbox.outbox_repo()
+    if repo is None:
+        raise OutboxError("run sync init first")
+    if outbox._real(Path(kb)) != outbox.bound_kb():
+        raise OutboxError("this machine's outbox is bound to another KB")
+    with outbox._locked(repo):
+        policy = outbound.load_stored_policy()
+        if not outbox_merge.recover(repo):
+            raise OutboxError("a failed merge could not be cleaned up: see sync status")
+        outbox_trust.confirm_host(repo, host, typed)
+        return retake_trusted(repo, policy, None)
+
+
+def revoke_machine(kb: Path, host: str, *, drop_notes: bool) -> int:
+    """Stop trusting a machine here; with drop_notes remove what it contributed. Returns the paths removed."""
+    repo = outbox.outbox_repo()
+    if repo is None:
+        raise OutboxError("run sync init first")
+    if outbox._real(Path(kb)) != outbox.bound_kb():
+        raise OutboxError("this machine's outbox is bound to another KB")
+    with outbox._locked(repo):
+        if not outbox_merge.recover(repo):
+            raise OutboxError("a failed merge could not be cleaned up: see sync status")
+        return outbox_trust.revoke_host(repo, host, drop_notes=drop_notes)
+
+
 def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
     """A merge only ever looks at what changed since the last one, so a path dropped under an old policy would
     stay dropped for good. When the stored policy differs from the one the held-back paths were judged under,
@@ -254,7 +299,7 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
         index.unlink(missing_ok=True)
     if tree == git(repo, "rev-parse", "refs/sync/main^{tree}").stdout.strip():
         return None
-    return git(repo, "commit-tree", tree, "-p", "refs/sync/main", "-p", "HEAD", "-m", "sync: publish").stdout.strip()
+    return git(repo, "commit-tree", "-S", tree, "-p", "refs/sync/main", "-p", "HEAD", "-m", "sync: publish").stdout.strip()
 
 
 def _fail(result: SyncResult, reason: str) -> SyncResult:
@@ -312,6 +357,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 result.conflicts += merged.conflicts
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
+                retake_trusted(repo, policy, scan)                 # a key that became trusted with this merge
             publish = _publish_commit(repo, _hub_has_main(hub))
             if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
                 return _fail(result, "push")

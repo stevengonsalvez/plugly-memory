@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reflect_kb import outbound, sync_merge
+from reflect_kb import outbound, outbox_trust, sync_merge
 from reflect_kb.outbox import OutboxError, git, sync_dir
 
 DRIVER_MODULE = "reflect_kb.sync_merge"
@@ -75,6 +75,7 @@ def _attributes() -> str:
         f"documents/{side} merge=reflect-sidecar\n"
         f"documents/**/{side} merge=reflect-sidecar\n"
         f"{_CONFLICTS_DIR}/*.yaml merge=reflect-conflicts\n"
+        "hosts/*.yaml merge=reflect-sidecar\n"          # one side; merge_ref then decides whether to take it
         ".gitignore merge=reflect-sidecar\n"          # one side, and merge_ref then keeps this machine's anyway
     )
 
@@ -319,7 +320,7 @@ def _old_text(repo: Path, old: str, path: str) -> str:
 
 def _gate_merged_tree(
     repo: Path, old: str, policy: Any, scan: Any,
-    record_notes: dict[str, set[str]] | None = None, blocked: set[str] | None = None,
+    record_notes: dict[str, set[str]] | None = None, blocked: set[str] | None = None, ref: str | None = None,
 ) -> tuple[Counter[str], dict[str, str]]:
     """Judge every path the merge changed against this machine's policy; drop what it would not take.
 
@@ -327,7 +328,8 @@ def _gate_merged_tree(
     the gate's size cap, or acts on a path the merge did not change. A conflict record follows its note
     (no note, no record), records only ever grow (a removal is never taken, a replacement is merged with the
     old record), and a record that cannot be kept takes its changed notes with it, so a losing edit is
-    never silently lost."""
+    never silently lost. A path that a commit of ref's history wrote with a key this machine does not trust is
+    not taken, whatever it holds, a removal included."""
     raw = git(repo, "diff", "--cached", "--raw", "-z", "--no-renames", old).stdout.split("\0")
     changes: list[tuple[str, str, str]] = []                  # (status, mode after, path)
     it = iter(filter(None, raw))
@@ -336,6 +338,7 @@ def _gate_merged_tree(
         fields = meta.lstrip(":").split()
         changes.append((fields[4][:1], fields[1], path))
     paths = [p for _, _, p in changes]
+    untrusted = outbox_trust.untrusted_paths(repo, ref, set(paths)) if ref is not None else {}
     in_old = set(git(repo, "ls-tree", "-r", "-z", "--name-only", old, "--", *paths).stdout.split("\0")) - {""} if paths else set()
     dropped: Counter[str] = Counter()
     gone: set[str] = set()
@@ -377,6 +380,13 @@ def _gate_merged_tree(
             continue
         if _unsafe_name(path):
             drop(path, "path")                                 # a control character can make two names look alike
+        elif outbox_trust.is_host_path(path):
+            if reason := outbox_trust.host_reason(repo, status, mode, path, path in in_old, path in untrusted):
+                drop(path, reason)
+        elif path in untrusted and _is_record(path):
+            drop_record(path, outbox_trust.UNTRUSTED)
+        elif path in untrusted:
+            drop(path, outbox_trust.UNTRUSTED)
         elif _is_record(path):
             records.append((status, mode, path))
         elif reason := _why_not(repo, status, mode, path, policy, scan):
@@ -489,7 +499,7 @@ def retake(repo: Path, ref: str, paths: list[str], policy: Any, scan: Any) -> in
         present = set(git(repo, "ls-tree", "-r", "-z", "--name-only", ref, "--", *paths).stdout.split("\0")) - {""} if paths else set()
         for path in sorted(present):
             git(repo, "checkout", ref, "--", path)
-        _gate_merged_tree(repo, old, policy, scan)
+        _gate_merged_tree(repo, old, policy, scan, ref=ref)
         taken = [p for p in git(repo, "diff", "--cached", "--name-only", "-z", old).stdout.split("\0") if p]
         if taken:
             git(repo, "commit", "-q", "-m", "sync: take paths this machine now accepts")
@@ -552,7 +562,7 @@ def _merge(repo: Path, ref: str, old: str, policy: Any, scan: Any, before_commit
     if _unmerged(repo):
         return _fail(repo, old, "unresolved")
     conflicts, false, record_notes, blocked = _collect(repo, kept)
-    dropped, dropped_paths = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked)
+    dropped, dropped_paths = _gate_merged_tree(repo, old, policy, scan, record_notes, blocked, ref)
     if before_commit is not None:
         before_commit(dropped_paths, old)                      # bookkeeping first: a stop later must not lose it
     git(repo, "commit", "-q", "-m", "sync: merge")

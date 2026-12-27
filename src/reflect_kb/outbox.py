@@ -55,8 +55,10 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
-    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log",
+    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree",
 })
+SIGNING_DIR = "signing"                    # <state>/sync/signing: this machine's key (see outbox_trust)
+NO_SIGN = "--no-gpg-sign"                  # only the shared root commit: it must be the same commit on every machine
 
 # Every outbox starts from this one commit (empty tree, fixed author, fixed date, fixed message), so it has
 # the same id on every machine and two independently initialised outboxes have a common ancestor to merge from.
@@ -223,17 +225,18 @@ def _git_env() -> dict[str, str]:
     # GIT_LITERAL_PATHSPECS: a note called [ab].md or a*.md is that file, never a pattern that matches others
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                GIT_LITERAL_PATHSPECS="1")
+    env.pop("SSH_AUTH_SOCK", None)         # signing uses the key file, never an agent
     return env
 
 
 def git(
-    repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None,
+    repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None, extra: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run one allowed git subcommand in repo. Anything else raises before a process starts."""
     sub = next((a for a in args if not a.startswith("-")), "")
     if sub not in ALLOWED_GIT:
         raise OutboxError(f"git {sub or '(none)'} is not allowed in the outbox")
-    return _run_git(repo, args, check=check, env=env)
+    return _run_git(repo, args, check=check, env=env, extra=extra)
 
 
 def _author_email() -> str:
@@ -243,6 +246,23 @@ def _author_email() -> str:
     except OSError:
         return "reflect-sync@localhost"
     return f"host-{value}@reflect-sync.invalid" if HOST_ID_RE.fullmatch(value) else "reflect-sync@localhost"
+
+
+def signing_key() -> Path | None:
+    """This machine's private signing key, once sync init made it."""
+    key = sync_dir() / SIGNING_DIR / "key"
+    return key if key.is_file() else None
+
+
+def _signing_config(sub: str, args: tuple[str, ...]) -> tuple[str, ...]:
+    """git settings that sign every commit with this machine's key. A commit that cannot be signed is refused
+    (it is queued and retried like any failed commit): nothing is ever committed unsigned by accident."""
+    key = signing_key()
+    if key is not None:
+        return ("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "-c", "commit.gpgsign=true")
+    if sub in ("commit", "commit-tree") and NO_SIGN not in args:
+        raise OutboxError("this outbox has no signing key: run reflect sync init")
+    return ("-c", "commit.gpgsign=false")
 
 
 def _run_git(
@@ -257,7 +277,7 @@ def _run_git(
         raise OutboxError("git is not installed")
     cmd = [binary, "-C", str(repo),
            "-c", f"core.hooksPath={os.devnull}", "-c", f"core.excludesFile={os.devnull}",
-           "-c", f"core.attributesFile={os.devnull}", "-c", "commit.gpgsign=false",
+           "-c", f"core.attributesFile={os.devnull}", *_signing_config(sub, args),
            "-c", "core.symlinks=false",                 # git never makes a link in the outbox: a link becomes a plain file
            "-c", "user.name=reflect-sync", "-c", f"user.email={_author_email()}",
            "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "gc.auto=0", *extra, *args]
@@ -281,8 +301,10 @@ def _run_git(
 
 
 def outbox_ignore_text() -> str:
-    """The KB ignore list, plus the one extra folder the outbox keeps: conflicts/ (records of merge clashes)."""
-    return outbound.kb_gitignore_text() + "!/conflicts/\n/conflicts/**\n!/conflicts/*.yaml\n"
+    """The KB ignore list, plus the two extra folders the outbox keeps: conflicts/ (records of merge clashes) and
+    hosts/ (one small file per machine: its id and public key)."""
+    return (outbound.kb_gitignore_text() + "!/conflicts/\n/conflicts/**\n!/conflicts/*.yaml\n"
+            + "!/hosts/\n/hosts/**\n!/hosts/*.yaml\n")
 
 
 def _inside(inner: Path, outer: Path) -> bool:
@@ -325,13 +347,17 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
     _private_dir(repo)
     ignore = repo / ".gitignore"
     wanted = outbox_ignore_text()
+    from reflect_kb import outbox_trust
+
     with _locked(repo if (repo / ".git").is_dir() else None):
+        outbox_trust.ensure_key(host)                  # before the first commit that is signed
         if not (repo / ".git").is_dir():
             git(repo, "init", "-q", f"--initial-branch={BRANCH_PREFIX}{host}", "--template=")
             git(repo, "config", "reflect.outbox", "true")
-            git(repo, "commit", "-q", "--allow-empty", "-m", ROOT_MESSAGE, env=ROOT_ENV)   # the same root everywhere
+            git(repo, "commit", "-q", NO_SIGN, "--allow-empty", "-m", ROOT_MESSAGE, env=ROOT_ENV)   # the same root everywhere, so never signed
             ignore.write_text(wanted, encoding="utf-8")
             git(repo, "add", "--", ".gitignore")
+            outbox_trust.stage_host_file(repo)             # the first signed commit also carries this machine's key
             git(repo, "commit", "-q", "-m", "sync: init")
             _update_state(commits=1)
         elif not ignore.is_file() or ignore.read_text(encoding="utf-8") != wanted:
@@ -341,6 +367,7 @@ def init_local(target: str | os.PathLike[str] | None, kb: Path) -> Path:
             _update_state(commits=1)
         from reflect_kb import outbox_merge
 
+        outbox_trust.commit_host_file(repo)            # this machine's id and public key (idempotent)
         outbox_merge.configure_driver(repo)            # the merge driver and the files it merges (idempotent)
         config = _read_json(sync_dir() / "config.json", {})        # keep what other commands recorded (the hub)
         config.update({"outbox": str(repo), "kb": str(kb_real)})
@@ -792,6 +819,35 @@ def _store_policy(policy: outbound.Policy) -> None:
     os.chmod(sync_dir() / "policy.json", 0o600)
 
 
+def _signing_status() -> dict[str, Any]:
+    """This machine's key fingerprint (public), read from files: status starts no process."""
+    from reflect_kb import outbox_trust
+
+    return {"fingerprint": outbox_trust.own_fingerprint_or_none(), "host": _read_host_id()}
+
+
+def _read_host_id() -> str | None:
+    try:
+        value = (sync_dir() / "host-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value if HOST_ID_RE.fullmatch(value) else None
+
+
+def _trust_status() -> dict[str, Any]:
+    from reflect_kb import outbox_sync, outbox_trust
+
+    held = outbox_sync.held_list()[0]
+    try:
+        confirmed, revoked = outbox_trust.load_trust()
+        damaged = False
+    except OutboxError:
+        confirmed, revoked, damaged = {}, {}, True
+    return {"trusted": len(confirmed), "revoked": len(revoked), "damaged": damaged,
+            "waiting": sum(1 for p, e in held.items()
+                           if e.get("reason") == outbox_trust.UNTRUSTED and outbound.classify(p) == "note")}
+
+
 def status() -> dict[str, Any]:
     """Counts only: no titles, no paths, no hold detail beyond the reason names."""
     repo = outbox_repo()
@@ -810,6 +866,8 @@ def status() -> dict[str, Any]:
         "suspended": sum(1 for e in queued if e.suspended),
         "queue_corrupt": sum(1 for e in queued if e.note is None),
         "policy": _policy_status(repo),
+        "signing": _signing_status(),
+        "trust": _trust_status(),
         "stale": _stale(bound_kb()) if repo else None,
         "stale_lock": repo is not None and _stale_git_lock(repo),
         "merge_stuck": _merge_stuck(repo),
