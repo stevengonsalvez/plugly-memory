@@ -1039,3 +1039,115 @@ def test_a_commit_that_is_not_signed_by_this_machine_is_never_pushed_to_main(fle
     result = fleet.now("a")
     assert result.exit_code == 1 and "not signed by this machine's key" in result.output
     assert hub_tip(fleet) == tip
+
+
+# ---------------------------------------------------------------- the last round: a revoked key stays revoked, main moves forward
+
+
+def test_a_revoked_key_stays_revoked_and_a_machine_comes_back_with_a_new_key(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abcaba":
+        assert fleet.now(n).exit_code == 0
+    bid, old_fp = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    assert fleet.now("a").exit_code == 0 and fleet.now("c").exit_code == 0
+    refused = trust(fleet, monkeypatch, "a", "b")                                   # the old key, typed again
+    assert refused.exit_code == 2 and "rekey" in refused.output
+    assert hosts(fleet, "a")[bid]["state"] == "revoked"
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("b")
+    done = CliRunner().invoke(cli, ["sync", "rekey"])
+    assert done.exit_code == 0, done.output
+    new_fp = outbox_trust.own_fingerprint()
+    assert new_fp != old_fp and new_fp in done.output
+    assert any((outbox.sync_dir() / "signing").glob("old-*"))                       # the old pair is moved aside, never deleted
+    assert fleet.now("b").exit_code == 0                                            # it pushes its branch; main is not its to write yet
+    fleet.add("b", "After rekey")
+    assert fleet.now("b").exit_code == 0 and not has_note(fleet, "a", "After rekey")
+    assert fleet.now("a").exit_code == 0                                            # a sees b's new host file on its branch
+    assert trust(fleet, monkeypatch, "a", "b", typed=new_fp).exit_code == 0         # the owner confirms the new key on a
+    for n in "abca":
+        fleet.now(n)
+    assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
+    assert has_note(fleet, "a", "After rekey")
+    assert fleet.now("c").exit_code == 0 and has_note(fleet, "c", "After rekey")   # a third machine follows without typing
+
+
+def test_rekey_needs_a_terminal(fleet):
+    make(fleet, "a")
+    fleet.use("a")
+    before = outbox_trust.own_fingerprint()
+    done = CliRunner().invoke(cli, ["sync", "rekey"])
+    assert done.exit_code == 2 and "terminal" in done.output and outbox_trust.own_fingerprint() == before
+
+
+def test_a_machine_that_may_not_write_main_does_not_move_accepted_back_either(fleet):
+    make(fleet, "a", "b")
+    make(fleet, "c", trusted=False)
+    ids = {n: machine(fleet, n) for n in "ab"}
+    (fleet.state("c") / "sync" / "trust.json").write_text(
+        json.dumps({"confirmed": {ids[m][1]: ids[m][0] for m in "ab"}, "revoked": {}, "kept": {}}))
+    fleet.add("a", "One")
+    fleet.now("a")
+    old = hub_tip(fleet)
+    fleet.add("a", "Two")
+    fleet.now("a")
+    assert fleet.now("c").exit_code == 0
+    fleet.use("c")
+    accepted = outbox_trust.accepted_main()
+    assert accepted != old
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", old)                      # a replay: c may not write main, so it stops early
+    fleet.now("c")
+    fleet.use("c")
+    assert outbox_trust.accepted_main() == accepted
+
+
+def test_main_is_open_again_when_the_revoked_machine_wrote_nothing_new(fleet):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    for n in "aba":
+        fleet.now(n)
+    fleet.add("b", "From b")
+    assert fleet.now("b").exit_code == 0
+    b_tip = hub_tip(fleet)                                                         # main's last commit is b's
+    assert fleet.now("a").exit_code == 0                                           # a accepts it (and publishes on top)
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("a", "revoke", bid).exit_code == 0
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", b_tip)                   # main is b's last commit again: nothing new
+    fleet.add("a", "After the revoke")
+    assert fleet.now("a").exit_code == 0                                           # a may publish on top, whoever signed the tip
+    assert has_note(fleet, "a", "After the revoke") and has_note(fleet, "a", "From b")
+    assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 3
+
+
+def test_a_machine_restored_from_a_backup_catches_up_with_its_own_branch_on_the_hub(fleet, monkeypatch):
+    make(fleet, "a", "b", trusted=False)
+    fleet.add("a", "One")
+    assert fleet.now("a").exit_code == 0
+    fleet.now("b")
+    assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
+    assert fleet.now("b").exit_code == 0                                            # b takes main; its key is not part of main yet
+    older = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD").strip()
+    fleet.add("b", "Two")
+    assert fleet.now("b").exit_code == 0                                            # only b's branch carries "Two"
+    plain_git(fleet.outbox_dir("b"), "reset", "-q", "--hard", older)                # the backup is older than the hub's copy
+    assert not has_note(fleet, "b", "Two")
+    result = fleet.now("b")
+    assert result.exit_code == 0, result.output
+    assert has_note(fleet, "b", "Two")
+
+
+def test_a_pending_revoke_that_was_decided_leaves_status(fleet, monkeypatch):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "From a")
+    for n in "abca":
+        fleet.now(n)
+    cid, _ = machine(fleet, "c")
+    assert fleet.sync("a", "revoke", cid).exit_code == 0
+    fleet.now("a")
+    fleet.now("b")
+    assert fleet.status("b")["trust"]["pending_revokes"] == [cid]
+    assert fleet.sync("b", "revoke", cid).exit_code == 0                           # the owner revokes it here too
+    assert fleet.status("b")["trust"]["pending_revokes"] == []
+    assert "REVOKE PENDING" not in fleet.sync("b", "status").output

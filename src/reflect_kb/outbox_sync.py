@@ -205,6 +205,19 @@ def trust_machine(kb: Path, host: str, typed: str) -> None:
         outbox_trust.confirm_host(repo, host, typed)
 
 
+def rekey_machine(kb: Path) -> str:
+    """A new signing key for this machine (see outbox_trust.rekey). Returns the new fingerprint."""
+    repo = outbox.outbox_repo()
+    if repo is None:
+        raise OutboxError("run sync init first")
+    if outbox._real(Path(kb)) != outbox.bound_kb():
+        raise OutboxError("this machine's outbox is bound to another KB")
+    with outbox._locked(repo):
+        if not outbox_merge.recover(repo):
+            raise OutboxError("a failed merge could not be cleaned up: see sync status")
+        return outbox_trust.rekey(repo)
+
+
 def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = False) -> outbox_trust.Revoked:
     """Stop trusting a machine here; with drop_notes remove what it added. Returns what was done."""
     repo = outbox.outbox_repo()
@@ -288,6 +301,20 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
     return git(repo, "commit-tree", "-S", tree, "-p", "refs/sync/main", "-p", "HEAD", "-m", "sync: publish").stdout.strip()
 
 
+def _catch_up_own_branch(repo: Path, branch: str, policy, scan) -> bool:
+    """A machine restored from a backup is behind its own branch on the hub. When that copy is ahead and its tip is
+    signed by this machine's own key, merge it first, so the push of the branch is a fast-forward again."""
+    ref = f"{outbox_trust.HOST_REFS}/{branch[len(outbox.BRANCH_PREFIX):]}"
+    if not outbox_trust._exists(repo, ref):
+        return True
+    if git(repo, "merge-base", "--is-ancestor", ref, "HEAD", check=False).returncode == 0:
+        return True
+    tip = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
+    if not outbox_trust.own_commit_signed(repo, tip):
+        return True                                        # not ours: never merged here (the push will say so)
+    return outbox_merge.merge_ref(repo, ref, policy=policy, scan=scan).ok
+
+
 def _fail(result: SyncResult, reason: str) -> SyncResult:
     result.ok, result.reason = False, reason
     return result
@@ -333,9 +360,11 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                     return _fail(result, "push")
                 result.tip_reason = "rewrite"
                 return _fail(result, "untrusted_tip")
+            if not outbox_merge.recover(repo):                     # a crashed run's merge or stuck mark goes first
+                return _fail(result, "cleanup")
+            if not _catch_up_own_branch(repo, branch, policy, scan):
+                return _fail(result, "error")
             if has_main:
-                if not outbox_merge.recover(repo):                 # a crashed run's merge or stuck mark goes first
-                    return _fail(result, "cleanup")
                 tip = outbox_trust.judge_tip(repo, "refs/sync/main")
                 result.tip_host, result.tip_fingerprint, result.tip_reason = tip.host, tip.fingerprint, tip.reason
                 if not tip.trusted:                        # take nothing, publish nothing to main; the own branch may go
@@ -363,7 +392,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 result.conflicts += merged.conflicts
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
-                outbox_trust.set_accepted(tip.sha)                 # main moves forward from here
+                outbox_trust.advance_accepted(repo, tip.sha)       # main moves forward from here
             publish = _publish_commit(repo, has_main) if member else None
             if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
                 return _fail(result, "push")
@@ -375,7 +404,7 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 return _fail(result, "unsigned_tip")       # a commit the receivers would refuse is never pushed to main
             if publish is None or _transfer(repo, "push", hub, f"{publish}:refs/heads/main").returncode == 0:
                 if publish is not None:
-                    outbox_trust.set_accepted(sha)
+                    outbox_trust.advance_accepted(repo, sha)
                 result.pushed = True
                 break
             result.retries += 1                            # main moved: merge it in and try again

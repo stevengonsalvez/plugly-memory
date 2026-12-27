@@ -131,6 +131,21 @@ def ensure_key(host: str) -> None:
         _save_trust({}, {})
 
 
+def rekey(repo: Path) -> str:
+    """Give this machine a new signing key (the old pair is moved aside, never deleted) and commit its host file with
+    the new key. A revoked key stays revoked everywhere: this is how a machine comes back. The new key is not part of
+    main until a machine that is trusted confirms it. Caller holds the outbox lock. Returns the new fingerprint."""
+    folder = _folder()
+    old = own_fingerprint()
+    aside = folder / ("old-" + old[len("SHA256:"):][:12].replace("/", "_").replace("+", "-"))
+    aside.mkdir(mode=0o700, exist_ok=True)
+    for name in ("key", "key.pub"):
+        (folder / name).replace(aside / name)
+    ensure_key(outbox.host_id())
+    commit_host_file(repo)
+    return own_fingerprint()
+
+
 def public_key() -> str:
     try:
         text = (_folder() / "key.pub").read_text(encoding="utf-8")
@@ -275,9 +290,16 @@ def accepted_main() -> str | None:
     return value if _SHA.fullmatch(value) else None
 
 
-def set_accepted(sha: str) -> None:
-    if _SHA.fullmatch(sha):
-        outbox._write_state(outbox.sync_dir() / "accepted-main", sha + "\n")
+def advance_accepted(repo: Path, sha: str) -> None:
+    """Remember sha as the last accepted main, but only ever forward: an older main put back on the hub never
+    moves it back (a fork from there would then look like a descendant)."""
+    if not _SHA.fullmatch(sha):
+        return
+    current = accepted_main()
+    if current is not None and current != sha and _exists(repo, current) and (
+            git(repo, "merge-base", "--is-ancestor", sha, current, check=False).returncode == 0):
+        return
+    outbox._write_state(outbox.sync_dir() / "accepted-main", sha + "\n")
 
 
 def pending_revokes() -> list[str]:
@@ -404,7 +426,7 @@ def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: d
             grown = False
             for signer, host, fp in confirms:
                 if (signer in state.ok and fp not in state.ok and fp not in state.revoked and host != mine
-                        and host not in state.revoked.values() and host not in state.ok.values()
+                        and host not in state.ok.values()
                         and fp in host_keys.get(host, ())):
                     state.ok[fp] = host
                     state.via[fp] = signer
@@ -427,6 +449,7 @@ class Tip:
     host: str | None = None                                   # the machine that wrote the tip, when its key is known
     member: bool = False                                      # this machine's own key is already part of main
     reason: str = ""                                          # why it is refused: untrusted, pending_revoke, rewrite, revoked_signer
+    nothing_new: bool = False                                 # main is what this machine accepted, or older: nothing to judge
 
 
 def judge_tip(repo: Path, ref: str) -> Tip:
@@ -436,6 +459,12 @@ def judge_tip(repo: Path, ref: str) -> Tip:
     revoked here. member: may this machine also write main."""
     tip = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
     state = trust_state(repo, [ref])
+    accepted = accepted_main()
+    if accepted is not None and _exists(repo, accepted) and (
+            tip == accepted or git(repo, "merge-base", "--is-ancestor", tip, accepted, check=False).returncode == 0):
+        # main is what this machine accepted before, or older (a replay): there is nothing new to judge or take, and
+        # a machine that is part of main may publish on top, whoever signed that tip
+        return Tip(True, tip, None, None, member=_own_key_in(repo, ref, state), nothing_new=True)
     fp = _signers(repo, [tip]).get(tip)
     host = state.ok.get(fp or "") or state.revoked.get(fp or "") or next((h for (h, f) in _seen_hosts(repo) if f == fp), None)
     record_pending(sorted(set(state.pending.values())))
@@ -443,16 +472,12 @@ def judge_tip(repo: Path, ref: str) -> Tip:
         return Tip(False, tip, fp, host, reason="untrusted")
     if fp in state.pending:
         return Tip(False, tip, fp, host, reason="pending_revoke")
-    accepted = accepted_main()
-    if accepted is not None and accepted != tip:
-        if not _exists(repo, accepted) or (
-                git(repo, "merge-base", "--is-ancestor", accepted, tip, check=False).returncode != 0
-                and git(repo, "merge-base", "--is-ancestor", tip, accepted, check=False).returncode != 0):
+    if accepted is not None:
+        if not _exists(repo, accepted) or git(repo, "merge-base", "--is-ancestor", accepted, tip, check=False).returncode != 0:
             return Tip(False, tip, fp, host, reason="rewrite")          # main did not move forward from what we accepted
-        if git(repo, "merge-base", "--is-ancestor", tip, accepted, check=False).returncode != 0:
-            fresh = _rev_list(repo, [tip, f"^{accepted}"])
-            if any(sig in state.revoked for sig in _signers(repo, fresh).values()):
-                return Tip(False, tip, fp, host, reason="revoked_signer")
+        fresh = _rev_list(repo, [tip, f"^{accepted}"])
+        if any(sig in state.revoked for sig in _signers(repo, fresh).values()):
+            return Tip(False, tip, fp, host, reason="revoked_signer")
     return Tip(True, tip, fp, host, member=_own_key_in(repo, ref, state))
 
 
@@ -461,6 +486,11 @@ def record_pending(hosts: list[str]) -> None:
     if hosts or path.exists():
         with contextlib.suppress(OSError, OutboxError):
             outbox._write_state(path, json.dumps(hosts))
+
+
+def refresh_pending(repo: Path) -> None:
+    """Rewrite the pending-revoke list after the owner decided (status reads it without git)."""
+    record_pending(sorted(set(trust_state(repo, ["refs/sync/main"]).pending.values())))
 
 
 def own_commit_signed(repo: Path, sha: str) -> bool:
@@ -614,9 +644,13 @@ def confirm_host(repo: Path, host: str, typed: str) -> str:
     info, text = row
     fp = info["fingerprint"]
     state = trust_state(repo, ["refs/sync/main"])
+    if fp in state.revoked:
+        raise TrustError("that key was revoked and stays revoked everywhere: on that machine run reflect sync rekey, "
+                         "then confirm the new key")
     if fp in state.pending:                                    # the owner keeps a key a trusted machine asked to revoke
         parts = _read_trust()
         _save_trust(parts["confirmed"], parts["revoked"], {**parts["kept"], fp: host})
+        refresh_pending(repo)
         return fp
     if fp in state.pinned:
         raise TrustError("that machine is already confirmed here")
@@ -642,9 +676,9 @@ def confirm_host(repo: Path, host: str, typed: str) -> str:
     for old in older:
         pinned.pop(old, None)
         revoked[old] = host
-    revoked.pop(fp, None)
     pinned[fp] = host
     _save_trust(pinned, revoked)
+    refresh_pending(repo)
     return fp
 
 
@@ -690,7 +724,10 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool
     result = Revoked(dependants=dependants)
     if _exists(repo, "refs/sync/main"):
         tip = git(repo, "rev-parse", "refs/sync/main^{commit}").stdout.strip()
-        result.closed_main = _signers(repo, [tip]).get(tip) in keys
+        accepted = accepted_main()
+        old_news = accepted is not None and _exists(repo, accepted) and (
+            tip == accepted or git(repo, "merge-base", "--is-ancestor", tip, accepted, check=False).returncode == 0)
+        result.closed_main = not old_news and _signers(repo, [tip]).get(tip) in keys
     pinned, revoked = load_trust()
     try:
         _commit_revoke(repo, host, keys, me)
@@ -703,6 +740,7 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool
         pinned.pop(fp, None)
         revoked[fp] = host
     _save_trust(pinned, revoked)
+    refresh_pending(repo)
     return result
 
 

@@ -388,6 +388,36 @@ def sync_trust(host: str, kb: Path | None):
     click.echo(f"trusted {host}. Run reflect sync now to share the confirmation.")
 
 
+@sync_group.command("rekey")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_rekey(kb: Path | None):
+    """Give this machine a new signing key. This is how a revoked machine comes back.
+
+    A revoked key stays revoked everywhere. The old key pair is moved aside (never deleted), a new one is made and
+    this machine's host file is committed with it. The new key is not part of main until the owner confirms it on a
+    machine that is trusted: run reflect sync trust <this id> there and type the fingerprint printed here. Run it
+    yourself in a terminal.
+
+    Examples:
+        reflect sync rekey
+    """
+    if _project_sync_refused():
+        raise click.exceptions.Exit(2)
+    if not _interactive():
+        click.echo("changing this machine's key needs a terminal: run this yourself, it cannot be scripted", err=True)
+        raise click.exceptions.Exit(2)
+    _need_outbox()
+    try:
+        fingerprint = outbox_sync.rekey_machine(_kb_root(kb))
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(2) from exc
+    click.echo(f"new signing key: {fingerprint}")
+    click.echo(f"to confirm it: run 'reflect sync trust {outbox.host_id()}' on a machine you trust and type this fingerprint; "
+               "until then this machine pushes only its own branch")
+
+
 @sync_group.command("revoke")
 @click.argument("host")
 @click.option("--drop-notes", "--drop", "drop_notes", is_flag=True,
