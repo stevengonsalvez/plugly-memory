@@ -7,12 +7,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from test_sync_now import Fleet, fleet, md, plain_git  # noqa: F401  (fleet is a fixture)
-from test_sync_trust import make
+from test_sync_trust import make, tree_with
 
 from reflect_kb import outbox, outbox_merge, outbox_remote, outbox_sync, outbox_trust
 
@@ -370,6 +371,7 @@ def test_notes_taken_from_main_are_not_part_of_what_a_machine_sends(fleet, monke
 @pytest.mark.parametrize("entry", [
     ("url.https://evil.example/.insteadOf", "/hub"), ("url.https://evil.example/.pushInsteadOf", "/hub"),
     ("core.sshCommand", "touch /tmp/x"), ("http.proxy", "http://127.0.0.1:1"), ("include.path", "/tmp/other"),
+    ("http.https://example.com/.proxy", "http://127.0.0.1:1"), ("http.sslVerify", "false"), ("http.https://example.com/.sslVerify", "false"),
 ])
 def test_a_transfer_is_refused_when_the_outbox_config_could_redirect_it(fleet, entry):
     two(fleet)
@@ -483,3 +485,20 @@ def test_a_new_empty_hub_gets_nothing_the_gate_holds_now(fleet):
     subprocess.run(["git", "init", "-q", "--bare", str(second)], check=True)
     fleet.sync("a", "now", "--hub", str(second))
     assert MARK not in hub_log_text(fleet, second)
+
+
+def test_a_main_this_machine_does_not_trust_is_never_a_parent_or_a_source_of_the_replacement(fleet):
+    repo, _rel = base(fleet)
+    tree = tree_with(fleet, fleet.hub, "main", "documents/rejected-note.md", "REJECTEDTEXT from a commit nobody trusts\n")
+    rejected = plain_git(fleet.hub, "commit-tree", tree, "-p", "main", "-m", "nobody signed this").strip()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", rejected)
+    (repo / "x1.txt").write_text(MARK)                                             # a held file in a commit nobody pushed
+    commit(repo, "x1.txt")
+    result = fleet.now("a")
+    assert result.exit_code == 1                                                    # main's tip is not trusted: only the branch goes
+    assert MARK not in hub_log_text(fleet)
+    plain_git(repo, "cat-file", "-e", rejected)                                     # it was fetched, as data
+    assert plain_git(repo, "merge-base", "--is-ancestor", rejected, "HEAD", check=False) == "" and \
+        subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", rejected, "HEAD"]).returncode != 0
+    assert "REJECTEDTEXT" not in plain_git(repo, "grep", "-l", "REJECTEDTEXT", "HEAD", check=False)
+    assert "REJECTEDTEXT" not in hub_log_text(fleet, fleet.hub).split("nobody signed this")[0]

@@ -73,7 +73,7 @@ def transport(remote: Remote, key: Path | None) -> tuple[tuple[str, ...], dict[s
     return extra, env
 
 
-_FORBIDDEN_CONFIG = re.compile(r"url\..*|include.*|includeif\..*|core\.sshcommand|http\.proxy|remote\..*", re.IGNORECASE)
+_FORBIDDEN_CONFIG = re.compile(r"url\..*|include.*|core\.sshcommand|http\..*|remote\..*", re.IGNORECASE)
 
 
 def check_repo_config(repo: Path) -> None:

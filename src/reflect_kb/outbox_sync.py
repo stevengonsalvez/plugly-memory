@@ -342,6 +342,7 @@ def _catch_up_own_branch(repo: Path, branch: str, policy, scan, result: SyncResu
     return outbox_merge.merge_ref(repo, ref, policy=policy, scan=scan, before_commit=_remember(repo, result)).ok
 
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _APPROVED: set[str] = set()                     # commits whose new content was judged in this run; only these may be pushed
 
 
@@ -419,7 +420,7 @@ def _judge_new_content(repo: Path, sha: str, policy, scan, tips: list[str]) -> d
     return held
 
 
-def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[str]) -> None:
+def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[str], build_on: list[str]) -> None:
     """The commits that were never pushed held content the gate holds: replace them by ONE signed commit with the same
     tree, where each held file goes back to the version the hub already has (or is removed when it has none). Its parents
     are what already left (this machine's branch on the hub, the hub's main), so nothing that was pushed is rewritten
@@ -427,7 +428,7 @@ def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[s
     tree = _tree_full(repo)
     gone = {p for p, (_m, b) in tree.items() if (b, p) in held}
     gone |= {p[: -len(".md")] + outbound.SIDECAR_SUFFIX for p in gone if p.endswith(".md")}
-    older = [_tree_full(repo, t) for t in tips]
+    older = [_tree_full(repo, t) for t in build_on]
     scratch_index = outbox.sync_dir() / "replace.index"
     env = {"GIT_INDEX_FILE": str(scratch_index)}
     try:
@@ -446,7 +447,12 @@ def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[s
     for sha in outbox_trust._rev_list(repo, ["HEAD", *[f"^{t}" for t in tips]]):
         message = git(repo, "cat-file", "commit", sha).stdout.partition("\n\n")[2]
         lines += [x for x in message.rstrip("\n").rsplit("\n\n", 1)[-1].split("\n") if outbox_trust._TRAILER.fullmatch(x)]
-    parents = list(tips) or [git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]]
+    parents = list(build_on)
+    if not parents:
+        root = git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
+        if git(repo, "rev-parse", f"{root}^{{tree}}").stdout.strip() != EMPTY_TREE:
+            raise OutboxError("the shared root commit is not empty: nothing was replaced")
+        parents = [root]
     args = ["commit-tree", "-S", new_tree, *[x for p in parents for x in ("-p", p)],
             "-m", "sync: replace commits that held a file the gate holds"]
     if lines:
@@ -457,15 +463,32 @@ def _replace_unpushed(repo: Path, held: dict[tuple[str, str], str], tips: list[s
     outbox._update_state(commits=1)
 
 
-def _hub_tips(repo: Path, hub, dest: str) -> list[str]:
-    """What this hub answers NOW for main and for this machine's branch (never local refs, which can be stale or belong to
-    another hub), as commits this machine has. No answer: no tips, so everything is judged."""
-    patterns = ["refs/heads/main"] + ([dest] if dest.startswith("refs/heads/host/") else [f"refs/heads/{outbox.BRANCH_PREFIX}{outbox.host_id()}"])
-    done = _transfer(repo, "ls-remote", hub, *patterns)
+def _hub_tips(repo: Path, hub) -> tuple[list[str], str | None]:
+    """(what this hub has, this machine's branch there). Asked of the hub NOW (never local refs, which can be stale or belong
+    to another hub) and only commits this machine has. The first list only leaves objects out of the judging: it may hold a
+    main this machine does not trust. No answer: nothing, so everything is judged."""
+    own = f"refs/heads/{outbox.BRANCH_PREFIX}{outbox.host_id()}"
+    done = _transfer(repo, "ls-remote", hub, "refs/heads/main", own)
     if done.returncode != 0:
-        return []
-    shas = [line.partition("\t")[0] for line in done.stdout.splitlines()]
-    return [s for s in dict.fromkeys(shas) if outbox_trust._SHA.fullmatch(s) and outbox_trust._exists(repo, s)]
+        return [], None
+    found = {}
+    for line in done.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if outbox_trust._SHA.fullmatch(sha) and outbox_trust._exists(repo, sha):
+            found[ref] = sha
+    return list(dict.fromkeys(found.values())), found.get(own)
+
+
+def _build_on(repo: Path, own_tip: str | None) -> list[str]:
+    """What a replacement commit may have as a parent and restore files from: this machine's branch on the hub when its
+    own key signed that tip, and the main this machine accepted. Never a main it did not accept (an untrusted tip)."""
+    out = []
+    if own_tip and outbox_trust.own_commit_signed(repo, own_tip):
+        out.append(own_tip)
+    accepted = outbox_trust.accepted_main()
+    if accepted and outbox_trust._exists(repo, accepted) and accepted not in out:
+        out.append(accepted)
+    return out
 
 
 def _send(repo: Path, hub, src: str, dest: str, policy, scan, result: SyncResult) -> str:
@@ -473,13 +496,13 @@ def _send(repo: Path, hub, src: str, dest: str, policy, scan, result: SyncResult
     push, right before the push (_judge_new_content), and pushes that exact commit: _transfer refuses a push of any commit
     this run did not judge. Held content in the never-pushed commits is replaced by one clean commit (_replace_unpushed);
     a secret stops this sync (push_refused), anything else goes on in the same run. Returns "sent", "failed" or "refused"."""
-    tips = _hub_tips(repo, hub, dest)
+    tips, own_tip = _hub_tips(repo, hub)
     sha = git(repo, "rev-parse", f"{src}^{{commit}}").stdout.strip()
     held = _judge_new_content(repo, sha, policy, scan, tips)
     if held:
         if src != "HEAD":
             raise OutboxError("a commit built from the judged one holds content that was not judged")
-        _replace_unpushed(repo, held, tips)
+        _replace_unpushed(repo, held, tips, _build_on(repo, own_tip))
         sha = git(repo, "rev-parse", "HEAD").stdout.strip()
         result.removed_before_push += len({p for _b, p in held})
         still = _judge_new_content(repo, sha, policy, scan, tips)       # the replacement is judged like anything else
