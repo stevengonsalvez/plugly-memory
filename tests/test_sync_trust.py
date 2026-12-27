@@ -739,3 +739,22 @@ def test_drop_notes_does_not_remove_a_note_the_machine_only_merged(fleet):
     bid, _ = machine(fleet, "b")
     assert fleet.sync("c", "revoke", bid, "--drop-notes").exit_code == 0
     assert has_note(fleet, "c", "By a")                 # b only carried it from a
+
+
+def test_an_untrusted_merge_cannot_throw_away_an_edit_it_merged_in(fleet):
+    build_with_untrusted_c(fleet)
+    repo_a = fleet.outbox_dir("a")
+    fleet.use("a")
+    rel = md(fleet, "a")[0]
+    (repo_a / rel).write_text((repo_a / rel).read_text() + "\nnot yet synced\n")
+    plain_git(repo_a, "add", "--", rel)
+    plain_git(repo_a, "commit", "-q", "-m", "edit")
+    edit_commit = plain_git(repo_a, "rev-parse", "HEAD").strip()
+
+    def tree_of(repo, main):
+        plain_git(repo, "fetch", "-q", str(repo_a), "HEAD")                  # c has the edit's commit, not its text
+        return plain_git(repo, "rev-parse", main + "^{tree}").strip(), edit_commit
+
+    push_unsigned_merge(fleet, tree_of)                                      # main's tree, with the edit as a parent
+    assert fleet.now("a").exit_code == 0
+    assert "not yet synced" in (repo_a / rel).read_text()
