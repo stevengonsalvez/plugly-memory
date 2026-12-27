@@ -55,7 +55,7 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
-    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree", "merge-base",
+    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree", "merge-base", "for-each-ref",
 })
 SIGNING_DIR = "signing"                    # <state>/sync/signing: this machine's key (see outbox_trust)
 NO_SIGN = "--no-gpg-sign"                  # only the shared root commit: it must be the same commit on every machine
@@ -835,17 +835,15 @@ def _read_host_id() -> str | None:
 
 
 def _trust_status() -> dict[str, Any]:
-    from reflect_kb import outbox_sync, outbox_trust
+    from reflect_kb import outbox_trust
 
-    held = outbox_sync.held_list()[0]
     try:
         confirmed, revoked = outbox_trust.load_trust()
         damaged = False
     except OutboxError:
         confirmed, revoked, damaged = {}, {}, True
     return {"trusted": len(confirmed), "revoked": len(revoked), "damaged": damaged,
-            "waiting": sum(1 for p, e in held.items()
-                           if e.get("reason") == outbox_trust.UNTRUSTED and outbound.classify(p) == "note")}
+            "pending_revokes": outbox_trust.pending_revokes()}
 
 
 def status() -> dict[str, Any]:

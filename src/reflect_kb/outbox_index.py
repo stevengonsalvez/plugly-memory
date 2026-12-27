@@ -25,7 +25,7 @@ from typing import Any
 
 from reflect_kb import okf, outbound, outbox, outbox_sync, outbox_trust
 from reflect_kb.cli import reindex_job
-from reflect_kb.outbox import OutboxError
+from reflect_kb.outbox import OutboxError, git
 
 TRACKED = "incoming-indexed.json"
 _OURS = re.compile(r"""(?i)^\s*["']?(source_host|shared_copy)["']?\s*:""")
@@ -66,10 +66,19 @@ def real_kit() -> Kit:
                lambda live: LearningsGraphEngine(live).clear_cache())
 
 
-def _source_host(repo: Path, rel: str, ok: dict[str, str] | None = None) -> str:
+def _source_host(repo: Path, rel: str) -> str:
     """The machine whose commit last wrote this path (merge commits do not count), named by the key that signed
     that commit, or "unknown". The author field is never read: any machine can write anything there."""
-    return outbox_trust.source_host(repo, rel, ok)
+    return outbox_trust.source_host(repo, rel)
+
+
+def _committed_text(repo: Path, rel: str) -> str | None:
+    """The text of a note as committed in HEAD, within the gate's size cap: never a file a merge is writing."""
+    size = git(repo, "cat-file", "-s", f"HEAD:{rel}", check=False).stdout.strip()
+    if not size.isdigit() or int(size) > outbound.MAX_NOTE_BYTES:
+        return None
+    done = git(repo, "cat-file", "blob", f"HEAD:{rel}", check=False)
+    return done.stdout if done.returncode == 0 else None
 
 
 def label(text: str, host: str) -> str | None:
@@ -101,11 +110,12 @@ def incoming_docs(repo: Path, kb: Path) -> list[dict]:
     if damaged:
         raise OutboxError("the held-back list is unreadable: nothing from other machines is indexed")
     docs: list[dict] = []
-    ok = outbox_trust.trusted(repo)                            # once: the source of each note is named by its signing key
-    for rel in sorted(outbox._head_notes(repo)):
+    rels = sorted(outbox._head_notes(repo))
+    sources = outbox_trust.source_hosts(repo, rels)            # one walk of the history; named by the signing key
+    for rel in rels:
         if rel in synced or rel in held or outbound.classify(rel) != "note":
             continue
-        text, _ = outbound.read_capped(repo / rel)
+        text = _committed_text(repo, rel)
         if text is None:
             continue
         try:
@@ -114,7 +124,7 @@ def incoming_docs(repo: Path, kb: Path) -> list[dict]:
             continue
         if okf.is_tombstone(fm.get("status"), fm.get("superseded_by")):
             continue
-        host = _source_host(repo, rel, ok)
+        host = sources.get(rel, "unknown")
         labelled = label(text, host)
         if labelled is None:
             continue

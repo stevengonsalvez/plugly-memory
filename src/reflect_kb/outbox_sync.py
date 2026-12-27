@@ -40,6 +40,10 @@ class SyncResult:
     false_conflicts: int = 0
     kept_edit: int = 0
     dropped: int = 0                           # paths newly not taken by this sync (see not_taken for the total)
+    tip_host: str | None = None                # who wrote main's last commit (an id), when its key is known
+    tip_fingerprint: str | None = None         # and the key that signed it (None: unsigned or not an ssh signature)
+    unconfirmed: bool = False                  # this machine's key is not part of main yet: only its branch was pushed
+    tip_reason: str = ""                       # why main's tip was refused (see outbox_trust.Tip.reason)
     not_taken: int = 0                         # paths this machine holds back now
     old_head: str = ""
     new_head: str = ""
@@ -188,40 +192,21 @@ def hold_back_stricter(repo: Path, policy, scan) -> int:
     return len(refuse)
 
 
-def retake_trusted(repo: Path, policy, scan) -> int:
-    """Look again at the paths held back because their key was not trusted: when a key has become trusted since
-    (the owner confirmed it here, or a machine that is trusted confirmed it), take them. Returns how many were taken.
-    The caller holds the outbox lock."""
-    held = _load_held()
-    paths = sorted(p for p, e in held.items() if e.get("reason") == outbox_trust.UNTRUSTED)
-    if not paths or not outbox_trust._exists(repo, "refs/sync/main"):
-        return 0
-    taken = outbox_merge.retake(repo, "refs/sync/main", paths, policy, scan)
-    on_host, on_main = _blobs(repo, "HEAD", paths), _blobs(repo, "refs/sync/main", paths)
-    left = {p: e for p, e in held.items() if not (p in paths and on_host.get(p) == on_main.get(p))}
-    if left != held:
-        outbox._write_state(_not_taken_path(), json.dumps(left, sort_keys=True))
-    return taken
-
-
-def trust_machine(kb: Path, host: str, typed: str) -> int:
-    """The owner's confirmation of a machine's key (see outbox_trust.confirm_host), then the paths held back for
-    that key are taken. Returns how many. No network."""
+def trust_machine(kb: Path, host: str, typed: str) -> None:
+    """The owner pins a machine's key (see outbox_trust.confirm_host). No network."""
     repo = outbox.outbox_repo()
     if repo is None:
         raise OutboxError("run sync init first")
     if outbox._real(Path(kb)) != outbox.bound_kb():
         raise OutboxError("this machine's outbox is bound to another KB")
     with outbox._locked(repo):
-        policy = outbound.load_stored_policy()
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
         outbox_trust.confirm_host(repo, host, typed)
-        return retake_trusted(repo, policy, None)
 
 
-def revoke_machine(kb: Path, host: str, *, drop_notes: bool) -> int:
-    """Stop trusting a machine here; with drop_notes remove what it contributed. Returns the paths removed."""
+def revoke_machine(kb: Path, host: str, *, drop_notes: bool, anyway: bool = False) -> outbox_trust.Revoked:
+    """Stop trusting a machine here; with drop_notes remove what it added. Returns what was done."""
     repo = outbox.outbox_repo()
     if repo is None:
         raise OutboxError("run sync init first")
@@ -230,7 +215,7 @@ def revoke_machine(kb: Path, host: str, *, drop_notes: bool) -> int:
     with outbox._locked(repo):
         if not outbox_merge.recover(repo):
             raise OutboxError("a failed merge could not be cleaned up: see sync status")
-        return outbox_trust.revoke_host(repo, host, drop_notes=drop_notes)
+        return outbox_trust.revoke_host(repo, host, drop_notes=drop_notes, anyway=anyway)
 
 
 def _retake_if_policy_changed(repo: Path, policy, scan) -> None:
@@ -297,8 +282,9 @@ def _publish_commit(repo: Path, has_main: bool) -> str | None:
         tree = git(repo, "write-tree", env=env).stdout.strip()
     finally:
         index.unlink(missing_ok=True)
-    if tree == git(repo, "rev-parse", "refs/sync/main^{tree}").stdout.strip():
-        return None
+    if (tree == git(repo, "rev-parse", "refs/sync/main^{tree}").stdout.strip()
+            and not git(repo, "rev-list", "--no-merges", "-n", "1", "HEAD", "^refs/sync/main").stdout.strip()):
+        return None                                       # the same tree and no commit of ours main lacks (a confirmation is one)
     return git(repo, "commit-tree", "-S", tree, "-p", "refs/sync/main", "-p", "HEAD", "-m", "sync: publish").stdout.strip()
 
 
@@ -329,14 +315,34 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
             _load_held()
         except HeldListDamaged:
             return _fail(result, "held_list")
+        if outbox.signing_key() is None:
+            raise OutboxError("this outbox has no signing key: run reflect sync init")      # before anything is fetched
+        outbox_trust.load_trust()                          # a missing or damaged trust list stops here
         branch = f"{outbox.BRANCH_PREFIX}{outbox.host_id()}"
         result.old_head = outbox.git(repo, "rev-parse", "HEAD").stdout.strip()
         for attempt in range(RETRIES + 1):
-            if _hub_has_main(hub):
-                if _transfer(repo, "fetch", hub, "+refs/heads/main:refs/sync/main").returncode != 0:
-                    return _fail(result, "fetch")
+            has_main = _hub_has_main(hub)
+            member = True                                  # may this machine write main? (not while main is judged below)
+            if has_main and _transfer(repo, "fetch", hub, "+refs/heads/main:refs/sync/main").returncode != 0:
+                return _fail(result, "fetch")
+            if _transfer(repo, "fetch", hub, f"+refs/heads/host/*:{outbox_trust.HOST_REFS}/*").returncode != 0:
+                return _fail(result, "fetch")              # the other machines' host files, as data only: never merged
+            if not has_main and outbox_trust.accepted_main() is not None:
+                # a machine that accepted a main before does not take a missing one for "first machine": it is a rewrite
+                if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
+                    return _fail(result, "push")
+                result.tip_reason = "rewrite"
+                return _fail(result, "untrusted_tip")
+            if has_main:
                 if not outbox_merge.recover(repo):                 # a crashed run's merge or stuck mark goes first
                     return _fail(result, "cleanup")
+                tip = outbox_trust.judge_tip(repo, "refs/sync/main")
+                result.tip_host, result.tip_fingerprint, result.tip_reason = tip.host, tip.fingerprint, tip.reason
+                if not tip.trusted:                        # take nothing, publish nothing to main; the own branch may go
+                    if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
+                        return _fail(result, "push")
+                    return _fail(result, "untrusted_tip")
+                member = tip.member
                 _retake_if_policy_changed(repo, policy, scan)
 
                 def remember(dropped_paths, old, result=result):
@@ -357,11 +363,19 @@ def sync_now(kb: Path, hub_spec: str | os.PathLike[str] | None = None, *, scan=N
                 result.conflicts += merged.conflicts
                 result.false_conflicts += merged.false_conflicts
                 result.kept_edit += merged.kept_edit
-                retake_trusted(repo, policy, scan)                 # a key that became trusted with this merge
-            publish = _publish_commit(repo, _hub_has_main(hub))
+                outbox_trust.set_accepted(tip.sha)                 # main moves forward from here
+            publish = _publish_commit(repo, has_main) if member else None
             if _transfer(repo, "push", hub, f"{branch}:refs/heads/{branch}").returncode != 0:
                 return _fail(result, "push")
+            if not member:                                 # its key is not part of main yet: only the branch goes
+                result.unconfirmed = True
+                break
+            sha = git(repo, "rev-parse", publish or "HEAD").stdout.strip()
+            if publish is not None and not outbox_trust.own_commit_signed(repo, sha):
+                return _fail(result, "unsigned_tip")       # a commit the receivers would refuse is never pushed to main
             if publish is None or _transfer(repo, "push", hub, f"{publish}:refs/heads/main").returncode == 0:
+                if publish is not None:
+                    outbox_trust.set_accepted(sha)
                 result.pushed = True
                 break
             result.retries += 1                            # main moved: merge it in and try again
