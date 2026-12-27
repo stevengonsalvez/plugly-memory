@@ -55,7 +55,7 @@ GIT_TIMEOUT_S = 30
 # Local subcommands only. push, fetch, pull, clone, remote and friends are absent on purpose.
 ALLOWED_GIT = frozenset({
     "init", "config", "add", "rm", "reset", "ls-files", "ls-tree", "diff", "commit", "merge", "rev-parse", "checkout",
-    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree",
+    "cat-file", "read-tree", "update-index", "write-tree", "commit-tree", "log", "rev-list", "diff-tree", "merge-base",
 })
 SIGNING_DIR = "signing"                    # <state>/sync/signing: this machine's key (see outbox_trust)
 NO_SIGN = "--no-gpg-sign"                  # only the shared root commit: it must be the same commit on every machine

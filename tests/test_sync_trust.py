@@ -652,3 +652,90 @@ def test_a_trusted_machine_cannot_replace_the_key_in_this_machines_own_host_file
     assert fleet.now("b").exit_code == 0 and fleet.now("a").exit_code == 0
     own = yaml.safe_load(plain_git(fleet.outbox_dir("a"), "show", f"HEAD:hosts/{aid}.yaml"))
     assert outbox_trust.fingerprint(own["key"]) == afp
+
+
+# ---------------------------------------------------------------- what a merge wrote
+
+
+def build_with_untrusted_c(fleet):
+    """a and b trust each other; c is trusted by neither (c trusts both); one note of a is everywhere."""
+    make(fleet, "a", "b")
+    make(fleet, "c", trusted=False)
+    ids = {n: machine(fleet, n) for n in "abc"}
+    folder = fleet.state("c") / "sync"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "trust.json").write_text(json.dumps({"confirmed": {ids[m][1]: ids[m][0] for m in "ab"}, "revoked": {}}))
+    fleet.add("a", "Kept note")
+    for n in "abac":
+        assert fleet.now(n).exit_code == 0
+    assert md(fleet, "b") and md(fleet, "c")
+
+
+def push_unsigned_merge(fleet, tree_of):
+    """c pushes one merge commit nobody signed: parents main and another commit, the tree it is given."""
+    repo = fleet.outbox_dir("c")
+    fleet.use("c")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "+refs/heads/main:refs/sync/main")
+    main = plain_git(repo, "rev-parse", "refs/sync/main").strip()
+    tree, second = tree_of(repo, main)
+    sha = plain_git(repo, "commit-tree", tree, "-p", main, "-p", second, "-m", "sync: merge").strip()
+    plain_git(repo, "push", "-q", str(fleet.hub), f"{sha}:refs/heads/main")
+
+
+def test_an_untrusted_merge_cannot_delete_a_note(fleet):
+    build_with_untrusted_c(fleet)
+    before = md(fleet, "b")
+
+    def tree_of(repo, main):
+        root = plain_git(repo, "rev-list", "--max-parents=0", main).split()[0]
+        return plain_git(repo, "rev-parse", root + "^{tree}").strip(), root
+
+    push_unsigned_merge(fleet, tree_of)
+    assert fleet.now("b").exit_code == 0
+    assert md(fleet, "b") == before and has_note(fleet, "b", "Kept note")
+    assert any(".md" in f for f in fleet.hub_files())                    # b's publish put the note back on main
+    assert fleet.now("a").exit_code == 0 and has_note(fleet, "a", "Kept note")
+
+
+def test_an_untrusted_merge_cannot_roll_a_note_back(fleet):
+    build_with_untrusted_c(fleet)
+    repo = fleet.outbox_dir("a")
+    fleet.use("a")
+    rel = md(fleet, "a")[0]
+    old = plain_git(repo, "rev-parse", "HEAD").strip()
+    (repo / rel).write_text((repo / rel).read_text() + "\nnewer text\n")
+    plain_git(repo, "add", "--", rel)
+    plain_git(repo, "commit", "-q", "-m", "edit")
+    for n in "aba":
+        assert fleet.now(n).exit_code == 0
+    assert "newer text" in (fleet.outbox_dir("b") / rel).read_text()
+
+    def tree_of(repo, main):
+        return plain_git(repo, "rev-parse", old + "^{tree}").strip(), old
+
+    push_unsigned_merge(fleet, tree_of)
+    assert fleet.now("b").exit_code == 0
+    assert "newer text" in (fleet.outbox_dir("b") / rel).read_text()
+    assert waiting(fleet, "b") >= 1
+
+
+def test_an_honest_merge_by_an_untrusted_machine_is_still_taken(fleet):
+    build_with_untrusted_c(fleet)
+    fleet.add("a", "Second note")
+    for n in "acb":                                    # c merges a's new note into its branch and publishes main
+        assert fleet.now(n).exit_code == 0
+    assert has_note(fleet, "b", "Second note")         # b trusts a, and c only merged: it wrote nothing
+    assert waiting(fleet, "b") == 0
+    merges = plain_git(fleet.outbox_dir("b"), "log", "--merges", "--format=%s").split("\n")
+    assert any(m for m in merges)
+
+
+def test_drop_notes_does_not_remove_a_note_the_machine_only_merged(fleet):
+    make(fleet, "a", "b", "c")
+    fleet.add("a", "By a")
+    for n in "abcabc":
+        fleet.now(n)
+    assert has_note(fleet, "c", "By a")
+    bid, _ = machine(fleet, "b")
+    assert fleet.sync("c", "revoke", bid, "--drop-notes").exit_code == 0
+    assert has_note(fleet, "c", "By a")                 # b only carried it from a

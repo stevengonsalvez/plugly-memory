@@ -296,9 +296,73 @@ def _signers(repo: Path, shas: list[str]) -> dict[str, str]:
     return found
 
 
-def _authored(repo: Path, sha: str) -> list[str]:
-    """The paths a commit itself wrote: for a merge only those that differ from every parent."""
-    out = git(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--name-only", "--root", "-c", sha,
+def _header(repo: Path, sha: str) -> tuple[str, list[str]]:
+    """(tree, parents) of a commit, read from the header only."""
+    tree, parents = "", []
+    for line in git(repo, "cat-file", "commit", sha).stdout.split("\n"):
+        if line.startswith("tree "):
+            tree = line[5:]
+        elif line.startswith("parent "):
+            parents.append(line[7:])
+        elif line.startswith("author "):
+            break
+    return tree, parents
+
+
+def _names(repo: Path, *args: str) -> set[str]:
+    return {p for p in git(repo, "diff-tree", "-r", "-z", "--no-renames", "--name-only", *args, check=False).stdout.split("\0") if p}
+
+
+def _values(repo: Path, tree: str, paths: list[str]) -> dict[str, str]:
+    """path -> "mode blob" of these paths in a tree; a path that is absent is not in the result."""
+    found: dict[str, str] = {}
+    for i in range(0, len(paths), 500):
+        for entry in git(repo, "ls-tree", "-r", "-z", tree, "--", *paths[i:i + 500], check=False).stdout.split("\0"):
+            meta, _, name = entry.partition("\t")
+            if name:
+                found[name] = " ".join(meta.split()[:1] + meta.split()[2:3])
+    return found
+
+
+def _merge_wrote(repo: Path, sha: str, want: set[str] | None) -> list[str]:
+    """The paths a merge commit itself wrote, as opposed to took from a parent.
+
+    Its tree r against its parents p1, p2 and their one merge base b: a path that differs from both parents was
+    written; one that equals p1 was written when p2 differs from it and b is not p2 (the merge dropped the change p2
+    made, or chose a side); the same the other way round; one that equals a parent that made the change since b was
+    not written (an ordinary merge). An absent path is a value. More than two parents, or not exactly one merge
+    base: every path that differs from a parent counts as written."""
+    tree, parents = _header(repo, sha)
+    changed = set().union(*(_names(repo, p, sha) for p in parents)) if parents else set()
+    if want is not None:
+        changed &= want
+    if not changed:
+        return []
+    bases = git(repo, "merge-base", "--all", *parents, check=False).stdout.split() if len(parents) == 2 else []
+    if len(parents) != 2 or len(bases) != 1:
+        return sorted(changed)
+    names = sorted(changed)
+    result = _values(repo, tree, names)
+    first = _values(repo, _header(repo, parents[0])[0], names)
+    second = _values(repo, _header(repo, parents[1])[0], names)
+    base = _values(repo, _header(repo, bases[0])[0], names)
+    written = []
+    for name in names:
+        r, a, b, root = result.get(name), first.get(name), second.get(name), base.get(name)
+        if r != a and r != b:
+            written.append(name)
+        elif r == a and root != b:
+            written.append(name)
+        elif r == b and root != a:
+            written.append(name)
+    return written
+
+
+def _authored(repo: Path, sha: str, want: set[str] | None = None) -> list[str]:
+    """The paths a commit itself wrote (see _merge_wrote for a merge)."""
+    if len(_header(repo, sha)[1]) > 1:
+        return _merge_wrote(repo, sha, want)
+    out = git(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--name-only", "--root", sha,
               check=False).stdout
     return [p for p in out.split("\0") if p]
 
@@ -351,13 +415,14 @@ def untrusted_paths(repo: Path, ref: str, paths: set[str]) -> dict[str, str]:
     ordered = sorted(paths)
     for i in range(0, len(ordered), 500):                     # a bounded command line
         shas += _rev_list(repo, [ref], "--full-history", paths=ordered[i:i + 500])
+    shas += _rev_list(repo, [ref], "--merges")                  # a merge can write a path without touching it in a path walk
     shas = list(dict.fromkeys(shas))
     signers = _signers(repo, shas)
     bad: dict[str, str] = {}
     for sha in shas:
         if signers.get(sha) in ok:
             continue
-        bad.update({name: UNTRUSTED for name in _authored(repo, sha) if name in paths})
+        bad.update({name: UNTRUSTED for name in _authored(repo, sha, paths) if name in paths})
     return bad
 
 
