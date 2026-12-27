@@ -168,7 +168,18 @@ def _update_state(**add: int) -> None:
         state["last_commit"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     if "syncs" in add:
         state["last_sync"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    for counter, stamp in (("pushes", "last_push"), ("pulls", "last_pull")):
+        if counter in add:
+            state[stamp] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     _write_state(path, json.dumps(state))
+
+
+def _previous_hub_status() -> dict | None:
+    """How many machines of the set have not been seen on the new remote yet (never an address)."""
+    previous = _queue().read_config().get("previous_hub")
+    if not isinstance(previous, dict) or not isinstance(previous.get("pending"), list):
+        return None
+    return {"pending": len(previous["pending"])}
 
 
 def _lock_file(repo: Path) -> Path:
@@ -912,5 +923,8 @@ def status() -> dict[str, Any]:
             "last_sync": state.get("last_sync"),
             "hub": bool(_queue().read_config().get("hub")),
             "remote": bool(_queue().read_config().get("remote")), "push_refused": int(state.get("push_refused", 0)),
+            "last_push": state.get("last_push"), "last_pull": state.get("last_pull"),
+            "refused_by_reason": {k[len("refused_"):]: int(v) for k, v in sorted(state.items()) if k.startswith("refused_") and int(v)},
+            "previous_hub": _previous_hub_status(),
         },
     }

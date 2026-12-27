@@ -8,7 +8,7 @@ from pathlib import Path
 
 import click
 
-from reflect_kb import outbound, outbox, outbox_hosts, outbox_index, outbox_remote, outbox_sync, outbox_trust
+from reflect_kb import outbound, outbox, outbox_hosts, outbox_index, outbox_sync, outbox_trust
 from reflect_kb.plugin_scripts import plugin_module
 
 DOCUMENTS_DIR = outbound.DOCUMENTS_DIR
@@ -285,6 +285,9 @@ def sync_status(as_json: bool):
         click.echo("stale_lock: a git lock older than the git timeout is waiting to be cleared by the next write")
     click.echo(f"commits: {report['commits']}; last commit: {report['last_commit'] or 'never'}")
     s = report["sync"]
+    click.echo(f"last push: {s['last_push'] or 'never'}; last pull: {s['last_pull'] or 'never'}"
+               + ("; refused: " + ", ".join(f"{k} {v}" for k, v in s["refused_by_reason"].items()) if s["refused_by_reason"] else "")
+               + (f"; previous hub: {s['previous_hub']['pending']} machine(s) not seen on the new remote yet" if s["previous_hub"] else ""))
     click.echo(f"syncs: {s['syncs']}; conflicts: {s['conflicts']}; false conflicts: {s['false_conflicts']}; "
                f"not taken here: {s['dropped']}; last sync: {s['last_sync'] or 'never'}; hub: {'set' if s['hub'] else 'none'}; "
                f"remote: {'set' if s['remote'] else 'none'}; push refused: {s['push_refused']}")
@@ -332,12 +335,18 @@ def sync_remote():
 
 @sync_remote.command("set")
 @click.argument("url")
-def sync_remote_set(url: str):
+@click.option("--allow-local", "allow_local", is_flag=True, hidden=True, help="A local bare folder instead of a url (tests, a local hub)")
+@click.option("--kb", "kb", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="KB home: the directory that holds documents/ (default: the live KB)")
+def sync_remote_set(url: str, allow_local: bool, kb: Path | None):
     """Store the remote address: ssh://host/path, user@host:path or https://host/path, without credentials.
 
     A private repository that only your machines can write. The address is stored and checked, and never shown again (not
-    in sync status either). After this, sync now without --hub pulls from it and sends to it. The deploy key of each
-    machine is its signing key (reflect sync status shows its fingerprint).
+    in sync status either). After this, sync now without --hub pulls from it and sends to it. If this machine already
+    shares notes through a hub or another remote, this moves the set: the new remote must exist and be empty, or hold a
+    main this machine trusts (a foreign or rewritten main is refused); on an empty one this machine's accepted main and
+    its branch are sent. Notes that are not shared yet stay in this machine's branch. Run it on every machine: sync
+    status says how many have not been seen on the new remote yet. The deploy key of each machine is its signing key.
 
     Examples:
         reflect sync remote set git@github.com:me/kb.git
@@ -346,15 +355,17 @@ def sync_remote_set(url: str):
         raise click.exceptions.Exit(2)
     _need_outbox()
     try:
-        outbox_remote.parse_remote(url)
-    except outbox.OutboxError as exc:
+        moved = outbox_sync.move_remote(_kb_root(kb), url, allow_local=allow_local)
+    except (outbox.OutboxError, outbound.OutboundConfigError, ImportError) as exc:
         click.echo(str(exc), err=True)
         raise click.exceptions.Exit(2) from exc
-    config = outbox._read_json(outbox.sync_dir() / "config.json", {})
-    config["remote"] = url
-    outbox._write_state(outbox.sync_dir() / "config.json", json.dumps(config))
     click.echo("remote stored. Owner's checklist: a private repository, no collaborators, one deploy key per machine "
                "(its signing key) with write access, no other keys or tokens on it, no CI that can push.")
+    if moved.pushed:
+        click.echo("this machine's accepted main and its branch are on the new remote")
+    if moved.waiting:
+        click.echo(f"{moved.waiting} machine(s) of the set have not been seen on the new remote yet: run the same command there "
+                   "(reflect sync status shows how many are left)")
 
 
 @sync_group.command("join")
