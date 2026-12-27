@@ -9,7 +9,7 @@ import sys
 
 import pytest
 from click.testing import CliRunner
-from test_sync_now import fleet, plain_git, signing  # noqa: F401  (fleet is a fixture)
+from test_sync_now import fleet, md, plain_git, signing  # noqa: F401  (fleet is a fixture)
 from test_sync_trust import machine, make, trust
 
 from reflect_kb import outbox, outbox_hosts, outbox_sync
@@ -207,3 +207,173 @@ def test_a_machine_with_no_advice_is_pinned_with_one_confirmation(fleet, monkeyp
     make(fleet, "a", "b", trusted=False)
     assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 1
     assert trust(fleet, monkeypatch, "b", "a").exit_code == 0
+
+
+# ---------------------------------------------------------------- the review of #109
+
+KEY = "AKIA" + "Q3EGR7TZXW5LMNPB"
+
+
+def test_a_commit_that_arrives_during_leave_is_judged_too(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    repo, rel = repo_of(fleet, "a"), md(fleet, "a")[0]
+    real, calls = outbox_sync.sync_now, []
+
+    def then_a_write(*a, **k):
+        done = real(*a, **k)
+        calls.append(1)
+        if len(calls) == 2:                                                # another process commits before leave goes on
+            p = repo / rel
+            p.write_text(p.read_text() + f"\naws_access_key_id = {KEY}\n")
+            plain_git(repo, "add", "--", rel)
+            plain_git(repo, "commit", "-q", "-m", "write")
+        return done
+
+    monkeypatch.setattr(outbox_sync, "sync_now", then_a_write)
+    leave_cli(fleet, "a")
+    assert KEY not in plain_git(fleet.hub, "log", "-p", "--all", "--no-color")
+
+
+def test_leave_can_be_finished_after_it_stopped_between_tag_and_branch(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "From a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    aid, _ = machine(fleet, "a")
+    real = outbox_sync._transfer
+
+    def no_delete(repo, op, hub, *r):
+        if op == "push" and r[0].startswith(":"):
+            raise outbox.OutboxError("network gone")
+        return real(repo, op, hub, *r)
+
+    monkeypatch.setattr(outbox_sync, "_transfer", no_delete)
+    assert leave_cli(fleet, "a").exit_code == 2
+    monkeypatch.setattr(outbox_sync, "_transfer", real)
+    done = leave_cli(fleet, "a")
+    assert done.exit_code == 0 and f"refs/heads/host/{aid}" not in refs(fleet.hub) and f"refs/tags/retired/host/{aid}" in refs(fleet.hub)
+    assert leave_cli(fleet, "a").exit_code == 0                              # and a third run has nothing left to do
+
+
+def test_a_tag_of_that_name_that_is_not_this_machines_stops_leave(fleet):
+    make(fleet, "a", "b")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    aid, _ = machine(fleet, "a")
+    tree = plain_git(fleet.hub, "rev-parse", "main^{tree}").strip()
+    other = plain_git(fleet.hub, "commit-tree", tree, "-m", "not signed by a").strip()
+    plain_git(fleet.hub, "update-ref", f"refs/tags/retired/host/{aid}", other)
+    done = leave_cli(fleet, "a")
+    assert done.exit_code == 2 and "not this machine's" in done.output and f"refs/heads/host/{aid}" in refs(fleet.hub)
+
+
+def test_a_join_run_again_after_pinning_does_not_claim_to_be_the_first_machine(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    aid, afp = machine(fleet, "a")
+    real, calls = outbox_sync.sync_now, []
+
+    def second_fails(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:
+            raise outbox.OutboxError("network gone")
+        return real(*a, **k)
+
+    monkeypatch.setattr(outbox_sync, "sync_now", second_fails)
+    assert join_cli(fleet, monkeypatch, "c", afp).exit_code == 2
+    monkeypatch.setattr(outbox_sync, "sync_now", real)
+    again = join_cli(fleet, monkeypatch, "c", afp)
+    assert again.exit_code == 0 and "is the first machine" not in again.output and f"trusted machine {aid}" in again.output
+
+
+def test_join_says_the_copy_of_the_notes_stays_and_hosts_says_a_retired_key_is_still_trusted(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    aid, afp = machine(fleet, "a")
+    assert "copy stays on this machine until you remove it" in join_cli(fleet, monkeypatch, "c", afp).output
+    assert leave_cli(fleet, "a").exit_code == 0
+    assert fleet.now("b").exit_code == 0
+    fleet.use("b")
+    shown = CliRunner().invoke(cli, ["sync", "hosts"]).output
+    assert [ln for ln in shown.splitlines() if ln.startswith(aid)][0].endswith("its key stays trusted until you revoke it)")
+
+
+def leave_direct(fleet, name):
+    fleet.use(name)
+    return outbox_sync.leave_machine(fleet.kb(name), str(fleet.hub))
+
+
+def test_leave_stopped_after_the_tag_runs_again(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "A1")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    real = outbox_sync._transfer
+
+    def crash(repo, op, hub, *specs):
+        if op == "push" and specs and specs[0].startswith(":"):
+            raise KeyboardInterrupt
+        return real(repo, op, hub, *specs)
+
+    monkeypatch.setattr(outbox_sync, "_transfer", crash)
+    with pytest.raises(KeyboardInterrupt):
+        leave_direct(fleet, "b")
+    monkeypatch.setattr(outbox_sync, "_transfer", real)
+    bid, _ = machine(fleet, "b")
+    leave_direct(fleet, "b")
+    names = refs(fleet.hub)
+    assert f"refs/heads/host/{bid}" not in names and f"refs/tags/retired/host/{bid}" in names
+
+
+def test_the_leave_tag_pushes_only_judged_content(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    fleet.add("a", "A1")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8"
+    real, n = outbox_sync.sync_now, {"c": 0}
+
+    def then_a_write(*a, **k):
+        done = real(*a, **k)
+        n["c"] += 1
+        if n["c"] == 2:
+            repo = outbox.outbox_repo()
+            rel = [p for p in plain_git(repo, "ls-files").split() if p.endswith(".md")][0]
+            (repo / rel).write_text((repo / rel).read_text() + f"\ntoken {secret}\n")
+            plain_git(repo, "commit", "-q", "-am", "write")
+        return done
+
+    monkeypatch.setattr(outbox_sync, "sync_now", then_a_write)
+    leave_direct(fleet, "b")
+    bid, _ = machine(fleet, "b")
+    assert plain_git(fleet.hub, "grep", "-l", secret, f"refs/tags/retired/host/{bid}", check=False) == ""
+    assert secret not in plain_git(fleet.hub, "log", "-p", "--all", "--no-color")
+
+
+def test_a_join_stopped_right_after_init_runs_again(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    real = outbox.init_local
+
+    def crash(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(outbox, "init_local", crash)
+    _aid, afp = machine(fleet, "a")
+    join_cli(fleet, monkeypatch, "c", afp)
+    monkeypatch.setattr(outbox, "init_local", real)
+    assert join_cli(fleet, monkeypatch, "c", afp).exit_code == 0
+
+
+def test_leave_run_again_after_a_stop_does_not_commit_a_second_time(fleet, monkeypatch):
+    make(fleet, "a", "b")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    real, n = outbox_sync.sync_now, {"c": 0}
+
+    def second_fails(*a, **k):
+        n["c"] += 1
+        if n["c"] == 2:
+            raise outbox.OutboxError("network gone")
+        return real(*a, **k)
+
+    monkeypatch.setattr(outbox_sync, "sync_now", second_fails)
+    assert leave_cli(fleet, "b").exit_code == 2
+    monkeypatch.setattr(outbox_sync, "sync_now", real)
+    assert leave_cli(fleet, "b").exit_code == 0
+    assert plain_git(repo_of(fleet, "b"), "log", "--format=%s", "--all").split("\n").count("sync: leave") == 1

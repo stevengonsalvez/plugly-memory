@@ -350,18 +350,23 @@ def join_machine(kb: Path, *, hub_spec=None, remote_spec: str | None = None, ask
         if not hub.is_dir() or git(hub, "rev-parse", "--is-bare-repository", check=False).stdout.strip() != "true":
             raise OutboxError("join never creates the repository: it must exist and be a bare git repository")
         stored = {"hub": str(hub), "remote": None}
-    again = outbox.outbox_repo() is not None
-    if again and not outbox._read_json(outbox.sync_dir() / "config.json", {}).get("joining"):
+    started = bool(outbox._read_json(outbox.sync_dir() / "config.json", {}).get("joining"))
+    if outbox.outbox_repo() is not None and not started:
         raise OutboxError("this machine already has an outbox: use sync now (after a revoke, sync rekey)")
     result = JoinResult()
-    if not again:
-        result.backup = _backup_kb(kb)
+    if not started:
+        result.backup = _backup_kb(kb)                     # the state folder exists from here
+    _write_config(joining=True, **stored)                  # before init: a stop anywhere after this can be run again
+    if outbox.outbox_repo() is None:
         outbox.init_local(None, kb)
-    _write_config(joining=True, **stored)
     result.fingerprint = outbox_trust.own_fingerprint()
     first = sync_now(kb, hub_spec)
     if first.ok:
-        result.first = True
+        confirmed = outbox_trust.load_trust()["confirmed"]          # from the state, so a run repeated after a stop says the same
+        if confirmed:
+            result.pinned, result.unconfirmed = sorted(confirmed.values())[0], first.unconfirmed
+        else:
+            result.first = True
     elif first.reason == "untrusted_tip":
         repo = outbox.outbox_repo()
         rows = [r for r in outbox_hosts.host_rows(repo) if r["state"] == "pending"]
@@ -382,40 +387,67 @@ def join_machine(kb: Path, *, hub_spec=None, remote_spec: str | None = None, ask
     return result
 
 
+def _hub_ref(repo: Path, hub, ref: str) -> str | None:
+    """What this hub answers now for one ref (the commit), or None when it has none. A hub that does not answer stops."""
+    done = _transfer(repo, "ls-remote", hub, ref)
+    if done.returncode != 0:
+        raise OutboxError("the hub did not answer: nothing was changed")
+    sha = done.stdout.split("\t")[0].strip()
+    return sha if outbox_trust._SHA.fullmatch(sha) else None
+
+
 def leave_machine(kb: Path, hub_spec=None) -> str:
-    """Leave the set: a last sync, this machine's host file marked retired (signed) and shared, the tag
-    retired/host/<id> on the hub and its branch deleted there. What is on main stays. Returns the id."""
+    """Leave the set: a last sync, this machine's host file marked retired (signed) and shared, the tag retired/host/<id>
+    on the hub and this machine's branch deleted there. What is on main stays. It can be run again after a stop: a file
+    already retired is not committed again, a tag that is already there from this machine is accepted, and a branch that is
+    already gone is not deleted twice. The tag goes through the one sender, so what it carries is judged like any push.
+    Returns the id."""
     kb = Path(kb)
     repo = outbox.outbox_repo()
     if repo is None:
         raise OutboxError("run sync init first")
-    if not sync_now(kb, hub_spec).ok:
-        raise OutboxError("the last sync did not finish: this machine did not leave")
     host = outbox.host_id()
-    rel = f"{outbox_hosts.HOSTS_DIR}/{host}.yaml"
-    with outbox._locked(repo):
-        (repo / rel).write_text(yaml.safe_dump({"id": host, "key": outbox_trust.public_key(), "status": "retired"}, sort_keys=True), encoding="utf-8")
-        git(repo, "add", "--", rel)
-        git(repo, "commit", "-q", "--allow-empty", "-m", "sync: leave")
-        outbox._update_state(commits=1)
-    if not sync_now(kb, hub_spec).ok:
-        raise OutboxError("sharing that this machine left did not finish: run sync leave again")
+    finishing = bool(outbox._read_json(outbox.sync_dir() / "config.json", {}).get("left"))
+    if not finishing:
+        if not sync_now(kb, hub_spec).ok:
+            raise OutboxError("the last sync did not finish: this machine did not leave")
+        rel = f"{outbox_hosts.HOSTS_DIR}/{host}.yaml"
+        with outbox._locked(repo):
+            text, _why = outbound.read_capped(repo / rel)
+            info = outbox_trust.parse_host_file(rel, text) if text is not None else None
+            if info is None or info["status"] != "retired":
+                (repo / rel).write_text(yaml.safe_dump({"id": host, "key": outbox_trust.public_key(), "status": "retired"}, sort_keys=True),
+                                        encoding="utf-8")
+                git(repo, "add", "--", rel)
+                git(repo, "commit", "-q", "--allow-empty", "-m", "sync: leave")
+                outbox._update_state(commits=1)
+        if not sync_now(kb, hub_spec).ok:
+            raise OutboxError("sharing that this machine left did not finish: run sync leave again")
     hub, _from_remote, _source = _resolve_hub(outbox._read_json(outbox.sync_dir() / "config.json", {}), hub_spec)
+    tag, branch = f"refs/tags/retired/host/{host}", f"refs/heads/{outbox.BRANCH_PREFIX}{host}"
     with outbox._locked(repo):
-        sha = git(repo, "rev-parse", "HEAD").stdout.strip()
-        tag, branch = f"refs/tags/retired/host/{host}", f"refs/heads/{outbox.BRANCH_PREFIX}{host}"
-        git(repo, "update-ref", tag, sha)
-        _APPROVED.add(sha)
-        _DELETABLE.add(branch)
-        try:
-            tagged = _transfer(repo, "push", hub, f"{sha}:{tag}").returncode == 0
-            gone = _transfer(repo, "push", hub, f":{branch}").returncode == 0
-        finally:
-            _APPROVED.discard(sha)
-            _DELETABLE.discard(branch)
-        if not (tagged and gone):
-            raise OutboxError("the hub did not take the tag or the branch removal: run sync leave again")
-    _write_config(left=True)
+        there = _hub_ref(repo, hub, tag)
+        if there is not None:
+            if not (outbox_trust._exists(repo, there) and outbox_trust.own_commit_signed(repo, there)):
+                raise OutboxError("a tag of that name is on the hub and is not this machine's: ask the owner")
+        else:
+            policy = outbound.load_stored_policy()
+            for _attempt in range(2):                      # a secret that arrived in between is removed first, then the clean commit goes
+                sent = _send(repo, hub, "HEAD", tag, policy, None, SyncResult(True))
+                if sent != "refused":
+                    break
+            if sent != "sent":
+                raise OutboxError(f"the tag was not sent ({sent}): run sync leave again")
+            git(repo, "update-ref", tag, git(repo, "rev-parse", "HEAD").stdout.strip())
+        _write_config(left=True)                           # from here this machine does not sync, and a rerun only finishes
+        if _hub_ref(repo, hub, branch) is not None:
+            _DELETABLE.add(branch)
+            try:
+                gone = _transfer(repo, "push", hub, f":{branch}").returncode == 0
+            finally:
+                _DELETABLE.discard(branch)
+            if not gone:
+                raise OutboxError("the hub did not take the branch removal: run sync leave again")
     return host
 
 

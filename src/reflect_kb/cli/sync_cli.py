@@ -395,6 +395,7 @@ def sync_join(remote: str | None, hub: str | None, kb: Path | None, reindex: boo
         raise click.exceptions.Exit(2) from exc
     if done.backup:
         click.echo(f"a copy of the notes was made first: {done.backup}")
+        click.echo("the copy stays on this machine until you remove it")
     click.echo(f"this machine: {outbox.host_id()}; signing key {done.fingerprint}")
     if done.first:
         click.echo("the repository had no main: this machine wrote it and is the first machine")
@@ -467,7 +468,7 @@ def sync_hosts(as_json: bool):
         click.echo(json.dumps({"this": outbox.host_id(), "hosts": rows}, indent=2, sort_keys=True))
         return
     for row in rows:
-        click.echo(f"{row['id']}  {row['state']:<12} {row['fingerprint']}" + ("  (retired)" if row["retired"] else ""))
+        click.echo(f"{row['id']}  {row['state']:<12} {row['fingerprint']}" + (("  (retired; its key stays trusted until you revoke it)" if row["state"] == "trusted" else "  (retired)") if row["retired"] else ""))
     if not rows:
         click.echo("no host files yet")
 
