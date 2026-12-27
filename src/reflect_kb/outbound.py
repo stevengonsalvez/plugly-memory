@@ -29,8 +29,10 @@ import datetime
 import errno
 import hashlib
 import importlib
+import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -314,10 +316,50 @@ def gitleaks_available() -> bool:
     return shutil.which("gitleaks") is not None
 
 
+_FRAME_LINES = 50                              # neutral lines in front of every scanned text
+
+
+def _frame(text: str, mark: str) -> tuple[str, int]:
+    """The text as it is handed to the scanner: neutral lines in front, one marker line at the end. Returns (payload, the number of
+    the marker line). The scanner must report the marker line; a text for which it does not was not read."""
+    head = "".join(f"reflect scan frame line {i:02d}\n" for i in range(_FRAME_LINES))
+    body = text if text.endswith("\n") or not text else text + "\n"
+    payload = head + body + f"reflect scan frame end\n{mark}\n"       # a neutral line between: the text can never run into the marker
+    return payload, payload[: payload.index(mark)].count("\n") + 1
+
+
+def _new_mark() -> str:
+    """A random marker the scanner always finds. Drawn again until it has enough different characters, so it is never too plain
+    for the rule that finds it."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    while True:
+        body = "".join(secrets.choice(alphabet) for _ in range(16))
+        if len(set(body)) >= 11:
+            return "AKIA" + body
+
+
+def _verdict(lines: list[int] | None, marker_line: int) -> str | None:
+    """The scanner's lines for one text: a finding anywhere else is a secret, the marker line alone is clean, and no marker line
+    means the text was not read, which is an error (held), never clean."""
+    if lines is None:
+        return "scan_error:gitleaks"
+    if any(n != marker_line for n in lines):
+        return "secret:gitleaks"
+    return None if marker_line in lines else "scan_error:gitleaks"
+
+
+def _report_lines(path: Path) -> list[tuple[str, int]] | None:
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+        return [(str(item.get("File", "")), int(item["StartLine"])) for item in found]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def gitleaks_scan(text: str) -> str | None:
     """A hold reason from gitleaks on text (fed on stdin), or None when clean.
 
-    A scanner failure holds the note: a scan that did not run cannot clear it.
+    A scanner failure holds the note: a scan that did not run cannot clear it, and neither can one that did not read the text.
     """
     binary = shutil.which("gitleaks")
     if binary is None:
@@ -325,17 +367,129 @@ def gitleaks_scan(text: str) -> str | None:
     # An empty cwd and no GITLEAKS_* variables: a .gitleaks.toml, .gitleaksignore or
     # GITLEAKS_CONFIG in the caller's folder must not be able to allowlist a hit.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS")}
+    mark = _new_mark()
+    payload, marker_line = _frame(text, mark)
     try:
         with tempfile.TemporaryDirectory(prefix="reflect-outbound-") as empty:
+            report = Path(empty) / "report.json"
             done = subprocess.run(
-                [binary, "stdin", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error"],
-                input=text.encode("utf-8"), capture_output=True, timeout=GITLEAKS_TIMEOUT_S,
+                [binary, "stdin", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error",
+                 "--report-format", "json", "--report-path", str(report)],
+                input=payload.encode("utf-8"), capture_output=True, timeout=GITLEAKS_TIMEOUT_S,
                 check=False, cwd=empty, env=env)
+            found = _report_lines(report) if done.returncode == 1 else None
     except (OSError, subprocess.SubprocessError):
         return "scan_error:gitleaks"
-    if done.returncode == 0:
+    if done.returncode not in (0, 1):
+        return "scan_error:gitleaks"
+    return _verdict(None if found is None else [n for _f, n in found], marker_line)
+
+
+GITLEAKS_BATCH_FILES = 400                   # texts per scanner run (one process for this many)
+GITLEAKS_BATCH_BYTES = 16 * 1024 * 1024
+
+
+def gitleaks_scan_many(texts: Iterable[str]) -> dict[str, str | None]:
+    """text -> the same verdict gitleaks_scan gives it, for many texts with few scanner runs: each text is a file of its own in a
+    private empty folder (neutral names, no config), the scanner runs over the folder once, and each finding is read back to the
+    file it names. Nothing is remembered after the call. A text for which the run does not show that it was read, a run that
+    did not give a 0 or 1, or a report that cannot be read, is scanned alone, as before, so no text is ever cleared that the
+    single run would not clear."""
+    unique = list(dict.fromkeys(texts))
+    out: dict[str, str | None] = {}
+    binary = shutil.which("gitleaks")
+    if binary is None:
+        return {t: gitleaks_scan(t) for t in unique}
+    alone = [t for t in unique if "\x00" in t or not t]
+    group: list[str] = []
+    size = 0
+    batches: list[list[str]] = []
+    for text in (t for t in unique if t not in set(alone)):
+        group.append(text)
+        size += len(text)
+        if len(group) >= GITLEAKS_BATCH_FILES or size >= GITLEAKS_BATCH_BYTES:
+            batches.append(group)
+            group, size = [], 0
+    if group:
+        batches.append(group)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS")}
+    for batch in batches:
+        verdicts = _scan_folder(binary, env, batch)
+        for text in batch:
+            if verdicts is not None and verdicts.get(text, "?") != "?":
+                out[text] = verdicts[text]
+            else:
+                alone.append(text)
+    for text in alone:
+        out[text] = gitleaks_scan(text)
+    return out
+
+
+def _scan_folder(binary: str, env: dict[str, str], batch: list[str]) -> dict[str, str | None] | None:
+    """text -> verdict for the texts of this batch that the run shows it read; a text missing from the result was not read."""
+    mark = _new_mark()
+    lines_of: list[int] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="reflect-outbound-") as tmp:
+            folder = Path(tmp) / "texts"
+            folder.mkdir()
+            for i, text in enumerate(batch):
+                payload, marker_line = _frame(text, mark)
+                lines_of.append(marker_line)
+                (folder / f"t{i:06d}.txt").write_bytes(payload.encode("utf-8"))
+            report = Path(tmp) / "report.json"
+            done = subprocess.run(
+                [binary, "dir", ".", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error",
+                 "--report-format", "json", "--report-path", str(report)],
+                capture_output=True, timeout=GITLEAKS_TIMEOUT_S * max(1, len(batch) // 20 + 1), check=False, cwd=folder, env=env)
+            found = _report_lines(report) if done.returncode == 1 else None
+    except (OSError, subprocess.SubprocessError):
         return None
-    return "secret:gitleaks" if done.returncode == 1 else "scan_error:gitleaks"
+    if done.returncode not in (0, 1) or found is None:
+        return None
+    seen: dict[int, list[int]] = {}
+    for name, line in found:
+        base = Path(name).name
+        if not (base.startswith("t") and base.endswith(".txt") and base[1:-4].isdigit() and int(base[1:-4]) < len(batch)):
+            return None                                       # a finding that cannot be placed: scan every text alone
+        seen.setdefault(int(base[1:-4]), []).append(line)
+    out: dict[str, str | None] = {}
+    for i, text in enumerate(batch):
+        verdict = _verdict(seen.get(i), lines_of[i])
+        if verdict != "scan_error:gitleaks":                  # not read: left out, so it is scanned alone
+            out[text] = verdict
+    return out
+
+
+class BatchScan:
+    """A scanner for the texts of one batch: prime() scans them all at once, and a text that was primed gets its verdict from that run;
+    any other text is scanned alone. It lives as long as the batch: nothing is kept for a later one."""
+
+    def __init__(self) -> None:
+        self._verdicts: dict[str, str | None] = {}
+
+    def prime(self, texts: Iterable[str]) -> None:
+        self._verdicts = gitleaks_scan_many(texts)
+
+    def __call__(self, text: str) -> str | None:
+        return self._verdicts[text] if text in self._verdicts else gitleaks_scan(text)
+
+
+def primed_scan(scan: GitleaksScan | None, run: Callable[[GitleaksScan], object]) -> GitleaksScan | None:
+    """The scanner to use for a batch of gates. run(collector) must perform the same gates with the collector in place of the
+    scanner (its results are thrown away); the texts the gates would scan are then scanned together. A scanner given by the
+    caller (tests), or no gitleaks, leaves things as they were."""
+    if scan is not None or not gitleaks_available():
+        return scan
+    seen: list[str] = []
+
+    def collect(text: str) -> None:
+        seen.append(text)
+
+    run(collect)
+    batch = BatchScan()
+    batch.prime(seen)
+    return batch
 
 
 def secret_reasons(

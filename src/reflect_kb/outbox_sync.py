@@ -807,6 +807,12 @@ def _judge_new_content(repo: Path, sha: str, policy, scan, tips: list[str]) -> d
 
 def _judge_batch(repo: Path, batch: list[tuple[str, str, str]], policy, scan, scratch: Path, held: dict[tuple[str, str], str]) -> None:
     texts = outbox.cat_blobs(repo, sorted({b for b, _p, _m in batch}))
+    scan = outbound.primed_scan(scan, lambda collect: _judge_files(repo, batch, texts, policy, collect, scratch, {}))   # one scanner run
+    _judge_files(repo, batch, texts, policy, scan, scratch, held)
+
+
+def _judge_files(repo: Path, batch: list[tuple[str, str, str]], texts: dict[str, bytes], policy, scan, scratch: Path,
+                 held: dict[tuple[str, str], str]) -> None:
     for blob, path, mode in batch:
         raw = texts.get(blob)
         text = raw.decode("utf-8", "replace") if raw is not None else None

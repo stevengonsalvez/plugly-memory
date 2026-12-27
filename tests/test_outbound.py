@@ -531,15 +531,25 @@ def test_sanitize_public_accessors_agree_with_the_gate():
     assert secret_hits("a@b.example 10.1.2.3") == {}
 
 
+# What a real scanner does with the text it is given: it reads every line, so the last line (the marker line of a framed text) is always
+# found; a hit on any other line is a secret. The stub reports like that, so these tests keep their meaning.
+_STUB_REPORT = (
+    'report=""; prev=""; for a in "$@"; do [ "$prev" = "--report-path" ] && report="$a"; prev="$a"; done\n'
+    'last=$(printf \'%s\\n\' "$input" | wc -l)\n'
+    'hit() { printf \'[{"StartLine": 1, "File": ""}, {"StartLine": %s, "File": ""}]\' "$last" > "$report"; exit 1; }\n'
+    'clean() { printf \'[{"StartLine": %s, "File": ""}]\' "$last" > "$report"; exit 1; }\n'
+)
+
+
 def _fake_gitleaks(tmp_path: Path, monkeypatch, exit_for: dict[str, int]) -> Path:
     if sys.platform == "win32":
         pytest.skip("shell stub")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     script = bin_dir / "gitleaks"
-    lines = ["#!/bin/sh", 'input=$(cat)', 'echo "$@" > "$0.args"', 'case "$input" in']
-    lines += [f"  *{needle}*) exit {code};;" for needle, code in exit_for.items()]
-    lines += ["esac", "exit 0"]
+    lines = ["#!/bin/sh", 'input=$(cat)', 'echo "$@" > "$0.args"', _STUB_REPORT, 'case "$input" in']
+    lines += [f"  *{needle}*) {'hit' if code == 1 else f'exit {code}'};;" for needle, code in exit_for.items()]
+    lines += ["esac", "clean"]
     script.write_text("\n".join(lines) + "\n")
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
@@ -577,7 +587,7 @@ def test_gitleaks_present_holds_on_a_hit_and_on_scanner_failure(kb, tmp_path, mo
 
 def test_gitleaks_runs_in_an_empty_folder_without_gitleaks_variables(kb, tmp_path, monkeypatch):
     stub = _fake_gitleaks(tmp_path, monkeypatch, {})
-    stub.write_text("#!/bin/sh\ncat >/dev/null\npwd > \"$0.pwd\"\nls -A . | wc -l > \"$0.ls\"\nenv > \"$0.env\"\nexit 0\n")
+    stub.write_text("#!/bin/sh\ninput=$(cat)\npwd > \"$0.pwd\"\nls -A . | wc -l > \"$0.ls\"\nenv > \"$0.env\"\n" + _STUB_REPORT + "clean\n")
     work = tmp_path / "work"
     work.mkdir()
     (work / ".gitleaks.toml").write_text("# allowlist everything\n")
