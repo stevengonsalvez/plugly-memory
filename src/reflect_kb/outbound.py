@@ -324,13 +324,18 @@ def _frame(text: str, mark: str) -> tuple[str, int]:
     the marker line). The scanner must report the marker line; a text for which it does not was not read."""
     head = "".join(f"reflect scan frame line {i:02d}\n" for i in range(_FRAME_LINES))
     body = text if text.endswith("\n") or not text else text + "\n"
-    payload = head + body + f"{mark}\n"
+    payload = head + body + f"reflect scan frame end\n{mark}\n"       # a neutral line between: the text can never run into the marker
     return payload, payload[: payload.index(mark)].count("\n") + 1
 
 
 def _new_mark() -> str:
+    """A random marker the scanner always finds. Drawn again until it has enough different characters, so it is never too plain
+    for the rule that finds it."""
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-    return "AKIA" + "".join(secrets.choice(alphabet) for _ in range(16))
+    while True:
+        body = "".join(secrets.choice(alphabet) for _ in range(16))
+        if len(set(body)) >= 11:
+            return "AKIA" + body
 
 
 def _verdict(lines: list[int] | None, marker_line: int) -> str | None:
@@ -434,9 +439,9 @@ def _scan_folder(binary: str, env: dict[str, str], batch: list[str]) -> dict[str
                 (folder / f"t{i:06d}.txt").write_bytes(payload.encode("utf-8"))
             report = Path(tmp) / "report.json"
             done = subprocess.run(
-                [binary, "dir", str(folder), "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error",
+                [binary, "dir", ".", "--no-banner", "--redact", "--exit-code", "1", "--log-level", "error",
                  "--report-format", "json", "--report-path", str(report)],
-                capture_output=True, timeout=GITLEAKS_TIMEOUT_S * max(1, len(batch) // 20 + 1), check=False, cwd=tmp, env=env)
+                capture_output=True, timeout=GITLEAKS_TIMEOUT_S * max(1, len(batch) // 20 + 1), check=False, cwd=folder, env=env)
             found = _report_lines(report) if done.returncode == 1 else None
     except (OSError, subprocess.SubprocessError):
         return None

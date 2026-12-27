@@ -189,8 +189,7 @@ def test_a_file_the_scanner_cannot_open_in_a_batch_is_not_called_clean(monkeypat
 
     def unreadable(cmd, *a, **k):
         if "dir" in cmd:
-            folder = Path(cmd[cmd.index("dir") + 1])
-            (folder / "t000001.txt").chmod(0)
+            (Path(k["cwd"]) / "t000001.txt").chmod(0)
         return real(cmd, *a, **k)
 
     monkeypatch.setattr(outbound.subprocess, "run", unreadable)
@@ -225,3 +224,31 @@ def test_a_report_without_the_proof_is_not_clean(monkeypatch):
     monkeypatch.setattr(outbound.subprocess, "run", empty_report)
     assert outbound.gitleaks_scan(note(1)) == "scan_error:gitleaks"
     assert outbound.gitleaks_scan_many([note(1), note(2)]) == {note(1): "scan_error:gitleaks", note(2): "scan_error:gitleaks"}
+
+
+def test_a_text_that_ends_like_an_assignment_is_not_held_for_it():
+    texts = [note(1) + "api_key:", note(2) + "the secret_token =", note(3) + "password", note(4)]
+    assert all(outbound.gitleaks_scan(t) is None for t in texts)
+    assert outbound.gitleaks_scan_many(texts) == {t: None for t in texts}
+
+
+def test_every_mark_has_enough_variety_and_is_found():
+    marks = [outbound._new_mark() for _ in range(3000)]
+    assert all(len(set(m[4:])) >= 11 for m in marks)
+    assert len(set(marks)) == 3000
+    texts = [f"x {m}\n" for m in marks[:60]]
+    assert all(v == "secret:gitleaks" for v in outbound.gitleaks_scan_many(texts).values())    # each one is found by itself
+
+
+def test_a_batch_in_a_folder_the_scanner_would_skip_by_name_is_still_one_run(tmp_path, monkeypatch):
+    odd = tmp_path / "node_modules" / "vendor"
+    odd.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(odd))
+    monkeypatch.setattr(outbound.tempfile, "tempdir", None)
+    runs = []
+    real = subprocess.run
+    monkeypatch.setattr(outbound.subprocess, "run", lambda cmd, *a, **k: (runs.append(cmd[1]), real(cmd, *a, **k))[1])
+    texts = [note(i) for i in range(20)] + [note(99, TWILIO)]
+    got = outbound.gitleaks_scan_many(texts)
+    assert got[texts[-1]] == "secret:gitleaks" and got[texts[0]] is None
+    assert runs == ["dir"], runs
