@@ -218,7 +218,7 @@ def test_a_rerun_does_not_empty_a_list_the_rekey_already_made(fleet, monkeypatch
     fleet.use("a")
     data = outbox_trust.load_trust()
     data["confirmed"] = {"SHA256:" + "A" * 43: "0123456789abcdef"}           # something the owner pinned meanwhile
-    outbox_trust._save_trust(data)
+    outbox_trust.save_trust(data)
     assert rekey(fleet, monkeypatch, "a", "--anyway").exit_code == 0
     assert outbox_trust.load_trust()["confirmed"] == data["confirmed"]
 

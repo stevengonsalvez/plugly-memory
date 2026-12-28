@@ -62,7 +62,7 @@ class TrustError(OutboxError):
 # ---------------------------------------------------------------------------
 
 
-def _folder() -> Path:
+def trust_folder() -> Path:
     return outbox.sync_dir() / outbox.SIGNING_DIR
 
 
@@ -110,7 +110,7 @@ def ensure_key(host: str) -> bool:
     """Make this machine's signing key (ed25519, no passphrase, 0600 in a 0700 folder) once. True when it was made now."""
     if not git_can_sign():
         raise OutboxError("signing needs git 2.34 or newer (it signs and checks commits with an ssh key)")
-    folder = outbox._private_dir(_folder())
+    folder = outbox._private_dir(trust_folder())
     key, pub = folder / "key", folder / "key.pub"
     made = not key.exists()
     if made and _ssh_keygen("-q", "-t", "ed25519", "-N", "", "-C", f"reflect-sync-{host}", "-f", str(key)).returncode:
@@ -129,12 +129,12 @@ def ensure_key(host: str) -> bool:
 
 def start_trust_list() -> None:
     """A new, empty trust list: nothing is trusted until the owner types a fingerprint, and no main was accepted yet."""
-    _save_trust({"confirmed": {}, "revoked": {}, "accepted": ""})
+    save_trust({"confirmed": {}, "revoked": {}, "accepted": ""})
 
 
 def public_key() -> str:
     try:
-        return " ".join((_folder() / "key.pub").read_text(encoding="utf-8").split()[:2])
+        return " ".join((trust_folder() / "key.pub").read_text(encoding="utf-8").split()[:2])
     except OSError as exc:
         raise OutboxError("this machine has no signing key: run reflect sync init") from exc
 
@@ -198,7 +198,7 @@ def load_trust() -> dict:
     return data
 
 
-def _save_trust(data: dict) -> None:
+def save_trust(data: dict) -> None:
     outbox._write_state(_trust_path(), json.dumps(data, sort_keys=True))
 
 
@@ -215,7 +215,7 @@ def advance_accepted(repo: Path, sha: str) -> None:
     data = load_trust()
     current = data["accepted"]
     if _SHA.fullmatch(sha) and not (current and current != sha and _exists(repo, current) and _is_ancestor(repo, sha, current)):
-        _save_trust({**data, "accepted": sha, "revoked": {**data["revoked"], **trust_state(repo).revoked}})   # keep what was followed
+        save_trust({**data, "accepted": sha, "revoked": {**data["revoked"], **trust_state(repo).revoked}})   # keep what was followed
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +225,7 @@ def advance_accepted(repo: Path, sha: str) -> None:
 
 def _verify_args() -> tuple[str, ...]:
     never = shutil.which("false") or "/bin/false"              # a pgp or x509 signature must never start gpg or gpgsm
-    return ("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={_folder() / 'allowed-signers'}",
+    return ("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={trust_folder() / 'allowed-signers'}",
             "-c", f"gpg.program={never}", "-c", f"gpg.openpgp.program={never}", "-c", f"gpg.x509.program={never}")
 
 
@@ -237,7 +237,7 @@ def _exists(repo: Path, ref: str) -> bool:
     return git(repo, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", check=False).returncode == 0
 
 
-def _signers(repo: Path, shas: list[str]) -> dict[str, str]:
+def commit_signers(repo: Path, shas: list[str]) -> dict[str, str]:
     """sha -> fingerprint of a VALID ssh signature (git checks it). Unsigned, altered, gpg or x509 commits are not in
     the result. A valid signature never changes, so it is remembered."""
     path = outbox.sync_dir() / "signatures.json"
@@ -298,7 +298,7 @@ def _embedded_keys(repo: Path, shas: list[str]) -> dict[str, str]:
 def _trailers(repo: Path, revs: list[str]) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str, str]]]:
     """(confirmations, revokes) as (signer fingerprint, id, fingerprint, commit) of every validly signed commit with the trailer."""
     shas = _rev_list(repo, revs, "-E", f"--grep=^({CONFIRM_KEY}|{REVOKE_KEY}): ")
-    signers = _signers(repo, shas)
+    signers = commit_signers(repo, shas)
     confirms: list[tuple[str, str, str, str]] = []
     revokes: list[tuple[str, str, str, str]] = []
     for sha in (s for s in shas if s in signers):
@@ -442,7 +442,7 @@ def _reclaim_covered(repo: Path, tip: str, state: TrustState, accepted: str | No
     for sha in _rev_list(repo, [tip], "-n", "20", f"--grep=^{RECLAIM_KEY}: "):
         found = reclaim_trailer(repo, sha)
         first = git(repo, "rev-parse", "-q", "--verify", f"{sha}^1", check=False).stdout.strip()
-        if (found and found[0] == first and _signers(repo, [sha]).get(sha) in state.ok     # it covers only its own first parent
+        if (found and found[0] == first and commit_signers(repo, [sha]).get(sha) in state.ok     # it covers only its own first parent
                 and _reclaim_restores_an_accepted_main(repo, sha, accepted)):
             out.append(found[0])
     return out
@@ -474,7 +474,7 @@ def _reclaim_base(repo: Path, tip: str, state: TrustState, accepted: str | None)
     """The newest reclaim commit in tip's history that a trusted machine signed and that puts back a main this machine
     accepts. Main moved on after it (a machine published on top), so this is where the new commits start."""
     for sha in _rev_list(repo, [tip], "-n", "20", f"--grep=^{RECLAIM_KEY}: "):
-        fp = _signers(repo, [sha]).get(sha)
+        fp = commit_signers(repo, [sha]).get(sha)
         if fp in state.ok and is_reclaim(repo, sha) and _reclaim_restores_an_accepted_main(repo, sha, accepted):
             return sha
     return None
@@ -487,7 +487,7 @@ def judge_tip(repo: Path, ref: str, *, _inner: bool = False) -> Tip:
     behind = accepted is not None and _exists(repo, accepted) and (tip == accepted or _is_ancestor(repo, tip, accepted))
     if behind:                                                # what we accepted, or a replay of older: nothing new to judge
         return Tip(True, tip, member=_own_key_in(repo, ref, state), nothing_new=True)
-    fp = _signers(repo, [tip]).get(tip)
+    fp = commit_signers(repo, [tip]).get(tip)
     host = state.ok.get(fp or "") or state.revoked.get(fp or "") or next((h for (h, f) in _seen_hosts(repo) if f == fp), None)
     if not _inner and fp in state.ok and is_reclaim(repo, tip) and _reclaim_restores_an_accepted_main(repo, tip, accepted):
         return Tip(True, tip, fp, host, member=_own_key_in(repo, ref, state), reclaimed=True)    # an accepted main, put back on top
@@ -510,7 +510,7 @@ def judge_tip(repo: Path, ref: str, *, _inner: bool = False) -> Tip:
 
 def own_commit_signed(repo: Path, sha: str) -> bool:
     """Is this commit signed by this machine's own key, checked the way every receiver checks it? Run before main is pushed."""
-    return _signers(repo, [sha]).get(sha) == own_fingerprint()
+    return commit_signers(repo, [sha]).get(sha) == own_fingerprint()
 
 
 def _own_key_in(repo: Path, ref: str, state: TrustState) -> bool:
@@ -523,7 +523,7 @@ def _own_key_in(repo: Path, ref: str, state: TrustState) -> bool:
         by_me = {fp for signer, _h, fp, _s in _trailers(repo, ["HEAD", ref])[1] if signer == me}
         return any((signer in state.ok and signer != me) or signer in by_me for signer in mine)
     candidates = _rev_list(repo, [ref], "-n", "50", f"--author=host-{outbox.host_id()}@reflect-sync.invalid", "--fixed-strings")
-    return any(sig == me for sig in _signers(repo, candidates).values())
+    return any(sig == me for sig in commit_signers(repo, candidates).values())
 
 
 # ---------------------------------------------------------------------------

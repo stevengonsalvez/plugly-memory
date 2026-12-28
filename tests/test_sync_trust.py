@@ -558,7 +558,7 @@ def test_a_confirmation_that_failed_halfway_is_finished_by_running_it_again(flee
     fleet.now("b")
     aid, _ = machine(fleet, "a")
     with monkeypatch.context() as patch:
-        patch.setattr(outbox_hosts, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        patch.setattr(outbox_hosts, "save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
         monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
         fleet.use("b")
         done = CliRunner().invoke(cli, ["sync", "trust", aid], input=machine(fleet, "a")[1] + "\n")
@@ -694,7 +694,7 @@ def test_a_revoke_that_failed_halfway_is_finished_by_running_it_again(fleet, mon
     fleet.now("b")
     bid, _ = machine(fleet, "b")
     with monkeypatch.context() as patch:
-        patch.setattr(outbox_hosts, "_save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        patch.setattr(outbox_hosts, "save_trust", lambda *a: (_ for _ in ()).throw(OSError("disk")))
         fleet.use("a")
         assert CliRunner().invoke(cli, ["sync", "revoke", bid]).exit_code != 0
     assert fleet.sync("a", "revoke", bid).exit_code == 0
