@@ -17,8 +17,8 @@ import yaml
 from reflect_kb import outbound, outbox
 from reflect_kb.outbox import OutboxError, git
 from reflect_kb.outbox_trust import (
-    CONFIRM_KEY, HOST_REFS, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, _folder, _is_ancestor,
-    PUSHED_REFS, _rev_list, _save_trust, _seen_hosts, _trust_path, _signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
+    CONFIRM_KEY, HOST_REFS, HOSTS_DIR, MAX_HOST_FILES, REVOKE_KEY, TrustError, TrustState, _exists, trust_folder, _is_ancestor,
+    PUSHED_REFS, _rev_list, save_trust, _seen_hosts, _trust_path, commit_signers, _trailers, _writers, accepted_main, ensure_key, load_trust, own_fingerprint, start_trust_list,
     parse_host_file, public_key, trust_state,
 )
 
@@ -76,7 +76,7 @@ def rekey(repo: Path, *, anyway: bool = False) -> tuple[str, str, str]:
     old_id, old_fp, new_id = state["old_id"], state["old_fp"], state["new_id"]
     outbox._REKEYING = True
     try:
-        folder = _folder()
+        folder = trust_folder()
         aside = folder / ("old-" + re.sub(r"[^A-Za-z0-9]", "_", old_fp[len("SHA256:"):])[:12])
         host_file = outbox.sync_dir() / "host-id"
         if (folder / "key").exists() and own_fingerprint() == old_fp:                     # each step checks first, so a rerun skips what is done
@@ -104,7 +104,7 @@ def rekey(repo: Path, *, anyway: bool = False) -> tuple[str, str, str]:
         if state.get("revoked"):                               # not trust: only a warning when a key it revoked comes back (see confirm_host)
             data = load_trust()
             data["advisory"] = {**data.get("advisory", {}), **state["revoked"]}
-            _save_trust(data)
+            save_trust(data)
         branch = f"{outbox.BRANCH_PREFIX}{new_id}"
         if not _exists(repo, f"refs/heads/{branch}"):
             rel = f"{HOSTS_DIR}/{new_id}.yaml"
@@ -233,7 +233,7 @@ def confirm_host(repo: Path, host: str, typed: str, *, again: bool = False) -> s
     if data.get("advisory") and not again:
         refs = [r for r in (f"{HOST_REFS}/{host}", "refs/sync/main", "refs/sync/quarantine/main") if _exists(repo, r)]
         if refs:
-            signers = _signers(repo, _rev_list(repo, [*refs, "^HEAD"]))
+            signers = commit_signers(repo, _rev_list(repo, [*refs, "^HEAD"]))
             if hit := sorted({data["advisory"][k] for k in signers.values() if k in data["advisory"]}):
                 raise AdvisoryError(hit)
     if (own_fingerprint(), host, fp) not in [t[:3] for t in _trailers(repo, ["HEAD"])[0]]:
@@ -249,7 +249,7 @@ def confirm_host(repo: Path, host: str, typed: str, *, again: bool = False) -> s
             _reset(repo)
             raise
     data["confirmed"][fp] = host
-    _save_trust(data)
+    save_trust(data)
     return fp
 
 
@@ -299,7 +299,7 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool
         tip_ref = held if _exists(repo, held) else "refs/sync/main"
         tip, accepted = git(repo, "rev-parse", f"{tip_ref}^{{commit}}").stdout.strip(), accepted_main()
         old_news = accepted is not None and _exists(repo, accepted) and (tip == accepted or _is_ancestor(repo, tip, accepted))
-        result.closed_main = not old_news and _signers(repo, [tip]).get(tip) in keys
+        result.closed_main = not old_news and commit_signers(repo, [tip]).get(tip) in keys
     try:
         _commit_revoke(repo, host, keys, me)
         if drop_notes:
@@ -312,7 +312,7 @@ def revoke_host(repo: Path, host: str, *, drop_notes: bool = False, anyway: bool
     for fp in keys:
         data["confirmed"].pop(fp, None)
         data["revoked"][fp] = host
-    _save_trust(data)
+    save_trust(data)
     return result
 
 
@@ -342,7 +342,7 @@ def _drop_added_by(repo: Path, keys: set[str], state: TrustState) -> tuple[int, 
     in_head = set(git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD").stdout.split("\0")) - {""}
     wanted = {p: s for p, s in adds.items() if p in in_head and not outbox_merge._unsafe_name(p)
               and (outbound.classify(p) in ("note", "sidecar") or outbox_merge._is_record(p))}
-    signers = _signers(repo, sorted(set(wanted.values()) | {last[p] for p in wanted if p in last}))
+    signers = commit_signers(repo, sorted(set(wanted.values()) | {last[p] for p in wanted if p in last}))
     mine = {p for p, s in wanted.items() if signers.get(s) in keys}
     kept: dict[str, int] = {}
     for p in sorted(mine):
