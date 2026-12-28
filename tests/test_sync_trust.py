@@ -214,7 +214,7 @@ def test_the_first_machine_publishes_main_and_can_publish_again(fleet):
     fleet.add("a", "Two")
     assert fleet.now("a").exit_code == 0
     assert hub_tip(fleet) != first
-    assert plain_git(fleet.hub, "merge-base", "--is-ancestor", first, "main", check=False) == ""
+    assert outbox_trust._is_ancestor(fleet.hub, first, "main")
     assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2
 
 
@@ -407,7 +407,7 @@ def test_an_older_signed_main_changes_nothing_here_and_main_catches_up(fleet):
     head = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
     assert fleet.now("b").exit_code == 0
     assert has_note(fleet, "b", "One") and has_note(fleet, "b", "Two")
-    assert plain_git(fleet.outbox_dir("b"), "merge-base", "--is-ancestor", head.strip(), "HEAD", check=False) == ""
+    assert outbox_trust._is_ancestor(fleet.outbox_dir("b"), head.strip(), "HEAD")
     assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2           # what main lost came back
     assert plain_git(fleet.outbox_dir("b"), "rev-parse", "refs/sync/main").strip() == accepted
 
