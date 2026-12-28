@@ -227,6 +227,9 @@ def confirm_host(repo: Path, host: str, typed: str, *, again: bool = False) -> s
     if fp in state.revoked:
         raise TrustError("that key was revoked and stays revoked everywhere: on that machine run reflect sync rekey, "
                          "then confirm the new key")
+    if any(h == host and k != fp for k, h in {**state.ok, **state.revoked}.items()):
+        raise TrustError("that machine id already has a trusted or revoked key, and a new key is a new machine: on that "
+                         "machine run reflect sync rekey, then confirm the new id")
     data = load_trust()
     if fp in data["confirmed"]:
         raise TrustError("that machine is already confirmed here")
