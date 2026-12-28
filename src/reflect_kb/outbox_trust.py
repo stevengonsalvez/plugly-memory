@@ -456,10 +456,12 @@ def _reclaim_base(repo: Path, tip: str, state: TrustState, accepted: str | None)
 def judge_tip(repo: Path, ref: str, *, _inner: bool = False) -> Tip:
     """May this machine merge ref (main)? See the module doc. member: may this machine also write main."""
     tip = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
-    state, accepted = trust_state(repo, [ref]), accepted_main()
+    accepted = accepted_main()
     behind = accepted is not None and _exists(repo, accepted) and (tip == accepted or _is_ancestor(repo, tip, accepted))
     if behind:                                                # what we accepted, or a replay of older: nothing new to judge
-        return Tip(True, tip, member=_own_key_in(repo, ref, state), nothing_new=True)
+        # sync works from the accepted main then, so membership is read there: a machine confirmed after the replayed tip is in
+        return Tip(True, tip, member=_own_key_in(repo, accepted, trust_state(repo, [accepted])), nothing_new=True)
+    state = trust_state(repo, [ref])
     fp = commit_signers(repo, [tip]).get(tip)
     host = state.ok.get(fp or "") or state.revoked.get(fp or "") or next((h for (h, f) in _seen_hosts(repo) if f == fp), None)
     if not _inner and fp in state.ok and is_reclaim(repo, tip) and _reclaim_restores_an_accepted_main(repo, tip, accepted):

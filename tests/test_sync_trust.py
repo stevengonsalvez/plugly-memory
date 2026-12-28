@@ -214,7 +214,7 @@ def test_the_first_machine_publishes_main_and_can_publish_again(fleet):
     fleet.add("a", "Two")
     assert fleet.now("a").exit_code == 0
     assert hub_tip(fleet) != first
-    assert plain_git(fleet.hub, "merge-base", "--is-ancestor", first, "main", check=False) == ""
+    assert outbox_trust._is_ancestor(fleet.hub, first, "main")
     assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2
 
 
@@ -376,6 +376,23 @@ def test_an_untrusted_tip_on_top_of_a_trusted_one_closes_main_until_the_owner_re
     assert has_note(fleet, "b", "After")
 
 
+def test_a_machine_confirmed_after_a_replayed_main_still_puts_main_back(fleet, monkeypatch):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.add("a", "One")
+    fleet.now("a")
+    join(fleet, monkeypatch, "b", "a")
+    old = hub_tip(fleet)                                                 # a main from before c was confirmed
+    join(fleet, monkeypatch, "c", "a")
+    fleet.add("c", "From c")
+    assert fleet.now("c").exit_code == 0
+    fleet.use("c")
+    accepted = outbox_trust.accepted_main()
+    plain_git(fleet.hub, "update-ref", "refs/heads/main", old)                     # a replay of an older, signed main
+    result = fleet.now("c")
+    assert result.exit_code == 0 and "not part of main" not in result.output
+    assert outbox_trust._is_ancestor(fleet.hub, accepted, hub_tip(fleet))          # c put main back
+
+
 def test_an_older_signed_main_changes_nothing_here_and_main_catches_up(fleet):
     make(fleet, "a", "b")
     fleet.add("a", "One")
@@ -390,7 +407,7 @@ def test_an_older_signed_main_changes_nothing_here_and_main_catches_up(fleet):
     head = plain_git(fleet.outbox_dir("b"), "rev-parse", "HEAD")
     assert fleet.now("b").exit_code == 0
     assert has_note(fleet, "b", "One") and has_note(fleet, "b", "Two")
-    assert plain_git(fleet.outbox_dir("b"), "merge-base", "--is-ancestor", head.strip(), "HEAD", check=False) == ""
+    assert outbox_trust._is_ancestor(fleet.outbox_dir("b"), head.strip(), "HEAD")
     assert len([f for f in fleet.hub_files() if f.endswith(".md")]) == 2           # what main lost came back
     assert plain_git(fleet.outbox_dir("b"), "rev-parse", "refs/sync/main").strip() == accepted
 
