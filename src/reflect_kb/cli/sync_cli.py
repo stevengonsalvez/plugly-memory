@@ -502,7 +502,8 @@ def sync_hosts(as_json: bool):
     """List the machines whose host files this machine has seen, and whether it trusts each key.
 
     States: this machine; trusted (confirmed here, or by a trusted machine); pending (new, not confirmed);
-    changed (another key of that id is trusted: the new one is not); revoked. Local only.
+    changed (another key of that id is trusted: the new one is not); two keys (that id was confirmed with two keys,
+    so neither counts: on that machine run reflect sync rekey, then trust its new id); revoked. Local only.
 
     Examples:
         reflect sync hosts
@@ -521,6 +522,8 @@ def sync_hosts(as_json: bool):
         return
     for row in rows:
         click.echo(f"{row['id']}  {row['state']:<12} {row['fingerprint']}" + (("  (retired; its key stays trusted until you revoke it)" if row["state"] == "trusted" else "  (retired)") if row["retired"] else ""))
+    if any(row["state"] == "two keys" for row in rows):
+        click.echo("an id marked 'two keys' counts for nothing: on that machine run reflect sync rekey, then trust its new id here")
     if not rows:
         click.echo("no host files yet")
 

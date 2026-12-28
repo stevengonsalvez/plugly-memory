@@ -28,6 +28,7 @@ import secrets
 import shutil
 import struct
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -346,11 +347,47 @@ class TrustState:
     ok: dict[str, str] = field(default_factory=dict)          # fingerprint -> id of every key trusted now
     revoked: dict[str, str] = field(default_factory=dict)
     revoked_at: dict[str, list[str]] = field(default_factory=dict)   # fingerprint -> the trusted commits that revoke it
+    conflicted: set[str] = field(default_factory=set)         # ids that confirmations gave two keys: neither counts
+
+
+def _settle(pinned: dict[str, str], me: str, mine: str, revoked: dict[str, str], closed_ids: set[str],
+            confirms: list[tuple[str, str, str, str]], host_keys: dict[str, set[str]]) -> tuple[dict[str, str], set[str], set[str]]:
+    """(fingerprint -> id of every key trusted, ids left out because confirmations gave them two keys, every key reached
+    before anything is left out) for one set of revoked keys. A revoke counts when its signer was reached: leaving an id
+    out takes trust away, never a revoke."""
+    base = {fp: host for fp, host in pinned.items() if fp not in revoked} | {me: mine}
+    closed = set(base.values()) | closed_ids                  # an id with a key of its own here, or a revoked key, takes no other
+    out_ids: set[str] = set()
+    out_keys: set[str] = set()
+    reached: set[str] | None = None
+    for _ in range(len(confirms) + 1):                        # each pass leaves out at least one more id or key, or ends
+        pairs: set[tuple[str, str]] = set()
+        signers = set(base)
+        grown = True
+        while grown:
+            grown = False
+            for signer, host, fp, _sha in confirms:
+                if ((fp, host) not in pairs and signer in signers and fp not in base and fp not in revoked and host not in closed
+                        and host not in out_ids and fp not in out_keys and fp in host_keys.get(host, ())):
+                    pairs.add((fp, host))
+                    signers.add(fp)
+                    grown = True
+        reached = signers if reached is None else reached
+        two_keys = {h for h, n in Counter(h for _fp, h in pairs).items() if n > 1}
+        two_ids = {fp for fp, n in Counter(fp for fp, _h in pairs).items() if n > 1}
+        if not two_keys and not two_ids:
+            return base | dict(pairs), out_ids, reached
+        out_ids |= two_keys
+        out_keys |= two_ids
+    raise TrustError("the trust list does not settle: nothing was trusted")
 
 
 def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: dict[str, str] | None = None) -> TrustState:
     """Trusted and revoked keys, from this machine's own list and from signed confirmations and revokes in the history of
-    HEAD and extra_revs. also_revoked asks "what if these were revoked too" (to name the machines that would drop)."""
+    HEAD and extra_revs. also_revoked asks "what if these were revoked too" (to name the machines that would drop).
+    One id has one key and one key has one id ("a new key is a new machine"): an id with a key pinned here or a revoked key
+    takes no other, and an id or a key that confirmations give two partners counts for nothing. Each step is a set
+    fixpoint, so the order of the confirmations never matters."""
     data = load_trust()
     pinned = data["confirmed"]
     state = TrustState(revoked={**data["revoked"], **(also_revoked or {})})
@@ -360,23 +397,22 @@ def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: d
     host_keys: dict[str, set[str]] = {}
     for host, fp in _seen_hosts(repo, tuple(revs)):
         host_keys.setdefault(host, set()).add(fp)
-    for _ in range(32):                                       # until nothing changes (a chain of trust settles quickly)
-        state.ok = {fp: host for fp, host in pinned.items() if fp not in state.revoked} | {me: mine}
-        grown = True
-        while grown:
-            grown = False
-            for signer, host, fp, _sha in confirms:
-                if (signer in state.ok and fp not in state.ok and fp not in state.revoked and host != mine
-                        and fp in host_keys.get(host, ())):
-                    state.ok[fp] = host
-                    grown = True
-        more = {fp: host for signer, host, fp, _sha in revokes if signer in state.ok and fp != me and fp not in state.revoked}
-        if not more:
+    closed_ids = set(state.revoked.values())
+    reached: set[str] = set()
+    for _ in range(2 * len(revokes) + 2):                     # each round adds a revoked key or a closed id, or ends
+        state.ok, state.conflicted, reached = _settle(pinned, me, mine, state.revoked, closed_ids, confirms, host_keys)
+        counted = [(host, fp) for signer, host, fp, _sha in revokes if signer in reached and fp != me]
+        more = {fp: host for host, fp in counted if fp not in state.revoked}
+        named = {host for host, _fp in counted} - closed_ids  # every id a counted revoke names, not only the one kept per key
+        if not more and not named:
             break
         state.revoked.update(more)
+        closed_ids |= named
+    else:
+        raise TrustError("the trust list does not settle: nothing was trusted")
     state.revoked_at = {}
     for signer, _host, fp, sha in revokes:
-        if signer in state.ok and fp in state.revoked:
+        if signer in reached and fp in state.revoked:
             state.revoked_at.setdefault(fp, []).append(sha)
     return state
 

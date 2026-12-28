@@ -9,6 +9,7 @@ import contextlib
 import json
 import re
 import secrets
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -176,15 +177,18 @@ def host_reason(repo: Path, status: str, mode: str, path: str) -> str | None:
 
 def host_rows(repo: Path) -> list[dict]:
     """Every host file this machine has seen, with its state: "this machine", "trusted", "pending" (new), "changed"
-    (another key of this id is trusted) or "revoked"."""
+    (another key of this id is trusted), "two keys" (the id has two keys, so neither counts) or "revoked"."""
     state = trust_state(repo, ["refs/sync/main"])
     own, me = outbox.host_id(), own_fingerprint()
+    two = state.conflicted | {h for h, n in Counter(state.ok.values()).items() if n > 1}   # a list pinned before the rule too
     rows = []
     for (host, fp), (info, _text) in sorted(_seen_hosts(repo, ("HEAD", "refs/sync/main") if _exists(repo, "refs/sync/main") else ("HEAD",)).items()):
         if host == own:
             status = "this machine" if fp == me else "changed"
         elif fp in state.revoked:
             status = "revoked"
+        elif host in two:
+            status = "two keys"
         elif fp in state.ok:
             status = "trusted"
         else:
@@ -227,6 +231,9 @@ def confirm_host(repo: Path, host: str, typed: str, *, again: bool = False) -> s
     if fp in state.revoked:
         raise TrustError("that key was revoked and stays revoked everywhere: on that machine run reflect sync rekey, "
                          "then confirm the new key")
+    if any(h == host and k != fp for k, h in {**state.ok, **state.revoked}.items()):
+        raise TrustError("that machine id already has a trusted or revoked key, and a new key is a new machine: on that "
+                         "machine run reflect sync rekey, then confirm the new id")
     data = load_trust()
     if fp in data["confirmed"]:
         raise TrustError("that machine is already confirmed here")

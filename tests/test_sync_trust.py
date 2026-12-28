@@ -305,6 +305,159 @@ def test_a_confirmation_without_a_host_file_naming_the_key_counts_for_nothing(fl
     assert cfp not in outbox_trust.trust_state(fleet.outbox_dir("b"), ["refs/sync/main"]).ok
 
 
+def other_key_for(fleet: Fleet, host: str) -> tuple[str, str]:
+    """(host file text, fingerprint) of a second key made up for machine id host."""
+    key = fleet.tmp / f"other-key-{host}"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(key)], check=True, capture_output=True)
+    public = " ".join(key.with_suffix(".pub").read_text().split()[:2])
+    return yaml.safe_dump({"id": host, "key": public}, sort_keys=True), outbox_trust.fingerprint(public) or ""
+
+
+def confirm_in(fleet: Fleet, name: str, host: str, text: str, fp: str, *, trailer: bool = True) -> str:
+    """Machine name commits host's host file with text, with a signed confirmation of fp unless trailer is False."""
+    fleet.use(name)
+    repo = fleet.outbox_dir(name)
+    (repo / outbox_trust.HOSTS_DIR).mkdir(exist_ok=True)
+    (repo / outbox_trust.HOSTS_DIR / f"{host}.yaml").write_text(text)
+    outbox._run_git(repo, ("add", "--", f"{outbox_trust.HOSTS_DIR}/{host}.yaml"))
+    message = ("-m", "sync: confirm a machine", "-m", f"Sync-Confirm: {host} {fp}") if trailer else ("-m", "host file")
+    outbox._run_git(repo, ("commit", "-q", "--allow-empty", *message))
+    return plain_git(repo, "rev-parse", "HEAD").strip()
+
+
+def two_keys_for_c(fleet: Fleet, *, second_first: bool = False) -> tuple[str, str, str]:
+    """b confirms c's real key and a second, made-up key for c's id, in either order; afterwards b's HEAD holds the file
+    of the key confirmed first and refs/sync/hosts/<c> the other, so b has seen both. (c id, real fp, other fp)"""
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.trust_everyone(["a", "b"])
+    cid, cfp = machine(fleet, "c")
+    real = (fleet.outbox_dir("c") / outbox_trust.HOSTS_DIR / f"{cid}.yaml").read_text()
+    other, ofp = other_key_for(fleet, cid)
+    first, second = ((other, ofp), (real, cfp)) if second_first else ((real, cfp), (other, ofp))
+    confirm_in(fleet, "b", cid, *first)
+    side = confirm_in(fleet, "b", cid, *second)
+    plain_git(fleet.outbox_dir("b"), "update-ref", f"{outbox_trust.HOST_REFS}/{cid}", side)
+    confirm_in(fleet, "b", cid, first[0], first[1], trailer=False)
+    return cid, cfp, ofp
+
+
+@pytest.mark.parametrize("second_first", [False, True])
+def test_an_id_confirmed_with_two_keys_trusts_neither_whichever_came_first(fleet, second_first):
+    cid, cfp, ofp = two_keys_for_c(fleet, second_first=second_first)
+    fleet.use("b")
+    state = outbox_trust.trust_state(fleet.outbox_dir("b"))
+    assert cfp not in state.ok and ofp not in state.ok
+    assert state.conflicted == {cid}
+
+
+def test_a_second_key_for_an_id_pinned_here_counts_for_nothing(fleet):
+    cid, cfp, ofp = two_keys_for_c(fleet, second_first=True)
+    fleet.use("b")
+    data = outbox_trust.load_trust()
+    data["confirmed"][cfp] = cid                                         # the owner typed c's real key here
+    outbox_trust.save_trust(data)
+    state = outbox_trust.trust_state(fleet.outbox_dir("b"))
+    assert state.ok.get(cfp) == cid and ofp not in state.ok and not state.conflicted
+
+
+def test_a_revoke_of_one_of_two_keys_never_gives_the_id_to_the_other(fleet):
+    cid, cfp, ofp = two_keys_for_c(fleet)
+    fleet.use("b")
+    outbox._run_git(fleet.outbox_dir("b"), ("commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m",
+                                            f"Sync-Revoke: {cid} {cfp}"))
+    state = outbox_trust.trust_state(fleet.outbox_dir("b"))
+    assert ofp not in state.ok and cfp in state.revoked
+
+
+@pytest.mark.parametrize("x_first", [False, True])
+def test_a_key_confirmed_for_two_ids_counts_for_neither(fleet, x_first):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.trust_everyone(["a", "b"])
+    cid, cfp = machine(fleet, "c")
+    real = (fleet.outbox_dir("c") / outbox_trust.HOSTS_DIR / f"{cid}.yaml").read_text()
+    xid = ("1" if cid[0] == "0" else "0") + cid[1:]                    # another id, same key
+    as_x = real.replace(cid, xid)
+    order = [(xid, as_x), (cid, real)] if x_first else [(cid, real), (xid, as_x)]
+    for host, text in order:
+        confirm_in(fleet, "b", host, text, cfp)
+    fleet.use("b")
+    state = outbox_trust.trust_state(fleet.outbox_dir("b"))
+    assert cfp not in state.ok
+
+
+@pytest.mark.parametrize("extra", ["second_key", "second_id"])
+def test_revokes_are_read_before_ids_are_left_out(fleet, monkeypatch, extra):
+    make(fleet, "a", "c", "d", "r", trusted=False)
+    fleet.add("a", "One")
+    fleet.now("a")
+    for n in "crd":
+        join(fleet, monkeypatch, n, "a")
+    assert fleet.now("d").exit_code == 0 and fleet.now("c").exit_code == 0
+    cid, cfp = machine(fleet, "c")
+    rid, rfp = machine(fleet, "r")
+    assert fleet.sync("c", "revoke", rid).exit_code == 0
+    assert fleet.now("c").exit_code == 0
+    fleet.use("r")
+    repo = fleet.outbox_dir("r")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "main")
+    plain_git(repo, "checkout", "-q", "-B", "next", "FETCH_HEAD")
+    hosts_dir = repo / outbox_trust.HOSTS_DIR
+    if extra == "second_key":
+        text, fp = other_key_for(fleet, cid)
+        (hosts_dir / f"{cid}.yaml").write_text(text)
+        trailer = f"Sync-Confirm: {cid} {fp}"
+    else:
+        xid = ("1" if cid[0] == "0" else "0") + cid[1:]
+        (hosts_dir / f"{xid}.yaml").write_text((hosts_dir / f"{cid}.yaml").read_text().replace(cid, xid))
+        trailer = f"Sync-Confirm: {xid} {cfp}"
+    note = next(p for p in fleet.tracked("r") if p.endswith(".md"))
+    (repo / note).write_text((repo / note).read_text() + "\nMARK-R\n")
+    plain_git(repo, "add", "-A")
+    outbox._run_git(repo, ("commit", "-q", "-m", "more", "-m", trailer))
+    plain_git(repo, "push", "-q", str(fleet.hub), "HEAD:refs/heads/main")
+    fleet.now("d")
+    fleet.use("d")
+    assert rfp not in outbox_trust.trust_state(fleet.outbox_dir("d"), ["refs/sync/quarantine/main"]).ok
+    assert not any("MARK-R" in (fleet.outbox_dir("d") / p).read_text() for p in fleet.tracked("d") if p.endswith(".md"))
+
+
+def test_every_id_a_counted_revoke_names_is_closed(fleet):
+    cid, cfp, ofp = two_keys_for_c(fleet)
+    fleet.use("b")
+    repo = fleet.outbox_dir("b")
+    xid = ("1" if cid[0] == "0" else "0") + cid[1:]
+    for host in (cid, xid):                                  # one key revoked under two ids
+        outbox._run_git(repo, ("commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m", f"Sync-Revoke: {host} {ofp}"))
+    state = outbox_trust.trust_state(repo)
+    assert cfp not in state.ok and ofp in state.revoked
+    plain_git(repo, "reset", "-q", "--hard", "HEAD~2")
+    for host in (xid, cid):                                  # the other order
+        outbox._run_git(repo, ("commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m", f"Sync-Revoke: {host} {ofp}"))
+    assert cfp not in outbox_trust.trust_state(repo).ok
+
+
+def test_sync_hosts_names_an_id_with_two_keys_and_the_way_out(fleet):
+    cid, _cfp, _ofp = two_keys_for_c(fleet)
+    out = fleet.sync("b", "hosts").output
+    assert any(line.startswith(cid) and "two keys" in line for line in out.splitlines())
+    assert "sync rekey" in out
+
+
+def test_the_owner_cannot_give_a_trusted_id_a_second_key(fleet):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.trust_everyone(["a", "b"])
+    cid, cfp = machine(fleet, "c")
+    confirm_in(fleet, "b", cid, (fleet.outbox_dir("c") / outbox_trust.HOSTS_DIR / f"{cid}.yaml").read_text(), cfp)
+    other, ofp = other_key_for(fleet, cid)
+    side = confirm_in(fleet, "b", cid, other, ofp, trailer=False)
+    plain_git(fleet.outbox_dir("b"), "update-ref", f"{outbox_trust.HOST_REFS}/{cid}", side)
+    plain_git(fleet.outbox_dir("b"), "reset", "-q", "--hard", "HEAD~1")
+    fleet.use("b")
+    with pytest.raises(outbox_trust.TrustError, match="already has a trusted or revoked key"):
+        outbox_hosts.confirm_host(fleet.outbox_dir("b"), cid, ofp)
+    assert ofp not in outbox_trust.load_trust()["confirmed"]
+
+
 def push_unsigned_merge(fleet, tree_of):
     """c pushes one merge commit nobody signed: parents main and another commit, the tree it is given."""
     repo = fleet.outbox_dir("c")
