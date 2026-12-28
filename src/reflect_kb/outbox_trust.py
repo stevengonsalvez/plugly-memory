@@ -257,25 +257,33 @@ def _signers(repo: Path, shas: list[str]) -> dict[str, str]:
     return found
 
 
+_SIGNATURE_HEADERS = ("gpgsig", "gpgsig-sha256")    # in order of preference: a commit can carry both
+
+
 def _embedded_keys(repo: Path, shas: list[str]) -> dict[str, str]:
     """sha -> fingerprint of the key a commit's ssh signature NAMES, read from the signature text with one git process
-    and not verified. For a range that a verified tip vouches for, and for labels."""
+    and not verified. For a range that a verified tip vouches for, and for labels. The signature is read from the
+    gpgsig header, or from gpgsig-sha256 when a commit has only that one."""
     keys: dict[str, str] = {}
     blobs = outbox.cat_blobs(repo, shas)
     if any(s not in blobs for s in shas):
         raise OutboxError("a commit to check could not be read: nothing was checked")
     for sha, body in blobs.items():
         head = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").split("\n")
-        armor, inside = [], False
+        armors: dict[str, list[str]] = {}
+        inside: str | None = None
         for line in head:
-            if line.startswith("gpgsig "):
-                inside, line = True, line[len("gpgsig "):]
+            name = next((h for h in _SIGNATURE_HEADERS if line.startswith(h + " ")), None)
+            if name is not None:
+                inside, line = name, line[len(name) + 1:]
+                armors[name] = []
             elif inside and line.startswith(" "):
                 line = line[1:]
             else:
-                inside = False
+                inside = None
             if inside:
-                armor.append(line)
+                armors[inside].append(line)
+        armor = next((armors[h] for h in _SIGNATURE_HEADERS if h in armors), [])
         try:
             blob = base64.b64decode("".join(x for x in armor if x and not x.startswith("-----")), validate=True)
             if blob.startswith(b"SSHSIG"):

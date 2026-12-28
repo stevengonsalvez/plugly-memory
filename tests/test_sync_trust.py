@@ -676,6 +676,25 @@ def test_a_pgp_signature_never_starts_gpg_and_is_not_trusted(fleet):
     assert not marker.exists()
 
 
+def test_the_key_a_commit_names_is_read_from_a_sha256_signature_header_too(fleet):
+    make(fleet, "a")
+    fleet.add("a", "From a")
+    fleet.now("a")
+    _aid, afp = machine(fleet, "a")
+    tip = hub_tip(fleet)
+    raw = plain_git(fleet.hub, "cat-file", "-p", tip)
+    start, end = raw.index("gpgsig "), raw.index("-----END SSH SIGNATURE-----") + len("-----END SSH SIGNATURE-----")
+
+    def commit(text: str) -> str:
+        return subprocess.run([shutil.which("git"), "-C", str(fleet.hub), "hash-object", "-t", "commit", "-w", "--stdin"],
+                              input=text, capture_output=True, text=True, check=True).stdout.strip()
+
+    only_sha256 = commit(raw[:start] + "gpgsig-sha256" + raw[start + len("gpgsig"):])
+    other = "\ngpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQ==\n -----END SSH SIGNATURE-----"
+    both = commit(raw[:end] + other + raw[end:])           # gpgsig comes first and wins
+    assert outbox_trust._embedded_keys(fleet.hub, [tip, only_sha256, both]) == {tip: afp, only_sha256: afp, both: afp}
+
+
 def test_a_missing_or_damaged_trust_list_stops_the_sync_and_never_trusts_again(fleet):
     make(fleet, "a", "b")
     fleet.add("a", "From a")
