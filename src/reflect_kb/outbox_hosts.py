@@ -180,7 +180,7 @@ def host_rows(repo: Path) -> list[dict]:
     (another key of this id is trusted), "two keys" (the id has two keys, so neither counts) or "revoked"."""
     state = trust_state(repo, ["refs/sync/main"])
     own, me = outbox.host_id(), own_fingerprint()
-    two = state.conflicted | {h for h, n in Counter(state.ok.values()).items() if n > 1}   # a list pinned before the rule too
+    two = state.two_keys_shown | {h for h, n in Counter(state.ok.values()).items() if n > 1}   # a list pinned before the rule too
     rows = []
     for (host, fp), (info, _text) in sorted(_seen_hosts(repo, ("HEAD", "refs/sync/main") if _exists(repo, "refs/sync/main") else ("HEAD",)).items()):
         if host == own:

@@ -348,6 +348,7 @@ class TrustState:
     revoked: dict[str, str] = field(default_factory=dict)
     revoked_at: dict[str, list[str]] = field(default_factory=dict)   # fingerprint -> the trusted commits that revoke it
     conflicted: set[str] = field(default_factory=set)         # ids that confirmations gave two keys: neither counts
+    two_keys_shown: set[str] = field(default_factory=set)     # for display only: ids not trusted because of a second key or id
 
 
 def _settle(pinned: dict[str, str], me: str, mine: str, revoked: dict[str, str], closed_ids: set[str],
@@ -414,7 +415,26 @@ def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: d
     for signer, _host, fp, sha in revokes:
         if signer in reached and fp in state.revoked:
             state.revoked_at.setdefault(fp, []).append(sha)
+    state.two_keys_shown = _two_keys_shown(state, pinned, me, reached, confirms, revokes, host_keys)
     return state
+
+
+def _two_keys_shown(state: TrustState, pinned: dict[str, str], me: str, reached: set[str],
+                    confirms: list[tuple[str, str, str, str]], revokes: list[tuple[str, str, str, str]],
+                    host_keys: dict[str, set[str]]) -> set[str]:
+    """Ids to show as "two keys" (display only, trust is decided above): ids that confirmations gave two keys, ids that
+    share one key, and ids a revoke named with a key other than their own, when none of their keys is trusted."""
+    ids_of: dict[str, set[str]] = {}
+    for fp, host in pinned.items():
+        ids_of.setdefault(fp, set()).add(host)
+    for signer, host, fp, _sha in confirms:
+        if signer in reached and fp in host_keys.get(host, ()):
+            ids_of.setdefault(fp, set()).add(host)
+    shown = set(state.conflicted)
+    shown |= {h for fp, hosts in ids_of.items() if len(hosts) > 1 and fp not in state.revoked for h in hosts}
+    shown |= {host for signer, host, fp, _sha in revokes
+              if signer in reached and fp != me and any(k != fp and k not in state.revoked for k in host_keys.get(host, ()))}
+    return {h for h in shown if not any(state.ok.get(k) == h for k in host_keys.get(h, ()))}
 
 
 @dataclass

@@ -443,6 +443,55 @@ def test_sync_hosts_names_an_id_with_two_keys_and_the_way_out(fleet):
     assert "sync rekey" in out
 
 
+def host_list(fleet: Fleet, name: str) -> list[dict]:
+    out = fleet.sync(name, "hosts", "--json").output
+    return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["hosts"]
+
+
+def two_keys_rows(fleet: Fleet, name: str) -> set[str]:
+    return {r["id"] for r in host_list(fleet, name) if r["state"] == "two keys"}
+
+
+def test_sync_hosts_shows_two_ids_that_share_a_key_and_trust_is_unchanged(fleet):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.trust_everyone(["a", "b"])
+    cid, cfp = machine(fleet, "c")
+    real = (fleet.outbox_dir("c") / outbox_trust.HOSTS_DIR / f"{cid}.yaml").read_text()
+    xid = ("1" if cid[0] == "0" else "0") + cid[1:]
+    confirm_in(fleet, "b", cid, real, cfp)
+    confirm_in(fleet, "b", xid, real.replace(cid, xid), cfp)
+    fleet.use("b")
+    state = outbox_trust.trust_state(fleet.outbox_dir("b"))
+    assert cfp not in state.ok and not state.conflicted
+    assert two_keys_rows(fleet, "b") == {cid, xid}
+    out = fleet.sync("b", "hosts").output
+    assert "revoke the old id" in out and "both stay trusted" in out
+
+
+def test_sync_hosts_shows_an_id_a_revoke_named_with_another_key(fleet):
+    make(fleet, "a", "b", "c", trusted=False)
+    fleet.trust_everyone(["a", "b"])
+    cid, cfp = machine(fleet, "c")
+    confirm_in(fleet, "b", cid, (fleet.outbox_dir("c") / outbox_trust.HOSTS_DIR / f"{cid}.yaml").read_text(), cfp)
+    _text, ofp = other_key_for(fleet, cid)
+    fleet.use("b")
+    outbox._run_git(fleet.outbox_dir("b"), ("commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m",
+                                            f"Sync-Revoke: {cid} {ofp}"))
+    assert cfp not in outbox_trust.trust_state(fleet.outbox_dir("b")).ok
+    assert two_keys_rows(fleet, "b") == {cid}
+
+
+def test_a_pinned_id_is_not_shown_as_two_keys(fleet):
+    cid, cfp, _ofp = two_keys_for_c(fleet)
+    fleet.use("b")
+    data = outbox_trust.load_trust()
+    data["confirmed"][cfp] = cid
+    outbox_trust.save_trust(data)
+    rows = [r for r in host_list(fleet, "b") if r["id"] == cid]
+    assert {r["fingerprint"]: r["state"] for r in rows}[cfp] == "trusted"
+    assert not any(r["state"] == "two keys" for r in rows)
+
+
 def test_the_owner_cannot_give_a_trusted_id_a_second_key(fleet):
     make(fleet, "a", "b", "c", trusted=False)
     fleet.trust_everyone(["a", "b"])
