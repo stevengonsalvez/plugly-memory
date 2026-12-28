@@ -350,13 +350,16 @@ class TrustState:
     conflicted: set[str] = field(default_factory=set)         # ids that confirmations gave two keys: neither counts
 
 
-def _settle(pinned: dict[str, str], me: str, mine: str, revoked: dict[str, str],
-            confirms: list[tuple[str, str, str, str]], host_keys: dict[str, set[str]]) -> tuple[dict[str, str], set[str]]:
-    """(fingerprint -> id of every key trusted, ids left out because confirmations gave them two keys) for one set of revoked keys."""
+def _settle(pinned: dict[str, str], me: str, mine: str, revoked: dict[str, str], closed_ids: set[str],
+            confirms: list[tuple[str, str, str, str]], host_keys: dict[str, set[str]]) -> tuple[dict[str, str], set[str], set[str]]:
+    """(fingerprint -> id of every key trusted, ids left out because confirmations gave them two keys, every key reached
+    before anything is left out) for one set of revoked keys. A revoke counts when its signer was reached: leaving an id
+    out takes trust away, never a revoke."""
     base = {fp: host for fp, host in pinned.items() if fp not in revoked} | {me: mine}
-    closed = set(base.values()) | set(revoked.values())       # an id with a key of its own here, or a revoked key, takes no other
+    closed = set(base.values()) | closed_ids                  # an id with a key of its own here, or a revoked key, takes no other
     out_ids: set[str] = set()
     out_keys: set[str] = set()
+    reached: set[str] | None = None
     for _ in range(len(confirms) + 1):                        # each pass leaves out at least one more id or key, or ends
         pairs: set[tuple[str, str]] = set()
         signers = set(base)
@@ -369,10 +372,11 @@ def _settle(pinned: dict[str, str], me: str, mine: str, revoked: dict[str, str],
                     pairs.add((fp, host))
                     signers.add(fp)
                     grown = True
+        reached = signers if reached is None else reached
         two_keys = {h for h, n in Counter(h for _fp, h in pairs).items() if n > 1}
         two_ids = {fp for fp, n in Counter(fp for fp, _h in pairs).items() if n > 1}
         if not two_keys and not two_ids:
-            return base | dict(pairs), out_ids
+            return base | dict(pairs), out_ids, reached
         out_ids |= two_keys
         out_keys |= two_ids
     raise TrustError("the trust list does not settle: nothing was trusted")
@@ -393,17 +397,22 @@ def trust_state(repo: Path, extra_revs: list[str] | None = None, also_revoked: d
     host_keys: dict[str, set[str]] = {}
     for host, fp in _seen_hosts(repo, tuple(revs)):
         host_keys.setdefault(host, set()).add(fp)
-    for _ in range(len(revokes) + 2):                         # each round revokes at least one more key, or ends
-        state.ok, state.conflicted = _settle(pinned, me, mine, state.revoked, confirms, host_keys)
-        more = {fp: host for signer, host, fp, _sha in revokes if signer in state.ok and fp != me and fp not in state.revoked}
-        if not more:
+    closed_ids = set(state.revoked.values())
+    reached: set[str] = set()
+    for _ in range(2 * len(revokes) + 2):                     # each round adds a revoked key or a closed id, or ends
+        state.ok, state.conflicted, reached = _settle(pinned, me, mine, state.revoked, closed_ids, confirms, host_keys)
+        counted = [(host, fp) for signer, host, fp, _sha in revokes if signer in reached and fp != me]
+        more = {fp: host for host, fp in counted if fp not in state.revoked}
+        named = {host for host, _fp in counted} - closed_ids  # every id a counted revoke names, not only the one kept per key
+        if not more and not named:
             break
         state.revoked.update(more)
+        closed_ids |= named
     else:
         raise TrustError("the trust list does not settle: nothing was trusted")
     state.revoked_at = {}
     for signer, _host, fp, sha in revokes:
-        if signer in state.ok and fp in state.revoked:
+        if signer in reached and fp in state.revoked:
             state.revoked_at.setdefault(fp, []).append(sha)
     return state
 

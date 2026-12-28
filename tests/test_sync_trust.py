@@ -355,7 +355,7 @@ def test_a_second_key_for_an_id_pinned_here_counts_for_nothing(fleet):
     fleet.use("b")
     data = outbox_trust.load_trust()
     data["confirmed"][cfp] = cid                                         # the owner typed c's real key here
-    outbox_trust._save_trust(data)
+    outbox_trust.save_trust(data)
     state = outbox_trust.trust_state(fleet.outbox_dir("b"))
     assert state.ok.get(cfp) == cid and ofp not in state.ok and not state.conflicted
 
@@ -383,6 +383,64 @@ def test_a_key_confirmed_for_two_ids_counts_for_neither(fleet, x_first):
     fleet.use("b")
     state = outbox_trust.trust_state(fleet.outbox_dir("b"))
     assert cfp not in state.ok
+
+
+@pytest.mark.parametrize("extra", ["second_key", "second_id"])
+def test_revokes_are_read_before_ids_are_left_out(fleet, monkeypatch, extra):
+    make(fleet, "a", "c", "d", "r", trusted=False)
+    fleet.add("a", "One")
+    fleet.now("a")
+    for n in "crd":
+        join(fleet, monkeypatch, n, "a")
+    assert fleet.now("d").exit_code == 0 and fleet.now("c").exit_code == 0
+    cid, cfp = machine(fleet, "c")
+    rid, rfp = machine(fleet, "r")
+    assert fleet.sync("c", "revoke", rid).exit_code == 0
+    assert fleet.now("c").exit_code == 0
+    fleet.use("r")
+    repo = fleet.outbox_dir("r")
+    plain_git(repo, "fetch", "-q", str(fleet.hub), "main")
+    plain_git(repo, "checkout", "-q", "-B", "next", "FETCH_HEAD")
+    hosts_dir = repo / outbox_trust.HOSTS_DIR
+    if extra == "second_key":
+        text, fp = other_key_for(fleet, cid)
+        (hosts_dir / f"{cid}.yaml").write_text(text)
+        trailer = f"Sync-Confirm: {cid} {fp}"
+    else:
+        xid = ("1" if cid[0] == "0" else "0") + cid[1:]
+        (hosts_dir / f"{xid}.yaml").write_text((hosts_dir / f"{cid}.yaml").read_text().replace(cid, xid))
+        trailer = f"Sync-Confirm: {xid} {cfp}"
+    note = next(p for p in fleet.tracked("r") if p.endswith(".md"))
+    (repo / note).write_text((repo / note).read_text() + "\nMARK-R\n")
+    plain_git(repo, "add", "-A")
+    outbox._run_git(repo, ("commit", "-q", "-m", "more", "-m", trailer))
+    plain_git(repo, "push", "-q", str(fleet.hub), "HEAD:refs/heads/main")
+    fleet.now("d")
+    fleet.use("d")
+    assert rfp not in outbox_trust.trust_state(fleet.outbox_dir("d"), ["refs/sync/quarantine/main"]).ok
+    assert not any("MARK-R" in (fleet.outbox_dir("d") / p).read_text() for p in fleet.tracked("d") if p.endswith(".md"))
+
+
+def test_every_id_a_counted_revoke_names_is_closed(fleet):
+    cid, cfp, ofp = two_keys_for_c(fleet)
+    fleet.use("b")
+    repo = fleet.outbox_dir("b")
+    xid = ("1" if cid[0] == "0" else "0") + cid[1:]
+    for host in (cid, xid):                                  # one key revoked under two ids
+        outbox._run_git(repo, ("commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m", f"Sync-Revoke: {host} {ofp}"))
+    state = outbox_trust.trust_state(repo)
+    assert cfp not in state.ok and ofp in state.revoked
+    plain_git(repo, "reset", "-q", "--hard", "HEAD~2")
+    for host in (xid, cid):                                  # the other order
+        outbox._run_git(repo, ("commit", "-q", "--allow-empty", "-m", "sync: revoke a machine", "-m", f"Sync-Revoke: {host} {ofp}"))
+    assert cfp not in outbox_trust.trust_state(repo).ok
+
+
+def test_sync_hosts_names_an_id_with_two_keys_and_the_way_out(fleet):
+    cid, _cfp, _ofp = two_keys_for_c(fleet)
+    out = fleet.sync("b", "hosts").output
+    assert any(line.startswith(cid) and "two keys" in line for line in out.splitlines())
+    assert "sync rekey" in out
 
 
 def test_the_owner_cannot_give_a_trusted_id_a_second_key(fleet):

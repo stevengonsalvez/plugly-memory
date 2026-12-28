@@ -9,6 +9,7 @@ import contextlib
 import json
 import re
 import secrets
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -176,15 +177,18 @@ def host_reason(repo: Path, status: str, mode: str, path: str) -> str | None:
 
 def host_rows(repo: Path) -> list[dict]:
     """Every host file this machine has seen, with its state: "this machine", "trusted", "pending" (new), "changed"
-    (another key of this id is trusted) or "revoked"."""
+    (another key of this id is trusted), "two keys" (the id has two keys, so neither counts) or "revoked"."""
     state = trust_state(repo, ["refs/sync/main"])
     own, me = outbox.host_id(), own_fingerprint()
+    two = state.conflicted | {h for h, n in Counter(state.ok.values()).items() if n > 1}   # a list pinned before the rule too
     rows = []
     for (host, fp), (info, _text) in sorted(_seen_hosts(repo, ("HEAD", "refs/sync/main") if _exists(repo, "refs/sync/main") else ("HEAD",)).items()):
         if host == own:
             status = "this machine" if fp == me else "changed"
         elif fp in state.revoked:
             status = "revoked"
+        elif host in two:
+            status = "two keys"
         elif fp in state.ok:
             status = "trusted"
         else:
