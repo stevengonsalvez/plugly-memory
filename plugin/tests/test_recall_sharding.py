@@ -37,6 +37,8 @@ sys.path.insert(0, str(SCRIPTS))
 
 import recall as recall_mod  # noqa: E402
 
+_REAL_SHARD_IS_POPULATED = recall_mod._shard_is_populated
+
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch, tmp_path):
@@ -54,6 +56,12 @@ def _isolate(monkeypatch, tmp_path):
     # intends. Branch-aware scoping is covered in test_recall_branch_aware.py.
     monkeypatch.setattr(recall_mod, "_CURRENT_BRANCH_CACHE", None, raising=False)
     monkeypatch.setattr(recall_mod, "detect_current_branch", lambda: "")
+    # These tests are about which shard is picked. Since 5dbf29a an EMPTY shard falls back to the pooled
+    # root (it would starve recall); that fallback is tested below.
+    monkeypatch.setattr(recall_mod, "_shard_is_populated", lambda shard: True)
+    # recall reads RECALL_GLOBAL / RECALL_ALL_BRANCHES once at import: a value exported in the shell must not leak in.
+    monkeypatch.setattr(recall_mod, "RECALL_GLOBAL_ENV", False)
+    monkeypatch.setattr(recall_mod, "RECALL_ALL_BRANCHES_ENV", False)
     yield
     monkeypatch.setattr(recall_mod, "_CURRENT_PROJECT_CACHE", None, raising=False)
     monkeypatch.setattr(recall_mod, "_CURRENT_BRANCH_CACHE", None, raising=False)
@@ -215,3 +223,23 @@ def test_shard_scope_neutralizes_affinity_boost(monkeypatch, tmp_path):
             global_scores[recall_mod._learning_key(same)]
             > global_scores[recall_mod._learning_key(other)]
         )
+
+
+# --- empty shard fallback (5dbf29a) ---------------------------------------
+def test_an_empty_shard_falls_back_to_the_pooled_root(monkeypatch, tmp_path):
+    """A shard created on demand but never filled would starve recall: the pooled root is used instead."""
+    monkeypatch.setattr(recall_mod, "_shard_is_populated", _REAL_SHARD_IS_POPULATED)
+    root = tmp_path / "learnings"
+    monkeypatch.setattr(recall_mod, "detect_current_project", lambda: "proj-a")
+    (root / "shards" / "proj-a" / "documents").mkdir(parents=True)
+    assert recall_mod.resolve_kb_root(scope_global=False) == root
+
+
+def test_a_shard_with_a_note_is_used(monkeypatch, tmp_path):
+    monkeypatch.setattr(recall_mod, "_shard_is_populated", _REAL_SHARD_IS_POPULATED)
+    root = tmp_path / "learnings"
+    monkeypatch.setattr(recall_mod, "detect_current_project", lambda: "proj-a")
+    docs = root / "shards" / "proj-a" / "documents"
+    docs.mkdir(parents=True)
+    (docs / "a-note.md").write_text("---\ntitle: a\n---\nbody\n")
+    assert recall_mod.resolve_kb_root(scope_global=False) == root / "shards" / "proj-a"

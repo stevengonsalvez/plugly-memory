@@ -52,6 +52,12 @@ def _isolate(monkeypatch, tmp_path):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(recall_mod, "_CURRENT_PROJECT_CACHE", None, raising=False)
     monkeypatch.setattr(recall_mod, "_CURRENT_BRANCH_CACHE", None, raising=False)
+    # These tests are about which shard is picked. Since 5dbf29a an EMPTY shard falls back to the pooled
+    # root (it would starve recall); that fallback has its own tests in test_recall_sharding.py.
+    monkeypatch.setattr(recall_mod, "_shard_is_populated", lambda shard: True)
+    # recall reads RECALL_GLOBAL / RECALL_ALL_BRANCHES once at import: a value exported in the shell must not leak in.
+    monkeypatch.setattr(recall_mod, "RECALL_GLOBAL_ENV", False)
+    monkeypatch.setattr(recall_mod, "RECALL_ALL_BRANCHES_ENV", False)
     yield
     monkeypatch.setattr(recall_mod, "_CURRENT_PROJECT_CACHE", None, raising=False)
     monkeypatch.setattr(recall_mod, "_CURRENT_BRANCH_CACHE", None, raising=False)
@@ -139,6 +145,7 @@ def test_recall_all_branches_env_widens_scope(monkeypatch, tmp_path):
     try:
         monkeypatch.setattr(mod, "detect_current_project", lambda: "proj")
         monkeypatch.setattr(mod, "detect_current_branch", lambda: "feat__a")
+        monkeypatch.setattr(mod, "_shard_is_populated", lambda shard: True)    # the reload put the real check back
         kb = mod.resolve_kb_root(scope_global=False)
         assert kb == root / "shards" / "proj"  # widened even without the flag
     finally:
