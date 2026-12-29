@@ -356,9 +356,9 @@ class ReflectSystemTest(unittest.TestCase):
     #     Verifies the capture-side contract with the actual indexer CLI,
     #     without reindexing (skip GraphRAG embedding to avoid LLM cost).
     #
-    #     reflect-kb hardcodes its repo path to {HOME}/.claude/global-learnings,
-    #     so we sandbox by overriding HOME — there's no LEARNINGS_HOME env var
-    #     in the new CLI.
+    #     reflect-kb's default repo path is {HOME}/.learnings, so we sandbox by
+    #     overriding HOME (and dropping GLOBAL_LEARNINGS_PATH, which would pin
+    #     another root).
     # ---------------------------------------------------------------
     def test_11_reflect_cli_add_roundtrip(self) -> None:
         reflect_cli = shutil.which("reflect")
@@ -367,9 +367,9 @@ class ReflectSystemTest(unittest.TestCase):
 
         sb = self.sandbox / "fake_home"
         sb.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "HOME": str(sb)}
+        env = {**{k: v for k, v in os.environ.items() if k != "GLOBAL_LEARNINGS_PATH"}, "HOME": str(sb)}
         # Resolved repo path under the sandboxed HOME:
-        repo_root = sb / ".claude" / "global-learnings"
+        repo_root = sb / ".learnings"                 # the engine default since 0.3.0 (docs: reference/cli.md, reflect init)
 
         init = subprocess.run(
             [reflect_cli, "init"],
