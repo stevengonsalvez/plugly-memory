@@ -1299,3 +1299,46 @@ def test_refresh_stores_and_reconciles_under_the_outbox_lock(box, monkeypatch):
         patch.setattr(outbox, "_reconcile", reconcile)
         assert box.sync("policy", "--refresh").exit_code == 0
     assert held_during == {"store": True, "reconcile": True}
+
+
+# ---------------------------------------------------------------- held-back notes: which, why, and how to share them
+
+def test_status_says_how_to_fix_each_hold_reason_and_names_no_note(box):
+    box.enable()
+    box.init()
+    box.add("Kept here", visibility="local")
+    box.add("Old provenance", provenance="written by an older import from ~/notes/x.md")
+    box.add("Shared")
+    out = box.sync("status").output
+    assert "held: visibility_local: 1" in out and "held: provenance_unsupported: 1" in out
+    assert "fix: visibility: local keeps it here on purpose" in out
+    assert "fix: provenance must be a mapping" in out and "reflect sync policy --refresh" in out
+    assert "reflect sync status --held lists them" in out
+    assert "documents/" not in out                                     # the plain status stays counts only
+
+
+def test_status_held_lists_the_held_notes_with_reasons_and_fixes(box):
+    box.enable()
+    box.init()
+    box.add("Kept here", visibility="local")
+    box.add("Old provenance", provenance="written by an older import from ~/notes/x.md")
+    box.add("Shared")
+    kept, old = f"documents/{box.note_for('Kept here').name}", f"documents/{box.note_for('Old provenance').name}"
+    out = box.sync("status", "--held").output
+    assert f"{kept}: visibility_local" in out and f"{old}: provenance_unsupported" in out
+    assert f"documents/{box.note_for('Shared').name}" not in out and "held back: 2 notes" in out
+    rows = json.loads(box.sync("status", "--held", "--json").output)
+    assert {r["path"]: r["reasons"] for r in rows} == {kept: ["visibility_local"], old: ["provenance_unsupported"]}
+    assert all(r["fix"] and r["fix"][0] for r in rows)
+
+
+@pytest.mark.parametrize("reason", [
+    "excluded_project", "visibility_local", "visibility_unknown", "provenance_unsupported", "rewrite_unverified",
+    "frontmatter_unparseable", "frontmatter_unclosed", "no_frontmatter", "duplicate_key", "yaml_alias", "yaml_unsupported",
+    "private_span_unclosed", "frontmatter_broken_by_strip", "symlink", "no_scanner", "secret:gitleaks", "secret:scrub",
+    "scan_error:gitleaks",
+])
+def test_every_hold_reason_of_the_gate_has_its_own_fix(reason):
+    from reflect_kb import outbox
+
+    assert not outbox.held_fix(reason).startswith("fix what the reason names")
