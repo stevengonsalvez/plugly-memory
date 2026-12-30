@@ -678,12 +678,37 @@ def _fix_sources(sources: Any, home: Path | None, labels: frozenset[str]) -> lis
     return kept
 
 
+# The one plain-string provenance accepted: the form an older auto-memory import wrote, a harness name and the file it
+# came from. Anything else that is not a mapping stays held (fail closed).
+_IMPORTED_PROVENANCE = re.compile(r"(claude|codex|copilot|gemini) auto-memory: ((?:/|~/)\S+) \(content_hash ([0-9a-f]{1,64})\)")
+
+
+def _fix_imported_provenance(value: str, home: Path | None, labels: frozenset[str]) -> str | None:
+    """The shared form of an imported provenance string: its path by the source_path rule; None when the path must go."""
+    match = _IMPORTED_PROVENANCE.fullmatch(value)
+    if match is None:
+        raise _UnsupportedIdentifier("provenance")
+    name, path, digest = match.groups()
+    if path.startswith("~/") and home is not None:
+        path = home.as_posix() + path[1:]
+    new = shared_path(path, home, labels)
+    return None if new is None else f"{name} auto-memory: {new} (content_hash {digest})"
+
+
 def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> str:
     """Rewrite source_path / session_id / resource anywhere in the frontmatter (best effort)."""
+    imported: dict[Any, str | None] = {}
     for key in _ci_keys(fm, "provenance"):
-        if fm[key] is not None and not isinstance(fm[key], dict):
+        if isinstance(fm[key], str):
+            imported[key] = _fix_imported_provenance(fm[key], home, labels)
+        elif fm[key] is not None and not isinstance(fm[key], dict):
             raise _UnsupportedIdentifier("provenance")
     fixed = _fix_provenance(fm, home, labels)
+    for key, new in imported.items():
+        if new is None:
+            fixed.pop(key)                       # like source_path: a path that cannot be made relative is dropped
+        else:
+            fixed[key] = new
     for key in _ci_keys(fm, "sources"):
         kept = _fix_sources(fm[key], home, labels)
         if fm[key] and not kept:  # dropped only when filtering emptied a list that had entries
