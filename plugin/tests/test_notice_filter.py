@@ -89,3 +89,57 @@ def test_hook_tags_its_daemon_calls(monkeypatch, tmp_path, capsys):
 
     _run_hook(monkeypatch, tmp_path, "How do I make the embedding cache bigger?", capsys)
     assert os.environ["REFLECT_CALLER"] == "prompt_hook"
+
+
+# ---------------------------------------------------------------- loop wake-ups, and prefixes the owner configures
+
+@pytest.mark.parametrize(("prompt", "kind"), [
+    ("[3 prior /loop wakeups in this session]\nCheck the deploy and report", "loop_wakeup"),
+    ("[1 prior /loop wakeup]\nkeep going", "loop_wakeup"),
+    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>5m check CI</command-args>", "loop_command"),
+])
+def test_a_loop_wake_up_is_a_notice(prompt, kind):
+    assert notice_filter.notice_kind(prompt) == kind
+
+
+def _with_config(monkeypatch, tmp_path, toml: str):
+    import reflect_config
+
+    cfg = tmp_path / "reflect.toml"
+    cfg.write_text(toml)
+    monkeypatch.setenv("REFLECT_CONFIG", str(cfg))
+    monkeypatch.setenv("REFLECT_STATE_DIR", str(tmp_path))
+    reflect_config.load_config(force_reload=True)
+
+
+@pytest.mark.parametrize("prompt", [
+    "Ops-sweeper tick on host-1. Run date -u first",
+    "  lane-x: the release cut is made, your holds are lifted",
+])
+def test_a_prompt_starting_with_a_configured_prefix_is_skipped(monkeypatch, tmp_path, prompt):
+    _with_config(monkeypatch, tmp_path, '[recall]\nskip_prompt_prefixes = ["Ops-sweeper", "lane-x:"]\n')
+    assert notice_filter.notice_kind(prompt) == "configured_prefix"
+
+
+@pytest.mark.parametrize("prompt", [
+    "Why does the Ops-sweeper tick fail on host-1?",       # the prefix only counts at the start
+    "ops-sweeper tick on host-1",                          # case-sensitive
+    "lane-y: something else",
+])
+def test_a_configured_prefix_matches_only_the_start_exactly(monkeypatch, tmp_path, prompt):
+    _with_config(monkeypatch, tmp_path, '[recall]\nskip_prompt_prefixes = ["Ops-sweeper", "lane-x:"]\n')
+    assert notice_filter.notice_kind(prompt) is None
+
+
+@pytest.mark.parametrize("toml", ['[recall]\nskip_prompt_prefixes = "Ops"\n', '[recall]\nskip_prompt_prefixes = ["", "ab", 7]\n',
+                                  "[recall\nbroken"])
+def test_a_bad_prefix_setting_skips_nothing(monkeypatch, tmp_path, toml):
+    _with_config(monkeypatch, tmp_path, toml)
+    for prompt in REAL_PROMPTS + ["Ops-sweeper tick", "ab cd"]:
+        assert notice_filter.notice_kind(prompt) is None
+
+
+def test_the_hook_skips_recall_for_a_configured_prefix(monkeypatch, tmp_path, capsys):
+    _with_config(monkeypatch, tmp_path, '[recall]\nskip_prompt_prefixes = ["Ops-sweeper"]\n')
+    assert _run_hook(monkeypatch, tmp_path, "Ops-sweeper tick on host-1. Run date -u first", capsys) == []
+    assert json.loads((tmp_path / "notice-skips.jsonl").read_text())["kind"] == "configured_prefix"
