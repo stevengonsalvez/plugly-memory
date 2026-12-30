@@ -6,6 +6,26 @@ versioning.
 
 ## [Unreleased]
 
+## [6.3.0] - 2026-12-30
+
+### Upgrade notes
+
+- Upgrade the engine together with the plugin (engine 0.7.0).
+- Sharing notes between machines stays off unless `sync.enabled = true` is set in a user-level config. Nothing in this release turns it on.
+- Optional: list the opening text of prompts that a machine's own timed or agent-to-agent sessions send in `[recall] skip_prompt_prefixes` in `~/.reflect/reflect.toml`, so those prompts do not run a recall.
+
+### Added
+
+- Recall is skipped for loop wake-up prompts, the `/loop` command itself, and prompts that start with a text listed in `[recall] skip_prompt_prefixes` (#128). Entries under 3 characters are ignored; a person's question still recalls as before.
+- `sync status` says how to share each held-back note, and `sync status --held [--json]` lists them (#126).
+- `sync join --remote` stops after making this machine's key and shows it, so it can be added to the remote first; a remote that does not answer gets advice by kind (host key, key not added, repository not found, https sign-in) (#125).
+
+### Fixed
+
+- Notes imported from an older auto-memory import with a provenance string are shared with that string in a portable form, or held back when it cannot be made portable (#127).
+- One scanner run for `sync check` and for a stricter policy, in bounded groups, so memory stays flat on a large KB (#124).
+- Sync trust: one machine id has one key (#118); membership is read from the accepted main when the hub is behind (#119); ids not trusted for a second key are shown (#121); the signing key is also read from `gpgsig-sha256` (#116).
+
 ### Fixed
 
 - The recall answer cache is invalidated by the configured KB (`GLOBAL_LEARNINGS_PATH`), not only by `~/.learnings`, so a saved answer no longer outlives an index change when another KB folder is used.
