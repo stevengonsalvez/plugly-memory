@@ -54,6 +54,12 @@ auto_approve_threshold = 0.8
 retention_days = 90
 max_memory_lines = 200
 
+[recall]
+# Prompts that start with one of these strings get no recall: the ticks a host's own loops send and the
+# messages its agents send each other, which hold no question from a person. Matched at the start of the
+# prompt, case-sensitive, at least 3 characters each. Set it in your user reflect.toml.
+skip_prompt_prefixes = []
+
 [recall.cross_encoder]
 # R2: cross-encoder rerank. recall.py scores fused candidates jointly with
 # the query via `reflect rerank` (engine-side; model auto-downloads to

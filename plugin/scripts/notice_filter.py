@@ -25,7 +25,24 @@ NOTICE_PATTERNS = {
     # Only when it is the whole prompt: a loop prompt that carries a task must still recall.
     "loop_sentinel": re.compile(r"<<autonomous-loop[\w-]*>>\Z"),
     "task_notification": re.compile(r"<task-notification>"),
+    # A loop's own wake-ups: the harness writes this prefix on every repeat of a /loop prompt.
+    "loop_wakeup": re.compile(r"\[\d+ prior /loop wakeups?\b"),
+    "loop_command": re.compile(r"<command-message>loop</command-message>"),
 }
+
+
+def _configured_prefixes() -> tuple[str, ...]:
+    """recall.skip_prompt_prefixes from the user config: prompts a host's own lanes send on a timer or to each other.
+    Anything unreadable means no extra prefixes (recall then runs as before)."""
+    try:
+        import reflect_config
+
+        value = reflect_config.load_config().get("recall", {}).get("skip_prompt_prefixes", [])
+    except Exception:  # noqa: BLE001
+        return ()
+    if not isinstance(value, list):
+        return ()
+    return tuple(v for v in value if isinstance(v, str) and len(v.strip()) >= 3)
 
 
 def notice_kind(prompt: str) -> Optional[str]:
@@ -34,6 +51,8 @@ def notice_kind(prompt: str) -> Optional[str]:
     for name, pattern in NOTICE_PATTERNS.items():
         if pattern.match(text):
             return name
+    if any(text.startswith(prefix) for prefix in _configured_prefixes()):
+        return "configured_prefix"
     return None
 
 
