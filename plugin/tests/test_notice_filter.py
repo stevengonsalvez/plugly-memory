@@ -96,10 +96,45 @@ def test_hook_tags_its_daemon_calls(monkeypatch, tmp_path, capsys):
 @pytest.mark.parametrize(("prompt", "kind"), [
     ("[3 prior /loop wakeups in this session]\nCheck the deploy and report", "loop_wakeup"),
     ("[1 prior /loop wakeup]\nkeep going", "loop_wakeup"),
-    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>5m check CI</command-args>", "loop_command"),
+    # a /loop command that names no task: bare, interval only, sentinel only
+    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>", "loop_command"),
+    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args></command-args>", "loop_command"),
+    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>5m</command-args>", "loop_command"),
+    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>every 10 minutes</command-args>", "loop_command"),
+    ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args><<autonomous-loop-dynamic>></command-args>", "loop_command"),
 ])
 def test_a_loop_wake_up_is_a_notice(prompt, kind):
     assert notice_filter.notice_kind(prompt) == kind
+
+
+def _loop(args: str) -> str:
+    return f"<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>{args}</command-args>"
+
+
+@pytest.mark.parametrize(("args", "task"), [
+    ("5m summarise the open pull requests", "summarise the open pull requests"),
+    ("every 10 minutes summarise the open pull requests", "summarise the open pull requests"),
+    ("summarise the open pull requests every 5m", "summarise the open pull requests every 5m"),
+    ("<<autonomous-loop-dynamic>> then list the failing tests", "<<autonomous-loop-dynamic>> then list the failing tests"),
+])
+def test_a_loop_command_with_a_task_recalls_on_the_task_text(monkeypatch, tmp_path, capsys, args, task):
+    assert notice_filter.notice_kind(_loop(args)) is None
+    assert notice_filter.recall_query(_loop(args)) == task
+    assert _run_hook(monkeypatch, tmp_path, _loop(args), capsys) == [task]
+    assert not (tmp_path / "notice-skips.jsonl").exists()
+
+
+def test_a_loop_command_with_a_task_too_short_to_search_does_not_recall(monkeypatch, tmp_path, capsys):
+    assert _run_hook(monkeypatch, tmp_path, _loop("5m check CI"), capsys) == []
+
+
+def test_a_loop_command_with_no_task_is_skipped_by_the_hook(monkeypatch, tmp_path, capsys):
+    assert _run_hook(monkeypatch, tmp_path, _loop("5m"), capsys) == []
+    assert json.loads((tmp_path / "notice-skips.jsonl").read_text())["kind"] == "loop_command"
+
+
+def test_a_prompt_that_is_not_a_loop_command_is_its_own_query():
+    assert notice_filter.recall_query("How do I make the embedding cache bigger?") == "How do I make the embedding cache bigger?"
 
 
 def _with_config(monkeypatch, tmp_path, toml: str):

@@ -707,8 +707,11 @@ def _main_body() -> NoReturn:
 
     os.environ.setdefault("REFLECT_CALLER", "prompt_hook")
 
-    # Query recall with the prompt itself.
-    markdown, _ = query_recall(prompt, session_id)
+    # Query recall with the prompt itself (a /loop command: its task text).
+    query = notice_filter.recall_query(prompt) if notice_filter else prompt
+    if len(query) < MIN_PROMPT_CHARS:
+        emit("")
+    markdown, _ = query_recall(query, session_id)
     if not markdown:
         emit("")
 

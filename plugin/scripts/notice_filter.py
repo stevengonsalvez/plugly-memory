@@ -27,8 +27,31 @@ NOTICE_PATTERNS = {
     "task_notification": re.compile(r"<task-notification>"),
     # A loop's own wake-ups: the harness writes this prefix on every repeat of a /loop prompt.
     "loop_wakeup": re.compile(r"\[\d+ prior /loop wakeups?\b"),
-    "loop_command": re.compile(r"<command-message>loop</command-message>"),
 }
+
+# A /loop command is skipped only when it names no task; with one, recall runs on the task text.
+_LOOP_COMMAND = "<command-message>loop</command-message>"
+_LOOP_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+_LOOP_INTERVAL = re.compile(r"(?:every\s+)?\d+\s*(?:s|m|h|d|sec|secs|seconds?|min|mins|minutes?|hours?|days?)\b\s*", re.I)
+
+
+def loop_task(prompt: str) -> Optional[str]:
+    """Task text of a /loop command ("" when it names none: bare, interval only or sentinel only);
+    None when the prompt is not a /loop command."""
+    text = prompt.strip()
+    if not text.startswith(_LOOP_COMMAND):
+        return None
+    found = _LOOP_ARGS.search(text)
+    args = (found.group(1) if found else "").strip()
+    leading = _LOOP_INTERVAL.match(args)
+    args = args[leading.end():].strip() if leading else args
+    return "" if NOTICE_PATTERNS["loop_sentinel"].match(args) else args
+
+
+def recall_query(prompt: str) -> str:
+    """What recall should search for: the task of a /loop command, otherwise the prompt itself."""
+    task = loop_task(prompt)
+    return prompt if task is None else task
 
 
 def _configured_prefixes() -> tuple[str, ...]:
@@ -51,6 +74,8 @@ def notice_kind(prompt: str) -> Optional[str]:
     for name, pattern in NOTICE_PATTERNS.items():
         if pattern.match(text):
             return name
+    if loop_task(text) == "":
+        return "loop_command"
     if any(text.startswith(prefix) for prefix in _configured_prefixes()):
         return "configured_prefix"
     return None
