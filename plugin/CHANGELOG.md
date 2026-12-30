@@ -8,6 +8,8 @@ versioning.
 
 ### Fixed
 
+- A `/loop` command with a task recalls on the task text again (#128 skipped every `/loop` command). Only a `/loop` that names no task (bare, an interval, or the autonomous sentinel), a wake-up line and the other notices are skipped; a task shorter than 12 characters is not searched.
+
 - The recall answer cache is invalidated by the configured KB (`GLOBAL_LEARNINGS_PATH`), not only by `~/.learnings`, so a saved answer no longer outlives an index change when another KB folder is used.
 
 ### Added
