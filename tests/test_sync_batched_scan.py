@@ -252,3 +252,95 @@ def test_a_batch_in_a_folder_the_scanner_would_skip_by_name_is_still_one_run(tmp
     got = outbound.gitleaks_scan_many(texts)
     assert got[texts[-1]] == "secret:gitleaks" and got[texts[0]] is None
     assert runs == ["dir"], runs
+
+
+# ---------------------------------------------------------------- sync check and a stricter policy scan in batches too
+
+def gitleaks_runs(monkeypatch) -> list[str]:
+    runs: list[str] = []
+    real = subprocess.run
+    monkeypatch.setattr(outbound.subprocess, "run", lambda cmd, *a, **k: (runs.append(cmd[1]) if len(cmd) > 1 and "gitleaks" in str(cmd[0]) else None, real(cmd, *a, **k))[1])
+    return runs
+
+
+def test_sync_check_gives_the_report_of_single_runs_with_one_scanner_run_for_many_notes(tmp_path, monkeypatch):
+    mixed_set(tmp_path)
+    for i in range(40):
+        (tmp_path / "documents" / f"more-{i}.md").write_text(note(200 + i))
+    policy = outbound.Policy(frozenset({"secretproj"}), False)
+    single = outbound.scan_kb(tmp_path, policy=policy, scan=outbound.gitleaks_scan)
+    runs = gitleaks_runs(monkeypatch)
+    batched = outbound.scan_kb(tmp_path, policy=policy)
+    assert batched == single
+    assert single["notes"]["held"] >= 4                                # the secrets and the excluded note are really held
+    assert runs.count("dir") == 1 and runs.count("stdin") <= 2, runs   # only the texts a batch cannot carry run alone
+
+
+def test_a_stricter_policy_judges_the_notes_of_another_machine_with_one_scanner_run(fleet, monkeypatch):
+    from test_sync_now import exclude
+
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    for i in range(12):
+        fleet.add("a", f"Shared {i}", body=f"body {i} " + "word " * 40, project="secretproj" if i < 3 else "p1")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    mine = md(fleet, "a")
+    assert len(mine) == 12 and all(rel in fleet.tracked("b") for rel in mine)
+    exclude(fleet, "b", "secretproj")
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(Path(GITLEAKS).parent))
+    runs = gitleaks_runs(monkeypatch)
+    assert fleet.now("b").exit_code == 0
+    held = [rel for rel in mine if rel not in fleet.tracked("b")]
+    assert len(held) == 3                                              # the same notes leave as with one run each
+    assert all(rel in fleet.hub_files() for rel in mine)               # main keeps them: another machine's notes
+    assert runs.count("dir") >= 1 and runs.count("stdin") <= 2, runs
+
+
+def test_sync_check_judges_in_groups_with_the_same_report(tmp_path, monkeypatch):
+    mixed_set(tmp_path)
+    for i in range(20):
+        (tmp_path / "documents" / f"more-{i}.md").write_text(note(300 + i))
+        (tmp_path / "documents" / f"more-{i}.entities.yaml").write_text(f"entities:\n  - name: e{i}\n")
+    (tmp_path / "documents" / "alone.entities.yaml").write_text("entities:\n  - name: alone\n")   # a sidecar without its note
+    policy = outbound.Policy(frozenset({"secretproj"}), False)
+    single = outbound.scan_kb(tmp_path, policy=policy, scan=outbound.gitleaks_scan)
+    monkeypatch.setattr(outbound, "SCAN_GROUP", 7)
+    runs = gitleaks_runs(monkeypatch)
+    assert outbound.scan_kb(tmp_path, policy=policy) == single
+    assert runs.count("dir") == 5 and runs.count("stdin") <= 2, runs   # 31 notes in groups of 7: one run per group
+
+
+def test_a_stricter_policy_judges_in_groups_and_holds_the_same_notes(fleet, monkeypatch):
+    from test_sync_now import exclude
+
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    for i in range(12):
+        fleet.add("a", f"Grouped {i}", body=f"body {i} " + "word " * 40, project="secretproj" if i % 4 == 0 else "p1")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    mine = md(fleet, "a")
+    exclude(fleet, "b", "secretproj")
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(Path(GITLEAKS).parent))
+    monkeypatch.setattr(outbound, "SCAN_GROUP", 5)
+    runs = gitleaks_runs(monkeypatch)
+    assert fleet.now("b").exit_code == 0
+    assert len([rel for rel in mine if rel not in fleet.tracked("b")]) == 3
+    assert runs.count("dir") == 3 and runs.count("stdin") <= 2, runs   # 12 notes in groups of 5
+
+
+def test_sidecars_without_a_note_are_judged_in_groups_of_their_own(tmp_path, monkeypatch):
+    docs = tmp_path / "documents"
+    docs.mkdir()
+    for i in range(10):
+        (docs / f"gone-{i}.entities.yaml").write_text(f"entities:\n  - name: e{i}\n")
+    (docs / "leak.entities.yaml").write_text("entities:\n  - name: '" + GH + "'\n")
+    policy = outbound.Policy(frozenset(), False)
+    single = outbound.scan_kb(tmp_path, policy=policy, scan=outbound.gitleaks_scan)
+    monkeypatch.setattr(outbound, "SCAN_GROUP", 4)
+    primed: list[int] = []
+    real = outbound.BatchScan.prime
+    monkeypatch.setattr(outbound.BatchScan, "prime", lambda self, texts: (primed.append(len(list(texts))), real(self, texts))[1])
+    assert outbound.scan_kb(tmp_path, policy=policy) == single
+    assert len(primed) == 3                                            # 11 lone sidecars in groups of 4

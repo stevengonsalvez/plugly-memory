@@ -387,6 +387,7 @@ def gitleaks_scan(text: str) -> str | None:
 
 GITLEAKS_BATCH_FILES = 400                   # texts per scanner run (one process for this many)
 GITLEAKS_BATCH_BYTES = 16 * 1024 * 1024
+SCAN_GROUP = 400                             # notes judged per primed scanner run: bounds the texts held at once
 
 
 def gitleaks_scan_many(texts: Iterable[str]) -> dict[str, str | None]:
@@ -1343,10 +1344,31 @@ def scan_kb(
                 candidates[kind].append(file)
             else:
                 never[kind] = never.get(kind, 0) + 1
-    # Decision.text is dropped as soon as it is judged: only counts and owner flags are kept.
-    notes = {p: replace(gate(p, kb, policy=policy, home=home, scan=scan), text="") for p in candidates["note"]}
-    sidecars = [replace(gate(p, kb, policy=policy, home=home, scan=scan, _notes=notes), text="")
-                for p in candidates["sidecar"]]
+    # Decision.text is dropped as soon as it is judged: only counts and owner flags are kept. Notes are judged in groups,
+    # each group with one scanner run for its notes and their sidecars, so no more than one group's texts are held at once.
+    owner = {p: p.with_name(p.name[: -len(SIDECAR_SUFFIX)] + ".md") for p in candidates["sidecar"]}
+    sides_of: dict[Path, list[Path]] = {}
+    for side, note in owner.items():
+        sides_of.setdefault(note, []).append(side)
+    note_set = set(candidates["note"])
+    lone = [side for side, note in owner.items() if note not in note_set]
+    notes: dict[Path, Decision] = {}
+    sidecars: list[Decision] = []
+    note_list = candidates["note"]
+    groups = [(note_list[i:i + SCAN_GROUP], [side for n in note_list[i:i + SCAN_GROUP] for side in sides_of.get(n, [])])
+              for i in range(0, len(note_list), SCAN_GROUP)]
+    groups += [([], lone[i:i + SCAN_GROUP]) for i in range(0, len(lone), SCAN_GROUP)]   # sidecars without a note: groups of their own
+    for group, sides in groups:
+
+        def gate_group(collect: GitleaksScan, group: list[Path] = group, sides: list[Path] = sides) -> None:
+            known = {p: gate(p, kb, policy=policy, home=home, scan=collect) for p in group}   # a group's sidecars belong to its notes
+            for p in sides:
+                gate(p, kb, policy=policy, home=home, scan=collect, _notes=known)
+
+        group_scan = None                            # the last group's texts go before this group's are read
+        group_scan = primed_scan(scan, gate_group)   # one scanner run for the group, not one per note
+        notes.update({p: replace(gate(p, kb, policy=policy, home=home, scan=group_scan), text="") for p in group})
+        sidecars += [replace(gate(p, kb, policy=policy, home=home, scan=group_scan, _notes=notes), text="") for p in sides]
     return {
         "notes": _tally(list(notes.values())),
         "sidecars": _tally(sidecars),
