@@ -229,9 +229,20 @@ def hold_back_stricter(repo: Path, policy, scan) -> int:
     written before the commit. Returns how many paths were held back."""
     synced = outbox._read_json(outbox.sync_dir() / "synced.json", {})
     refuse: dict[str, str] = {}
-    for rel in sorted(r for r in outbox._head_notes(repo) if r not in synced):
-        side = rel[: -len(".md")] + outbound.SIDECAR_SUFFIX
-        has_side = bool(_blobs(repo, "HEAD", [side]))
+    rels = sorted(r for r in outbox._head_notes(repo) if r not in synced)
+    tracked = set(_blobs(repo, "HEAD", [outbound.DOCUMENTS_DIR]))      # one listing, not one per note
+    sides = {rel: rel[: -len(".md")] + outbound.SIDECAR_SUFFIX for rel in rels}
+
+    def judge_all(collect) -> None:
+        for rel in rels:
+            outbox_merge._why_not(repo, "M", "100644", rel, policy, collect)
+            if sides[rel] in tracked:
+                outbox_merge._why_not(repo, "M", "100644", sides[rel], policy, collect)
+
+    scan = outbound.primed_scan(scan, judge_all)     # one scanner run for many notes, not one each
+    for rel in rels:
+        side = sides[rel]
+        has_side = side in tracked
         if reason := outbox_merge._why_not(repo, "M", "100644", rel, policy, scan):
             refuse[rel] = reason
             if has_side:

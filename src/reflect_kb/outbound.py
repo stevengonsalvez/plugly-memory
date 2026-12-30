@@ -1343,6 +1343,12 @@ def scan_kb(
                 candidates[kind].append(file)
             else:
                 never[kind] = never.get(kind, 0) + 1
+    def gate_all(collect: GitleaksScan) -> None:
+        judged = {p: gate(p, kb, policy=policy, home=home, scan=collect) for p in candidates["note"]}
+        for p in candidates["sidecar"]:
+            gate(p, kb, policy=policy, home=home, scan=collect, _notes=judged)
+
+    scan = primed_scan(scan, gate_all)               # one scanner run for many notes, not one each
     # Decision.text is dropped as soon as it is judged: only counts and owner flags are kept.
     notes = {p: replace(gate(p, kb, policy=policy, home=home, scan=scan), text="") for p in candidates["note"]}
     sidecars = [replace(gate(p, kb, policy=policy, home=home, scan=scan, _notes=notes), text="")
