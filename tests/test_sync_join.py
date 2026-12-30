@@ -444,3 +444,14 @@ def test_a_join_to_a_local_hub_does_not_stop_for_a_key(fleet, monkeypatch):
     _aid, afp = machine(fleet, "a")
     done = join_cli(fleet, monkeypatch, "c", afp)
     assert done.exit_code == 0 and "deploy key with write access" not in done.output and "trusted machine" in done.output
+
+
+def test_a_first_join_to_an_https_remote_does_not_stop_for_a_key_and_says_ssh_is_needed(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    calls = answering(monkeypatch, 128, "fatal: could not read Username for 'https://example.com': terminal prompts disabled\n")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("c")
+    done = CliRunner().invoke(cli, ["sync", "join", "--remote", "https://example.com/me/kb.git", "--no-reindex"], input="x\n")
+    assert done.exit_code == 2 and calls == ["ls-remote"]
+    assert "ssh address" in done.output and "deploy key with write access" not in done.output
+    assert "example.com" not in done.output

@@ -109,6 +109,10 @@ def no_answer(done) -> str:
         where = f" ({key.with_name(key.name + '.pub')})" if key is not None else ""
         return ("the remote refused this machine's key: add this machine's public key" + where + " to the repository as a "
                 "deploy key with write access, then run again. Nothing was changed")
+    if ("could not read username" in err or "terminal prompts disabled" in err or "authentication failed" in err
+            or "authentication required" in err):
+        return ("the https remote asked for a sign-in, and sync uses no stored credentials: use the repository's ssh address "
+                "(git@host:owner/repo.git) with this machine's key as a deploy key. Nothing was changed")
     return "the hub did not answer: nothing was changed"
 
 
@@ -567,7 +571,7 @@ def join_machine(kb: Path, *, hub_spec=None, remote_spec: str | None = None, ask
     if outbox.outbox_repo() is None:
         outbox.init_local(None, kb)
     result.fingerprint = outbox_trust.own_fingerprint()
-    if not started and remote_spec is not None and outbox_remote.parse_remote(remote_spec).network:
+    if not started and remote_spec is not None and outbox_remote.parse_remote(remote_spec).kind == "ssh":
         # The remote cannot know a key made a moment ago: show it and stop before the first fetch. The next run goes on.
         key = outbox.signing_key()
         if key is None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -414,7 +415,7 @@ def sync_join(remote: str | None, hub: str | None, kb: Path | None, reindex: boo
         click.echo(f"public key ({done.public_key_path}):")
         click.echo(done.public_key)
         click.echo("Nothing was fetched yet. Add this key to the repository as a deploy key with write access (on GitHub: "
-                   f"gh repo deploy-key add {done.public_key_path} --allow-write -R <owner>/<repo>), then run the same "
+                   f"gh repo deploy-key add {shlex.quote(done.public_key_path)} --allow-write -R <owner>/<repo>), then run the same "
                    "reflect sync join again")
         return
     if done.first:
