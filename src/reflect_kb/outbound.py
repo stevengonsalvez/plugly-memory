@@ -679,8 +679,9 @@ def _fix_sources(sources: Any, home: Path | None, labels: frozenset[str]) -> lis
 
 
 # The one plain-string provenance accepted: the form an older auto-memory import wrote, a harness name and the file it
-# came from. Anything else that is not a mapping stays held (fail closed).
-_IMPORTED_PROVENANCE = re.compile(r"(claude|codex|copilot|gemini) auto-memory: ((?:/|~/)\S+) \(content_hash ([0-9a-f]{1,64})\)")
+# came from. Anything else that is not a mapping stays held (fail closed). Its shared form has the project-relative path,
+# which matches too, so the receiving machine's gate takes the copy unchanged.
+_IMPORTED_PROVENANCE = re.compile(r"(claude|codex|copilot|gemini) auto-memory: ([^\s()-][^\s()]*) \(content_hash ([0-9a-f]{1,64})\)")
 
 
 def _fix_imported_provenance(value: str, home: Path | None, labels: frozenset[str]) -> str | None:

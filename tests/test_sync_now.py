@@ -884,3 +884,17 @@ def test_a_sidecar_without_its_note_is_not_kept_or_put_back(fleet):
     assert fleet.now("b").exit_code == 0
     assert note_rel not in fleet.tracked("b") and side not in fleet.tracked("b")
     assert side not in on_main(fleet) and note_rel not in on_main(fleet)
+
+
+def test_a_note_with_an_imported_provenance_string_reaches_the_other_machine(fleet):
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    home = fleet.root("a") / "home"
+    fleet.add("a", "Imported", project="app",
+              provenance=f"claude auto-memory: {home}/code/app/mem/a.md (content_hash ab12cd34)")
+    (rel,) = md(fleet, "a")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    assert rel in on_main(fleet) and rel in fleet.tracked("b")                    # the receiving gate takes the shared copy
+    text = plain_git(fleet.outbox_dir("b"), "show", f"HEAD:{rel}")
+    assert "claude auto-memory: mem/a.md (content_hash ab12cd34)" in text and str(home) not in text
