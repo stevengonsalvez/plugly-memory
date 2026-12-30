@@ -1360,10 +1360,11 @@ def scan_kb(
         sides = [side for n in group for side in sides_of.get(n, [])] + (lone if start == 0 else [])
 
         def gate_group(collect: GitleaksScan, group: list[Path] = group, sides: list[Path] = sides) -> None:
-            known = {**notes, **{p: gate(p, kb, policy=policy, home=home, scan=collect) for p in group}}
+            known = {p: gate(p, kb, policy=policy, home=home, scan=collect) for p in group}   # a group's sidecars belong to its notes
             for p in sides:
                 gate(p, kb, policy=policy, home=home, scan=collect, _notes=known)
 
+        group_scan = None                            # the last group's texts go before this group's are read
         group_scan = primed_scan(scan, gate_group)   # one scanner run for the group, not one per note
         notes.update({p: replace(gate(p, kb, policy=policy, home=home, scan=group_scan), text="") for p in group})
         sidecars += [replace(gate(p, kb, policy=policy, home=home, scan=group_scan, _notes=notes), text="") for p in sides]

@@ -233,17 +233,20 @@ def hold_back_stricter(repo: Path, policy, scan) -> int:
     tracked = set(_blobs(repo, "HEAD", [outbound.DOCUMENTS_DIR]))      # one listing, not one per note
     sides = {rel: rel[: -len(".md")] + outbound.SIDECAR_SUFFIX for rel in rels}
 
-    def judge_group(collect, group: list[str]) -> None:
-        for rel in group:
-            outbox_merge._why_not(repo, "M", "100644", rel, policy, collect)
-            if sides[rel] in tracked:
-                outbox_merge._why_not(repo, "M", "100644", sides[rel], policy, collect)
+    def judge_group(group: list[str]):
+        def judge(collect) -> None:
+            for rel in group:
+                outbox_merge._why_not(repo, "M", "100644", rel, policy, collect)
+                if sides[rel] in tracked:
+                    outbox_merge._why_not(repo, "M", "100644", sides[rel], policy, collect)
+        return judge
 
     given = scan
     for i, rel in enumerate(rels):
         if i % outbound.SCAN_GROUP == 0:             # one scanner run per group of notes; only one group's texts are held
             group = rels[i:i + outbound.SCAN_GROUP]
-            scan = outbound.primed_scan(given, lambda collect, group=group: judge_group(collect, group))
+            scan = None                              # the last group's texts go before this group's are read
+            scan = outbound.primed_scan(given, judge_group(group))
         side = sides[rel]
         has_side = side in tracked
         if reason := outbox_merge._why_not(repo, "M", "100644", rel, policy, scan):
