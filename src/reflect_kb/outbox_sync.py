@@ -106,13 +106,19 @@ def no_answer(done, hub=None) -> str:
     if "host key verification failed" in err or "host key is known" in err or "remote host identification has changed" in err:
         return ("the remote's ssh host key is not known on this machine (or it changed): compare it with the key its provider "
                 "publishes, add it to ~/.ssh/known_hosts, then run again. Nothing was changed")
-    if kind == "ssh" and ("permission denied (publickey" in err or "repository not found" in err):
-        key = outbox.signing_key()
-        where = f" ({key.with_name(key.name + '.pub')})" if key is not None else ""
+    key = outbox.signing_key()
+    where = f" ({key.with_name(key.name + '.pub')})" if key is not None else ""
+    if kind == "ssh" and "permission denied (publickey" in err:
         return ("the remote refused this machine's key: add this machine's public key" + where + " to the repository as a "
                 "deploy key with write access, then run again. Nothing was changed")
-    if kind == "https" and ("could not read username" in err or "terminal prompts disabled" in err or "authentication failed" in err
-                            or "authentication required" in err or "repository not found" in err):
+    if kind == "ssh" and "repository not found" in err:     # a wrong address, or a key that is not this repository's
+        return ("the remote found no repository at that address for this machine's key: check the address, and that the "
+                "public key" + where + " is a deploy key of that repository, then run again. Nothing was changed")
+    if kind == "https" and "repository not found" in err:   # a wrong address, or a private repository without a sign-in
+        return ("the https remote found no repository at that address: check it. For a private repository use its ssh address "
+                "(git@host:owner/repo.git) instead, because sync uses no stored credentials. Nothing was changed")
+    if kind == "https" and ("could not read username" in err or "terminal prompts disabled" in err
+                            or "authentication failed" in err or "authentication required" in err):
         return ("the https remote asked for a sign-in, and sync uses no stored credentials: use the repository's ssh address "
                 "(git@host:owner/repo.git) with this machine's key as a deploy key. Nothing was changed")
     return "the hub did not answer: nothing was changed"
