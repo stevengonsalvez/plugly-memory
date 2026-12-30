@@ -2413,3 +2413,81 @@ def test_the_form_cap_holds_on_every_insertion():
     for piece in ("x/a", "(x/a)", "\"'(x/a)'\".", "(" * 46 + "x/a" + ")" * 46, "(" * 8 + "x/a" + ")" * 9,
                   "[" * 24 + "q" + "]" * 24):
         assert len(outbound._unwrapped(piece)) <= outbound._MAX_FORMS
+
+
+# ---------------------------------------------------------------- a plain-string provenance from the older auto-memory import
+
+def imported(path: str, digest: str = "ab12cd34", name: str = "claude") -> str:
+    return f"{name} auto-memory: {path} (content_hash {digest})"
+
+
+def test_an_imported_provenance_string_is_shared_with_its_path_made_project_relative(kb, home):
+    raw = _raw(f"project: app\nprovenance: \"{imported(str(home / 'code' / 'app' / 'mem' / 'a.md'))}\"\n")
+    d = run_gate(make_note(kb, raw=raw), kb, home=home)
+    assert d.allowed, d.reasons
+    assert okf.parse_note(d.text)[0]["provenance"] == "claude auto-memory: mem/a.md (content_hash ab12cd34)"
+    assert str(home) not in d.text
+
+
+@pytest.mark.parametrize("where", ["home-no-project", "tilde"])
+def test_an_imported_provenance_whose_path_cannot_be_made_relative_is_dropped_like_source_path(kb, home, where):
+    path = str(home / "x" / "mem" / "a.md") if where == "home-no-project" else "~/x/mem/a.md"
+    d = run_gate(make_note(kb, raw=_raw(f"project: app\nprovenance: \"{imported(path)}\"\n")), kb, home=home)
+    assert d.allowed, d.reasons
+    assert "provenance" not in okf.parse_note(d.text)[0] and str(home) not in d.text and "~/x" not in d.text
+
+
+def test_an_imported_provenance_with_a_path_outside_the_home_folder_follows_the_same_rule(kb, home):
+    inside = run_gate(make_note(kb, name="a.md", raw=_raw(f"project: app\nprovenance: \"{imported('/srv/data/app/mem/a.md')}\"\n")), kb, home=home)
+    assert inside.allowed and okf.parse_note(inside.text)[0]["provenance"] == imported("mem/a.md")
+    other = run_gate(make_note(kb, name="b.md", raw=_raw(f"project: app\nprovenance: \"{imported('/srv/data/other/b.md')}\"\n")), kb, home=home)
+    assert other.allowed and "provenance" not in okf.parse_note(other.text)[0] and "/srv" not in other.text
+
+
+@pytest.mark.parametrize("project", ["app", "elsewhere"])
+def test_an_imported_provenance_with_a_secret_in_it_holds_the_note(kb, home, project):
+    token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4P5q6R7s8"
+    raw = _raw(f"project: {project}\nprovenance: \"{imported(str(home / 'code' / 'app' / token / 'a.md'))}\"\n")
+    d = run_gate(make_note(kb, raw=raw), kb, home=home)
+    assert not d.allowed and any(r.startswith("secret:") for r in d.reasons), d.reasons
+    assert token not in d.text
+
+
+@pytest.mark.parametrize("value", [
+    "reflect-drain",
+    "free text about where this came from",
+    imported("(mem)/a.md"),
+    imported("/home/u/code/app/a.md", digest="not-hex"),
+    imported("/home/u/code/app/a.md", name="acme"),
+    "note: " + imported("/home/u/code/app/a.md"),
+    imported("/home/u/code/app/a.md") + " and more",
+])
+def test_any_other_plain_string_provenance_stays_held(kb, value):
+    d = run_gate(make_note(kb, raw=_raw(f"provenance: \"{value}\"\n")), kb)
+    assert not d.allowed and d.reasons == ["provenance_unsupported"]
+
+
+def test_a_provenance_list_stays_held_even_of_imported_strings(kb):
+    d = run_gate(make_note(kb, raw=_raw(f"provenance:\n  - \"{imported('/home/u/code/app/a.md')}\"\n")), kb)
+    assert not d.allowed and d.reasons == ["provenance_unsupported"]
+
+
+@pytest.mark.parametrize("tail", ["mem/a.md", "-notes/a.md", "a-b/-c.md", "~backup/a.md", "mem/~x/a.md", "C:x/a.md", "http:x/a.md"])
+def test_the_shared_copy_of_an_imported_provenance_passes_the_receiving_gate_unchanged(kb, home, tmp_path, tail):
+    raw = _raw(f"project: app\nprovenance: \"{imported(str(home / 'code' / 'app') + '/' + tail)}\"\n")
+    first = run_gate(make_note(kb, raw=raw), kb, home=home)
+    assert first.allowed
+    other = tmp_path / "other-kb"
+    (other / "documents").mkdir(parents=True)
+    again = run_gate(make_note(other, raw=first.text), other, home=tmp_path / "other-home")     # another machine judges the copy
+    assert again.allowed and again.text == first.text
+
+
+def test_a_relative_path_in_an_imported_provenance_stays_as_it_is(kb):
+    d = run_gate(make_note(kb, raw=_raw(f"provenance: \"{imported('mem/a.md')}\"\n")), kb)
+    assert d.allowed and okf.parse_note(d.text)[0]["provenance"] == imported("mem/a.md")
+
+
+def test_an_imported_provenance_that_climbs_out_with_dots_is_dropped(kb):
+    d = run_gate(make_note(kb, raw=_raw(f"provenance: \"{imported('../../etc/a.md')}\"\n")), kb)
+    assert d.allowed and "provenance" not in okf.parse_note(d.text)[0]
