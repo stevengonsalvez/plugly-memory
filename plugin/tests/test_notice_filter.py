@@ -133,6 +133,14 @@ def test_a_loop_command_with_no_task_is_skipped_by_the_hook(monkeypatch, tmp_pat
     assert json.loads((tmp_path / "notice-skips.jsonl").read_text())["kind"] == "loop_command"
 
 
+def test_a_notice_wrapped_in_a_loop_command_is_still_a_notice(monkeypatch, tmp_path):
+    _with_config(monkeypatch, tmp_path, '[recall]\nskip_prompt_prefixes = ["Ops-sweeper"]\n')
+    assert notice_filter.notice_kind(_loop("5m [3 prior /loop wakeups in this session]\nCheck the deploy")) == "loop_wakeup"
+    assert notice_filter.notice_kind(_loop("5m Ops-sweeper tick on host-1")) == "configured_prefix"
+    assert notice_filter.notice_kind(_loop("5m Fallback wake: check the queue")) == "fallback_wake"
+    assert notice_filter.notice_kind(_loop("5m summarise the open pull requests")) is None
+
+
 def test_a_prompt_that_is_not_a_loop_command_is_its_own_query():
     assert notice_filter.recall_query("How do I make the embedding cache bigger?") == "How do I make the embedding cache bigger?"
 

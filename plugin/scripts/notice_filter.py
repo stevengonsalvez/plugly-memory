@@ -68,17 +68,26 @@ def _configured_prefixes() -> tuple[str, ...]:
     return tuple(v for v in value if isinstance(v, str) and len(v.strip()) >= 3)
 
 
-def notice_kind(prompt: str) -> Optional[str]:
-    """Name of the notice pattern the prompt starts with, else None."""
-    text = prompt.strip()
+def _match(text: str) -> Optional[str]:
     for name, pattern in NOTICE_PATTERNS.items():
         if pattern.match(text):
             return name
-    if loop_task(text) == "":
-        return "loop_command"
     if any(text.startswith(prefix) for prefix in _configured_prefixes()):
         return "configured_prefix"
     return None
+
+
+def notice_kind(prompt: str) -> Optional[str]:
+    """Name of the notice pattern the prompt starts with, else None. A /loop command is judged by
+    the prompt as written, then by its task text: a wake-up or configured prefix inside it is still a notice."""
+    text = prompt.strip()
+    kind = _match(text)
+    if kind:
+        return kind
+    task = loop_task(text)
+    if task is None:
+        return None
+    return _match(task) if task else "loop_command"
 
 
 def record_skip(state_dir: Path, kind: str, prompt: str) -> None:
