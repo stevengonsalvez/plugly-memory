@@ -4,6 +4,7 @@ Every hub is a local bare repository."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import shutil
 import sys
 
@@ -12,7 +13,7 @@ from click.testing import CliRunner
 from test_sync_now import fleet, md, plain_git, signing  # noqa: F401  (fleet is a fixture)
 from test_sync_trust import machine, make, trust
 
-from reflect_kb import outbox, outbox_hosts, outbox_sync
+from reflect_kb import outbox, outbox_hosts, outbox_sync, outbox_trust
 from reflect_kb.cli import sync_cli
 from reflect_kb.cli.learnings_cli import cli
 
@@ -377,3 +378,113 @@ def test_leave_run_again_after_a_stop_does_not_commit_a_second_time(fleet, monke
     monkeypatch.setattr(outbox_sync, "sync_now", real)
     assert leave_cli(fleet, "b").exit_code == 0
     assert plain_git(repo_of(fleet, "b"), "log", "--format=%s", "--all").split("\n").count("sync: leave") == 1
+
+
+# ---------------------------------------------------------------- a network remote: the key first, and errors that say why
+
+REMOTE = "ssh://git@example.com/me/kb.git"
+
+
+def join_remote(fleet, monkeypatch, name, typed="x"):
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use(name)
+    return CliRunner().invoke(cli, ["sync", "join", "--remote", REMOTE, "--no-reindex"], input=typed + "\n")
+
+
+def answering(monkeypatch, code: int, stderr: str) -> list:
+    import subprocess
+
+    calls: list = []
+
+    def fake(repo, op, hub, *refspecs):
+        calls.append(op)
+        return subprocess.CompletedProcess([op], code, "", stderr)
+
+    monkeypatch.setattr(outbox_sync, "_transfer", fake)
+    return calls
+
+
+def test_the_first_join_to_a_network_remote_shows_the_key_and_fetches_nothing(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    calls = answering(monkeypatch, 0, "")
+    done = join_remote(fleet, monkeypatch, "c")
+    assert done.exit_code == 0, done.output
+    assert calls == []                                                      # nothing reached the remote
+    fleet.use("c")
+    pub = (outbox.signing_key().parent / "key.pub").read_text().strip()
+    assert pub in done.output and "deploy key with write access" in done.output
+    assert outbox_trust.own_fingerprint() in done.output
+    assert "example.com" not in done.output                                 # the address is never shown
+
+
+@pytest.mark.parametrize(("stderr", "says"), [
+    ("git@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n", "deploy key with write access"),
+    ("ERROR: Repository not found.\nfatal: Could not read from remote repository.\n", "check the address"),
+    ("No ED25519 host key is known for example.com and you have requested strict checking.\nHost key verification failed.\n", "host key"),
+])
+def test_a_join_run_again_says_why_the_remote_did_not_answer(fleet, monkeypatch, stderr, says):
+    two_in_a_set(fleet)
+    answering(monkeypatch, 0, "")
+    assert join_remote(fleet, monkeypatch, "c").exit_code == 0
+    calls = answering(monkeypatch, 128, stderr)
+    done = join_remote(fleet, monkeypatch, "c")
+    assert done.exit_code == 2 and calls == ["ls-remote"]
+    assert says in done.output and "did not answer" not in done.output
+    assert "example.com" not in done.output
+
+
+def test_a_hub_that_does_not_answer_for_another_reason_says_so_as_before():
+    import subprocess
+
+    assert outbox_sync.no_answer(subprocess.CompletedProcess([], 128, "", "fatal: unable to access: timed out")) == \
+        "the hub did not answer: nothing was changed"
+
+
+def test_a_join_to_a_local_hub_does_not_stop_for_a_key(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    _aid, afp = machine(fleet, "a")
+    done = join_cli(fleet, monkeypatch, "c", afp)
+    assert done.exit_code == 0 and "deploy key with write access" not in done.output and "trusted machine" in done.output
+
+
+def test_a_first_join_to_an_https_remote_does_not_stop_for_a_key_and_says_ssh_is_needed(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    calls = answering(monkeypatch, 128, "fatal: could not read Username for 'https://example.com': terminal prompts disabled\n")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("c")
+    done = CliRunner().invoke(cli, ["sync", "join", "--remote", "https://example.com/me/kb.git", "--no-reindex"], input="x\n")
+    assert done.exit_code == 2 and calls == ["ls-remote"]
+    assert "ssh address" in done.output and "deploy key with write access" not in done.output
+    assert "example.com" not in done.output
+
+
+def test_an_https_repository_error_is_not_answered_with_deploy_key_advice():
+    import subprocess
+
+    from reflect_kb import outbox_remote
+
+    done = subprocess.CompletedProcess([], 128, "", "remote: Repository not found.\nfatal: repository not found\n")
+    https = outbox_remote.parse_remote("https://example.com/me/kb.git")
+    ssh = outbox_remote.parse_remote("ssh://git@example.com/me/kb.git")
+    assert "ssh address" in outbox_sync.no_answer(done, https) and "deploy key with write access" not in outbox_sync.no_answer(done, https)
+    assert "check the address" in outbox_sync.no_answer(done, ssh)
+    assert "check it" in outbox_sync.no_answer(done, https)                        # a wrong address is named for both kinds
+
+
+def test_a_network_transfer_reads_untranslated_git_errors():
+    from reflect_kb import outbox_remote
+
+    for spec in ("ssh://git@example.com/me/kb.git", "https://example.com/me/kb.git"):
+        _extra, env = outbox_remote.transport(outbox_remote.parse_remote(spec), Path("/k"))
+        assert env["LC_ALL"] == "C" and env["LANGUAGE"] == ""
+
+
+def test_a_join_begun_over_https_and_run_again_over_ssh_still_shows_the_key_first(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    answering(monkeypatch, 128, "fatal: could not read Username for 'https://example.com': terminal prompts disabled\n")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("c")
+    assert CliRunner().invoke(cli, ["sync", "join", "--remote", "https://example.com/me/kb.git", "--no-reindex"], input="x\n").exit_code == 2
+    calls = answering(monkeypatch, 0, "")
+    done = join_remote(fleet, monkeypatch, "c")
+    assert done.exit_code == 0 and calls == [] and "deploy key with write access" in done.output

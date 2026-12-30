@@ -64,7 +64,8 @@ def transport(remote: Remote, key: Path | None) -> tuple[tuple[str, ...], dict[s
     """(git -c settings, environment) for one fetch or push to this remote."""
     extra = ("-c", "protocol.allow=never", "-c", f"protocol.{remote.kind}.allow=always", "-c", "http.followRedirects=false",
              "-c", "credential.helper=", "-c", "core.askPass=")
-    env = {"GIT_ALLOW_PROTOCOL": remote.kind, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "false", "SSH_ASKPASS": "false"}
+    env = {"GIT_ALLOW_PROTOCOL": remote.kind, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "false", "SSH_ASKPASS": "false",
+           "LC_ALL": "C", "LANGUAGE": ""}                 # untranslated errors: outbox_sync.no_answer reads them
     if remote.kind == "ssh":
         if key is None:
             raise RemoteRefused("this machine has no signing key to reach an ssh remote with")

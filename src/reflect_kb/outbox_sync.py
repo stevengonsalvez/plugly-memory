@@ -98,11 +98,37 @@ MAX_RANGE_COMMITS = 50_000                        # more new commits than this i
 MAX_RANGE_BYTES = 1 << 30                         # more new data than this (on disk, compressed) in one pull: refused
 
 
+def no_answer(done, hub=None) -> str:
+    """Why the hub did not answer, read from git's error text. The text itself is never repeated: it can hold the address.
+    hub (a Remote or a folder) says which advice fits: only an ssh remote uses this machine's key."""
+    err = (done.stderr if isinstance(done.stderr, str) else "").lower()
+    kind = hub.kind if isinstance(hub, outbox_remote.Remote) else "file"
+    if "host key verification failed" in err or "host key is known" in err or "remote host identification has changed" in err:
+        return ("the remote's ssh host key is not known on this machine (or it changed): compare it with the key its provider "
+                "publishes, add it to ~/.ssh/known_hosts, then run again. Nothing was changed")
+    key = outbox.signing_key()
+    where = f" ({key.with_name(key.name + '.pub')})" if key is not None else ""
+    if kind == "ssh" and "permission denied (publickey" in err:
+        return ("the remote refused this machine's key: add this machine's public key" + where + " to the repository as a "
+                "deploy key with write access, then run again. Nothing was changed")
+    if kind == "ssh" and "repository not found" in err:     # a wrong address, or a key that is not this repository's
+        return ("the remote found no repository at that address for this machine's key: check the address, and that the "
+                "public key" + where + " is a deploy key of that repository, then run again. Nothing was changed")
+    if kind == "https" and "repository not found" in err:   # a wrong address, or a private repository without a sign-in
+        return ("the https remote found no repository at that address: check it. For a private repository use its ssh address "
+                "(git@host:owner/repo.git) instead, because sync uses no stored credentials. Nothing was changed")
+    if kind == "https" and ("could not read username" in err or "terminal prompts disabled" in err
+                            or "authentication failed" in err or "authentication required" in err):
+        return ("the https remote asked for a sign-in, and sync uses no stored credentials: use the repository's ssh address "
+                "(git@host:owner/repo.git) with this machine's key as a deploy key. Nothing was changed")
+    return "the hub did not answer: nothing was changed"
+
+
 def _hub_has_main(repo: Path, hub) -> bool:
     """Does the hub have a main? Asked of the hub itself. A hub that does not answer stops the sync (never "no main")."""
     done = _transfer(repo, "ls-remote", hub, "refs/heads/main")
     if done.returncode != 0:
-        raise OutboxError("the hub did not answer: nothing was changed")
+        raise OutboxError(no_answer(done, hub))
     return bool(done.stdout.strip())
 
 
@@ -512,6 +538,9 @@ class JoinResult:
     pinned: str | None = None                  # the machine whose fingerprint the owner typed
     first: bool = False                        # the hub had no main: this machine wrote it
     unconfirmed: bool = False                  # its key is not part of main yet
+    key_needed: bool = False                   # first run to a network remote: stopped before any fetch, so the key can be added
+    public_key: str = ""                       # this machine's public key (the deploy key to add)
+    public_key_path: str = ""
 
 
 def _backup_kb(kb: Path) -> str:
@@ -567,6 +596,16 @@ def join_machine(kb: Path, *, hub_spec=None, remote_spec: str | None = None, ask
     if outbox.outbox_repo() is None:
         outbox.init_local(None, kb)
     result.fingerprint = outbox_trust.own_fingerprint()
+    shown = outbox._read_json(outbox.sync_dir() / "config.json", {}).get("key_shown")
+    if remote_spec is not None and outbox_remote.parse_remote(remote_spec).kind == "ssh" and shown != result.fingerprint:
+        # The remote cannot know this key yet: show it once and stop before the first fetch. The next run goes on.
+        key = outbox.signing_key()
+        if key is None:
+            raise OutboxError("this outbox has no signing key: run reflect sync join again")
+        pub = key.with_name(key.name + ".pub")
+        result.key_needed, result.public_key, result.public_key_path = True, pub.read_text(encoding="utf-8").strip(), str(pub)
+        _write_config(key_shown=result.fingerprint)
+        return result
     first = sync_now(kb, hub_spec)
     if first.ok:
         confirmed = outbox_trust.load_trust()["confirmed"]          # from the state, so a run repeated after a stop says the same
@@ -598,7 +637,7 @@ def _hub_ref(repo: Path, hub, ref: str) -> str | None:
     """What this hub answers now for one ref (the commit), or None when it has none. A hub that does not answer stops."""
     done = _transfer(repo, "ls-remote", hub, ref)
     if done.returncode != 0:
-        raise OutboxError("the hub did not answer: nothing was changed")
+        raise OutboxError(no_answer(done, hub))
     sha = done.stdout.split("\t")[0].strip()
     return sha if outbox_trust._SHA.fullmatch(sha) else None
 
