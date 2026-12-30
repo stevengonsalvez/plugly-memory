@@ -455,3 +455,26 @@ def test_a_first_join_to_an_https_remote_does_not_stop_for_a_key_and_says_ssh_is
     assert done.exit_code == 2 and calls == ["ls-remote"]
     assert "ssh address" in done.output and "deploy key with write access" not in done.output
     assert "example.com" not in done.output
+
+
+def test_an_https_repository_error_is_not_answered_with_deploy_key_advice():
+    import subprocess
+
+    from reflect_kb import outbox_remote
+
+    done = subprocess.CompletedProcess([], 128, "", "remote: Repository not found.\nfatal: repository not found\n")
+    https = outbox_remote.parse_remote("https://example.com/me/kb.git")
+    ssh = outbox_remote.parse_remote("ssh://git@example.com/me/kb.git")
+    assert "ssh address" in outbox_sync.no_answer(done, https) and "deploy key with write access" not in outbox_sync.no_answer(done, https)
+    assert "deploy key with write access" in outbox_sync.no_answer(done, ssh)
+
+
+def test_a_join_begun_over_https_and_run_again_over_ssh_still_shows_the_key_first(fleet, monkeypatch):
+    two_in_a_set(fleet)
+    answering(monkeypatch, 128, "fatal: could not read Username for 'https://example.com': terminal prompts disabled\n")
+    monkeypatch.setattr(sync_cli, "_interactive", lambda: True)
+    fleet.use("c")
+    assert CliRunner().invoke(cli, ["sync", "join", "--remote", "https://example.com/me/kb.git", "--no-reindex"], input="x\n").exit_code == 2
+    calls = answering(monkeypatch, 0, "")
+    done = join_remote(fleet, monkeypatch, "c")
+    assert done.exit_code == 0 and calls == [] and "deploy key with write access" in done.output
