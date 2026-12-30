@@ -1355,9 +1355,10 @@ def scan_kb(
     notes: dict[Path, Decision] = {}
     sidecars: list[Decision] = []
     note_list = candidates["note"]
-    for start in range(0, max(len(note_list), 1), SCAN_GROUP):
-        group = note_list[start:start + SCAN_GROUP]
-        sides = [side for n in group for side in sides_of.get(n, [])] + (lone if start == 0 else [])
+    groups = [(note_list[i:i + SCAN_GROUP], [side for n in note_list[i:i + SCAN_GROUP] for side in sides_of.get(n, [])])
+              for i in range(0, len(note_list), SCAN_GROUP)]
+    groups += [([], lone[i:i + SCAN_GROUP]) for i in range(0, len(lone), SCAN_GROUP)]   # sidecars without a note: groups of their own
+    for group, sides in groups:
 
         def gate_group(collect: GitleaksScan, group: list[Path] = group, sides: list[Path] = sides) -> None:
             known = {p: gate(p, kb, policy=policy, home=home, scan=collect) for p in group}   # a group's sidecars belong to its notes

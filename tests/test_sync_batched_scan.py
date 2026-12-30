@@ -328,3 +328,19 @@ def test_a_stricter_policy_judges_in_groups_and_holds_the_same_notes(fleet, monk
     assert fleet.now("b").exit_code == 0
     assert len([rel for rel in mine if rel not in fleet.tracked("b")]) == 3
     assert runs.count("dir") == 3 and runs.count("stdin") <= 2, runs   # 12 notes in groups of 5
+
+
+def test_sidecars_without_a_note_are_judged_in_groups_of_their_own(tmp_path, monkeypatch):
+    docs = tmp_path / "documents"
+    docs.mkdir()
+    for i in range(10):
+        (docs / f"gone-{i}.entities.yaml").write_text(f"entities:\n  - name: e{i}\n")
+    (docs / "leak.entities.yaml").write_text("entities:\n  - name: '" + GH + "'\n")
+    policy = outbound.Policy(frozenset(), False)
+    single = outbound.scan_kb(tmp_path, policy=policy, scan=outbound.gitleaks_scan)
+    monkeypatch.setattr(outbound, "SCAN_GROUP", 4)
+    primed: list[int] = []
+    real = outbound.BatchScan.prime
+    monkeypatch.setattr(outbound.BatchScan, "prime", lambda self, texts: (primed.append(len(list(texts))), real(self, texts))[1])
+    assert outbound.scan_kb(tmp_path, policy=policy) == single
+    assert len(primed) == 3                                            # 11 lone sidecars in groups of 4
