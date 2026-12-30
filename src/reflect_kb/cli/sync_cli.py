@@ -238,15 +238,30 @@ def sync_now(hub: str | None, kb: Path | None, reindex: bool):
 
 @sync_group.command("status")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
-def sync_status(as_json: bool):
+@click.option("--held", "held", is_flag=True, help="List the notes of this machine that are held back, why, and how to fix each")
+def sync_status(as_json: bool, held: bool):
     """Show outbox state. Counts only: no titles, paths or project names.
 
-    Read-only: it creates nothing and starts no git process.
+    Read-only: it creates nothing and starts no git process. With --held it lists the paths of
+    this machine's held-back notes instead (for your terminal: keep that list on this machine).
 
     Examples:
         reflect sync status
         reflect sync status --json
+        reflect sync status --held
     """
+    if held:
+        rows = outbox.held_notes()
+        if as_json:
+            click.echo(json.dumps([{"path": rel, "reasons": reasons, "fix": [outbox.held_fix(r) for r in reasons]}
+                                   for rel, reasons in rows], indent=2))
+            return
+        for rel, reasons in rows:
+            click.echo(f"{rel}: {', '.join(reasons)}")
+            for reason in reasons:
+                click.echo(f"  fix: {outbox.held_fix(reason)}")
+        click.echo(f"held back: {len(rows)} notes")
+        return
     report = outbox.status()
     if as_json:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
@@ -259,6 +274,9 @@ def sync_status(as_json: bool):
     click.echo(f"held back: {report['held']['total']} notes")
     for reason, n in report["held"]["by_reason"].items():
         click.echo(f"  held: {reason}: {n}")
+        click.echo(f"    fix: {outbox.held_fix(reason)}")
+    if report["held"]["total"]:
+        click.echo("  reflect sync status --held lists them (paths: keep that list on this machine)")
     if report["refused"]:
         click.echo(f"refused: {report['refused']['count']} writes not committed ({report['refused']['reason']} setting); "
                    "fix the setting, then run reflect sync policy --refresh")

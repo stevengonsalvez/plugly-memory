@@ -923,6 +923,44 @@ def _trust_status() -> dict[str, Any]:
     return {"trusted": len(data["confirmed"]), "revoked": len(data["revoked"]), "damaged": damaged}
 
 
+REFRESH = "then run reflect sync policy --refresh"
+_FIXES = {
+    "excluded_project": "it names a project in sync.exclude_projects and stays here on purpose; take the project off that list to share it",
+    "visibility_local": "visibility: local keeps it here on purpose; remove that line to share it",
+    "visibility_unknown": "set visibility to shared, or remove the key",
+    "provenance_unsupported": "provenance must be a mapping (provenance: {source_path: ...}) or absent: rewrite it or remove it",
+    "rewrite_unverified": "a path or id in the frontmatter could not be rewritten safely: check source_path, session_id and sources",
+    "frontmatter_unparseable": "the frontmatter is not valid YAML: fix it",
+    "frontmatter_unclosed": "the frontmatter has no closing ---: add it",
+    "no_frontmatter": "the note has no frontmatter: add one",
+    "duplicate_key": "a frontmatter key appears twice: keep one",
+    "yaml_alias": "the frontmatter uses a YAML anchor or alias: write the value out",
+    "yaml_unsupported": "the frontmatter uses a YAML form the gate does not read (a tag or a complex key): use plain values",
+    "private_span_unclosed": "a <private> span has no closing tag: close it",
+    "frontmatter_broken_by_strip": "a <private> span crosses the frontmatter: keep private spans in the body",
+    "symlink": "the note is a link: put the file itself there",
+    "no_scanner": "no secret scanner ran: install gitleaks",
+}
+
+
+def held_fix(reason: str) -> str:
+    """How the owner can share a note held for this reason (one line; names no note)."""
+    if reason.startswith("scan_error"):
+        return f"the secret scanner failed on it: check that gitleaks runs, {REFRESH}"
+    if reason.startswith("secret:"):
+        return f"a secret was found: remove it from the note or put it in <private>...</private>, {REFRESH}"
+    fix = _FIXES.get(reason)
+    if fix is None:
+        return f"fix what the reason names, {REFRESH}"
+    return fix if reason in ("excluded_project", "visibility_local", "no_scanner") else f"{fix}, {REFRESH}"
+
+
+def held_notes() -> list[tuple[str, list[str]]]:
+    """(path in the KB, reasons) of every note of this machine that is held back. Local only: for the owner's terminal."""
+    held = _read_json(sync_dir() / "held.json", {})
+    return sorted((rel, list(reasons)) for rel, reasons in held.items() if isinstance(reasons, list))
+
+
 def status() -> dict[str, Any]:
     """Counts only: no titles, no paths, no hold detail beyond the reason names."""
     repo = outbox_repo()
