@@ -257,7 +257,7 @@ def test_user_prompt_hook_forwards_session_id():
     )
     text = hook.read_text()
     assert '"--session-id"' in text
-    assert "query_recall(prompt, session_id)" in text
+    assert "query_recall(query, session_id)" in text
 
 
 # --- aggregator: repeat detection (acceptance 2) ------------------------------
