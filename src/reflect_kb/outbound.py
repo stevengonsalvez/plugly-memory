@@ -684,8 +684,7 @@ def _fix_sources(sources: Any, home: Path | None, labels: frozenset[str]) -> lis
 _IMPORTED_PROVENANCE = re.compile(r"(claude|codex|copilot|gemini) auto-memory: ([^\s()]+) \(content_hash ([0-9a-f]{1,64})\)")
 
 
-def _fix_imported_provenance(value: str, home: Path | None, labels: frozenset[str]) -> str | None:
-    """The shared form of an imported provenance string: its path by the source_path rule; None when the path must go."""
+def _imported_once(value: str, home: Path | None, labels: frozenset[str]) -> str | None:
     match = _IMPORTED_PROVENANCE.fullmatch(value)
     if match is None:
         raise _UnsupportedIdentifier("provenance")
@@ -694,6 +693,19 @@ def _fix_imported_provenance(value: str, home: Path | None, labels: frozenset[st
         path = home.as_posix() + path[1:]
     new = shared_path(path, home, labels)
     return None if new is None else f"{name} auto-memory: {new} (content_hash {digest})"
+
+
+def _fix_imported_provenance(value: str, home: Path | None, labels: frozenset[str]) -> str | None:
+    """The shared form of an imported provenance string: its path by the source_path rule; None when the path must go.
+    The form must stay the same under a second pass (the receiving machine's gate), else it is dropped here."""
+    new = _imported_once(value, home, labels)
+    if new is None:
+        return None
+    try:
+        again = _imported_once(new, None, labels)
+    except _UnsupportedIdentifier:
+        return None
+    return new if again == new else None
 
 
 def _rewrite_provenance(text: str, fm: dict[str, Any], home: Path | None, labels: frozenset[str]) -> str:

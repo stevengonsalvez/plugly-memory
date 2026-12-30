@@ -2472,7 +2472,7 @@ def test_a_provenance_list_stays_held_even_of_imported_strings(kb):
     assert not d.allowed and d.reasons == ["provenance_unsupported"]
 
 
-@pytest.mark.parametrize("tail", ["mem/a.md", "-notes/a.md", "a-b/-c.md"])
+@pytest.mark.parametrize("tail", ["mem/a.md", "-notes/a.md", "a-b/-c.md", "~backup/a.md", "mem/~x/a.md", "C:x/a.md", "http:x/a.md"])
 def test_the_shared_copy_of_an_imported_provenance_passes_the_receiving_gate_unchanged(kb, home, tmp_path, tail):
     raw = _raw(f"project: app\nprovenance: \"{imported(str(home / 'code' / 'app') + '/' + tail)}\"\n")
     first = run_gate(make_note(kb, raw=raw), kb, home=home)
