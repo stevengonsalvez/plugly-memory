@@ -295,3 +295,36 @@ def test_a_stricter_policy_judges_the_notes_of_another_machine_with_one_scanner_
     assert len(held) == 3                                              # the same notes leave as with one run each
     assert all(rel in fleet.hub_files() for rel in mine)               # main keeps them: another machine's notes
     assert runs.count("dir") >= 1 and runs.count("stdin") <= 2, runs
+
+
+def test_sync_check_judges_in_groups_with_the_same_report(tmp_path, monkeypatch):
+    mixed_set(tmp_path)
+    for i in range(20):
+        (tmp_path / "documents" / f"more-{i}.md").write_text(note(300 + i))
+        (tmp_path / "documents" / f"more-{i}.entities.yaml").write_text(f"entities:\n  - name: e{i}\n")
+    (tmp_path / "documents" / "alone.entities.yaml").write_text("entities:\n  - name: alone\n")   # a sidecar without its note
+    policy = outbound.Policy(frozenset({"secretproj"}), False)
+    single = outbound.scan_kb(tmp_path, policy=policy, scan=outbound.gitleaks_scan)
+    monkeypatch.setattr(outbound, "SCAN_GROUP", 7)
+    runs = gitleaks_runs(monkeypatch)
+    assert outbound.scan_kb(tmp_path, policy=policy) == single
+    assert runs.count("dir") == 5 and runs.count("stdin") <= 2, runs   # 31 notes in groups of 7: one run per group
+
+
+def test_a_stricter_policy_judges_in_groups_and_holds_the_same_notes(fleet, monkeypatch):
+    from test_sync_now import exclude
+
+    for n in "ab":
+        fleet.make(n)
+        fleet.init(n)
+    for i in range(12):
+        fleet.add("a", f"Grouped {i}", body=f"body {i} " + "word " * 40, project="secretproj" if i % 4 == 0 else "p1")
+    assert fleet.now("a").exit_code == 0 and fleet.now("b").exit_code == 0
+    mine = md(fleet, "a")
+    exclude(fleet, "b", "secretproj")
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(Path(GITLEAKS).parent))
+    monkeypatch.setattr(outbound, "SCAN_GROUP", 5)
+    runs = gitleaks_runs(monkeypatch)
+    assert fleet.now("b").exit_code == 0
+    assert len([rel for rel in mine if rel not in fleet.tracked("b")]) == 3
+    assert runs.count("dir") == 3 and runs.count("stdin") <= 2, runs   # 12 notes in groups of 5
