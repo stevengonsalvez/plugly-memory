@@ -151,9 +151,9 @@ def test_a_crash_or_a_failed_search_is_reported(state, monkeypatch, ran):
     assert "recall is not working" in _prompt(monkeypatch, "s1")
 
 
-def test_no_uv_is_reported(state, monkeypatch):
-    monkeypatch.setattr(hook, "UV_BIN", None)
-    assert "(uv is not installed)" in _prompt(monkeypatch, "s1")
+def test_a_missing_recall_script_is_reported(state, monkeypatch):
+    monkeypatch.setattr(hook, "find_recall_script", lambda: None)
+    assert "(the recall script was not found)" in _prompt(monkeypatch, "s1")
 
 
 @pytest.mark.parametrize("ran", [

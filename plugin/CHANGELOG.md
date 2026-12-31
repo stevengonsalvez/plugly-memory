@@ -9,7 +9,7 @@ versioning.
 ### Fixed
 
 - On a base install (no `[graph]` extra) `reflect search` fell over with `No module named 'networkx'` and recall injected nothing without saying so. Search now ranks the notes by their words (SQLite full-text search, or a plain ranked word match where that is missing), so recall works on the small install; with the extra it behaves as before. A note must share at least two words with a question of three or more, so an unrelated question finds nothing.
-- When recall cannot run at all (no `uv`, no `reflect` command, a failing search or a crashed recall), the prompt hook says so in one line, once per session, instead of nothing.
+- When recall cannot run at all (no `reflect` command, a missing recall script, a failing search or a crashed recall), the prompt hook says so in one line, once per session, instead of nothing.
 
 ## [6.3.0] - 2026-12-30
 

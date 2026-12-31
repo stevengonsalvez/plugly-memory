@@ -356,7 +356,8 @@ def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
     RECALL_DOWN = ""
     recall = find_recall_script()
     if not recall or not UV_BIN:
-        RECALL_DOWN = "the recall script was not found" if UV_BIN else "uv is not installed"
+        # No uv: this hook was started by `uv run`, so this is only reachable from a test.
+        RECALL_DOWN = "" if UV_BIN is None else "the recall script was not found"
         return "", []
     cmd = [
         UV_BIN, "run", "--quiet", str(recall),
