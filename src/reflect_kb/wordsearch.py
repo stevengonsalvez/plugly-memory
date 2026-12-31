@@ -29,7 +29,7 @@ _STOP = frozenset(
     "being both did doing down each few get got just more most now off once only other out over own "
     "same should some such too under until very while".split()
 )
-_WORD = re.compile(r"[a-z0-9][a-z0-9_]*")
+_WORD = re.compile(r"\w+")
 _TITLE = re.compile(r"^title:\s*[\"']?(.+?)[\"']?\s*$", re.MULTILINE)
 
 
@@ -55,35 +55,59 @@ def _read_notes(docs_dir: Path) -> list[tuple[str, str, str]]:
     return notes
 
 
-def _rank_fts5(notes: list[tuple[str, str, str]], words: list[str], limit: int, need: int) -> list[int]:
+def _need(distinct_words: int) -> int:
+    """Query words a note must hold: two, or one for a query of fewer than three words.
+
+    A single shared word such as "time" is not a match."""
+    return 2 if distinct_words >= 3 else 1
+
+
+def _rank_fts5(notes: list[tuple[str, str, str]], words: list[str], limit: int) -> list[int]:
     db = sqlite3.connect(":memory:")
     try:
+        # Words that stem alike ("cache", "caches") are one word for the coverage count.
+        db.execute("CREATE VIRTUAL TABLE q USING fts5(w, tokenize='porter unicode61')")
+        db.executemany("INSERT INTO q(rowid, w) VALUES (?, ?)", list(enumerate(words)))
+        db.execute("CREATE VIRTUAL TABLE v USING fts5vocab(q, 'instance')")
+        stems: dict[int, list[str]] = {}
+        for term, doc, _col, _off in db.execute("SELECT term, doc, col, offset FROM v ORDER BY doc, offset"):
+            stems.setdefault(int(doc), []).append(term)
+        words = _first_per_stem(words, stems)
         db.execute("CREATE VIRTUAL TABLE n USING fts5(title, body, tokenize='porter unicode61')")
         db.executemany("INSERT INTO n(rowid, title, body) VALUES (?, ?, ?)",
                        [(i, t, x) for i, (_, t, x) in enumerate(notes)])
         quoted = ['"' + w.replace('"', "") + '"' for w in words]
-        covered: Counter[int] = Counter()  # note -> how many query words it holds
+        covered: Counter[int] = Counter()  # note -> how many distinct query words it holds
         for q in quoted:
             covered.update(r[0] for r in db.execute("SELECT rowid FROM n WHERE n MATCH ?", (q,)))
         rows = db.execute("SELECT rowid FROM n WHERE n MATCH ? ORDER BY bm25(n, 5.0, 1.0)",
                           (" OR ".join(quoted),)).fetchall()
+        need = _need(len(words))
         return [r[0] for r in rows if covered[r[0]] >= need][:limit]
     finally:
         db.close()
+
+
+def _first_per_stem(words: list[str], stems: dict[int, list[str]]) -> list[str]:
+    seen: dict[tuple[str, ...], str] = {}
+    for i, w in enumerate(words):
+        seen.setdefault(tuple(stems.get(i, [w])), w)
+    return list(seen.values())
 
 
 def _stem(w: str) -> str:
     return w[:-1] if len(w) > 3 and w.endswith("s") else w
 
 
-def _rank_plain(notes: list[tuple[str, str, str]], words: list[str], limit: int, need: int) -> list[int]:
-    stems = [_stem(w) for w in words]
+def _rank_plain(notes: list[tuple[str, str, str]], words: list[str], limit: int) -> list[int]:
+    stems = list(dict.fromkeys(_stem(w) for w in words))
     counts = []
+    df: Counter[str] = Counter()
     for _, title, text in notes:
         seen = Counter(_stem(w) for w in _WORD.findall(text.lower()))
-        in_title = {_stem(w) for w in _WORD.findall(title.lower())}
-        counts.append((seen, in_title))
-    n = len(notes)
+        df.update(seen.keys())
+        counts.append((seen, {_stem(w) for w in _WORD.findall(title.lower())}))
+    n, need = len(notes), _need(len(stems))
     scored = []
     for i, (seen, in_title) in enumerate(counts):
         score, covered = 0.0, 0
@@ -91,8 +115,7 @@ def _rank_plain(notes: list[tuple[str, str, str]], words: list[str], limit: int,
             tf = seen.get(s, 0)
             if tf:
                 covered += 1
-                df = sum(1 for c, _ in counts if c.get(s))
-                idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+                idf = math.log(1 + (n - df[s] + 0.5) / (df[s] + 0.5))
                 score += idf * (1 + math.log(tf)) * (5.0 if s in in_title else 1.0)
         if covered >= need:
             scored.append((-score, i))
@@ -108,11 +131,8 @@ def search_context(docs_dir: Path, query: str, limit: int = 10) -> str:
     if not words or limit < 1 or not docs_dir.is_dir():
         return ""
     notes = _read_notes(docs_dir)
-    # A note must hold at least two of the query's words (one when the query has
-    # fewer than three): a single shared word such as "time" is not a match.
-    need = 2 if len(words) >= 3 else 1
     try:
-        order = _rank_fts5(notes, words, limit, need)
+        order = _rank_fts5(notes, words, limit)
     except sqlite3.Error:  # no FTS5 in this SQLite build
-        order = _rank_plain(notes, words, limit, need)
+        order = _rank_plain(notes, words, limit)
     return f"\n{CHUNK_SEPARATOR}\n".join(notes[i][2].strip() for i in order)

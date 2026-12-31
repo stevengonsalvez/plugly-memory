@@ -101,10 +101,34 @@ def test_a_one_or_two_word_query_needs_only_one_shared_word(docs):
     assert _ids(wordsearch.search_context(docs, "idempotency pizza")) == ["lrn-retry"]
 
 
+def test_inflections_of_one_word_count_once_toward_the_two_word_gate(docs):
+    assert wordsearch.search_context(docs, "cache caches pizza sourdough") == ""
+    assert _ids(wordsearch.search_context(docs, "cache caches lockfile"))[0] == "lrn-cache"
+
+
+def test_words_in_other_scripts_and_accents_are_kept(tmp_path):
+    docs = _write_notes(tmp_path, {
+        "lrn-cafe": ("Ein Café in Köln", "Die Größe des Raums."),
+        "lrn-zh": ("部署失败", "部署失败 时 回滚"),
+    })
+    assert wordsearch.query_words("café") == ["café"]
+    assert wordsearch.query_words("部署失败") == ["部署失败"]
+    assert _ids(wordsearch.search_context(docs, "cafe"))[0] == "lrn-cafe"  # accents folded
+    assert _ids(wordsearch.search_context(docs, "部署失败"))[0] == "lrn-zh"
+
+
 def test_a_missing_folder_or_unreadable_note_is_not_an_error(tmp_path, docs):
     assert wordsearch.search_context(tmp_path / "nope", "cache") == ""
     (docs / "lrn-bad.md").write_bytes(b"\xff\xfe cache lockfile")
     assert "lrn-cache" in _ids(wordsearch.search_context(docs, "docker cache lockfile"))
+
+
+def test_plain_ranking_counts_each_word_once_and_scales(docs, monkeypatch):
+    monkeypatch.setattr(wordsearch, "_rank_fts5", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("x")))
+    assert wordsearch.search_context(docs, "cache caches pizza sourdough") == ""
+    many = {f"lrn-{i}": ("Cache note", "the cache was cold") for i in range(3000)}
+    big = _write_notes(docs.parent / "big", many)
+    assert len(_ids(wordsearch.search_context(big, "cache cold deploy", limit=5))) == 5
 
 
 def test_without_fts5_the_plain_ranking_finds_the_same_notes(docs, monkeypatch):
@@ -172,6 +196,17 @@ def test_with_the_graph_engine_its_answer_is_used_and_word_search_is_not(monkeyp
 
     out = _search(monkeypatch, tmp_path, Engine())
     assert out["context"].startswith("---\nid: from-engine") and "search" not in out
+
+
+def test_a_requested_postgres_workspace_is_never_replaced_by_a_local_search(monkeypatch, tmp_path, docs):
+    class Engine:
+        def search(self, query, mode, only_context):
+            raise ImportError("No module named 'psycopg'")
+
+    monkeypatch.setenv("REFLECT_PG_DSN", "postgresql://x/y")
+    monkeypatch.setenv("REFLECT_WORKSPACE_ID", "w")
+    out = _search(monkeypatch, tmp_path, Engine())
+    assert "psycopg" in out["error"] and "context" not in out
 
 
 def test_a_real_engine_failure_is_still_reported_not_hidden_by_word_search(monkeypatch, tmp_path, docs):

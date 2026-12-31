@@ -28,6 +28,7 @@ from reflect_kb import note_identity, okf, outbound, outbox, wordsearch
 from reflect_kb.cli import reindex_job
 from reflect_kb.metrics import write_metric
 from reflect_kb import errors as _err
+from reflect_kb.identity import getenv
 
 console = Console(stderr=True)
 
@@ -426,14 +427,21 @@ def _get_graph_engine():
 
 
 def _graph_extras_missing(exc: Exception) -> bool:
-    """True when `exc` says the optional graph stack is not installed."""
+    """True when `exc` says the optional graph stack is not installed.
+
+    A shared Postgres workspace that was asked for is never replaced by a local
+    search: its own errors (including missing Postgres packages) are reported."""
+    if getenv("REFLECT_PG_DSN") and getenv("REFLECT_WORKSPACE_ID"):
+        return False
     if isinstance(exc, ImportError):  # graph_engine itself imports networkx
         return True
     try:
         from reflect_kb.cli.graph_engine import GraphEngineError
     except ImportError:
         return False
-    return isinstance(exc, GraphEngineError) and "not installed" in str(exc)
+    return isinstance(exc, GraphEngineError) and str(exc).startswith(
+        ("nano-graphrag not installed", "sentence-transformers not installed")
+    )
 
 
 def _search_context(query: str, mode: str, limit: int) -> tuple[str, bool]:
