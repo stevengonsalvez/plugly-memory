@@ -24,10 +24,11 @@ from rich.table import Table
 from rich.panel import Panel
 
 from reflect_kb import __version__
-from reflect_kb import note_identity, okf, outbound, outbox
+from reflect_kb import note_identity, okf, outbound, outbox, wordsearch
 from reflect_kb.cli import reindex_job
 from reflect_kb.metrics import write_metric
 from reflect_kb import errors as _err
+from reflect_kb.identity import getenv
 
 console = Console(stderr=True)
 
@@ -425,6 +426,35 @@ def _get_graph_engine():
     return LearningsGraphEngine(cache_dir)
 
 
+def _graph_extras_missing(exc: Exception) -> bool:
+    """True when `exc` says the optional graph stack is not installed.
+
+    A shared Postgres workspace that was asked for is never replaced by a local
+    search: its own errors (including missing Postgres packages) are reported."""
+    if getenv("REFLECT_PG_DSN") and getenv("REFLECT_WORKSPACE_ID"):
+        return False
+    if isinstance(exc, ImportError):  # graph_engine itself imports networkx
+        return True
+    try:
+        from reflect_kb.cli.graph_engine import GraphEngineError
+    except ImportError:
+        return False
+    return isinstance(exc, GraphEngineError) and str(exc).startswith(
+        ("nano-graphrag not installed", "sentence-transformers not installed")
+    )
+
+
+def _search_context(query: str, mode: str, limit: int) -> tuple[str, bool]:
+    """(context, used_word_search): the graph engine, or on a base install without
+    the graph extras a plain word search over the notes."""
+    try:
+        return _get_graph_engine().search(query, mode=mode, only_context=True), False
+    except Exception as e:
+        if not _graph_extras_missing(e):
+            raise
+    return wordsearch.search_context(get_repo_path() / DOCUMENTS_DIR, query, limit), True
+
+
 @click.group()
 @click.version_option(version=__version__)
 @click.pass_context
@@ -469,18 +499,9 @@ def search(query: str, mode: str, tags: Optional[str], category: Optional[str],
     if category:
         search_query += f" category: {category}"
 
-    # Warn (to stderr, so JSON stdout stays clean) when the graph cache lags
-    # documents/ — e.g. after a `reflect serve` archive/confidence edit.
-    if index_is_stale():
-        console.print(
-            "[yellow]⚠ index is older than documents/ — results may be stale. "
-            "Run `reflect reindex` to refresh.[/yellow]"
-        )
-
     start = time.monotonic()
     try:
-        engine = _get_graph_engine()
-        context = engine.search(search_query, mode=mode, only_context=True)
+        context, word_search = _search_context(search_query, mode, limit)
     except Exception as e:
         write_metric(
             "search",
@@ -499,6 +520,14 @@ def search(query: str, mode: str, tags: Optional[str], category: Optional[str],
             console.print("[dim]Try running 'learnings reindex' to rebuild the graph.[/dim]")
         return
 
+    # Warn (to stderr, so JSON stdout stays clean) when the graph cache lags
+    # documents/ — e.g. after a `reflect serve` archive/confidence edit.
+    if not word_search and index_is_stale():
+        console.print(
+            "[yellow]⚠ index is older than documents/ — results may be stale. "
+            "Run `reflect reindex` to refresh.[/yellow]"
+        )
+
     if not context or context.strip() == "":
         if output_format == "json":
             click.echo(json.dumps({
@@ -510,18 +539,20 @@ def search(query: str, mode: str, tags: Optional[str], category: Optional[str],
         return
 
     if output_format == "json":
-        click.echo(json.dumps({
-            "query": query,
-            "mode": mode,
-            "context": context,
-        }, indent=2, default=str))
+        out = {"query": query, "mode": mode, "context": context}
+        if word_search:
+            out["search"] = "words"
+        click.echo(json.dumps(out, indent=2, default=str))
 
     elif output_format == "simple":
         click.echo(context)
 
     else:
         console.print(f"\n[bold green]Results for:[/bold green] {query}")
-        console.print(f"[dim]Mode: {mode}[/dim]\n")
+        console.print(
+            "[dim]Word search (graph extras not installed)[/dim]\n" if word_search
+            else f"[dim]Mode: {mode}[/dim]\n"
+        )
         console.print(Panel(
             context,
             title="[bold]GraphRAG Context[/bold]",

@@ -3206,7 +3206,7 @@ def recall(
     if not cli:
         return RecallResult(
             [], query, mode,
-            error="reflect CLI not found on $PATH (install with `uv tool install reflect-kb`)",
+            error="the reflect command is not installed",
             temporal=temporal,
         )
 
@@ -3310,6 +3310,12 @@ def recall(
             return [], f"subprocess failed: {e}"
         if proc.returncode != 0:
             return [], f"reflect search exit {proc.returncode}"
+        try:  # `reflect search --format json` reports a failure as {"error": ...} with exit 0
+            failure = json.loads(proc.stdout).get("error")
+        except (json.JSONDecodeError, AttributeError):
+            failure = None
+        if failure:
+            return [], f"reflect search failed: {str(failure)[:120]}"
         return parse_learnings_output(proc.stdout), None
 
     # R1: only add the entity-graph arm when it differs from the primary mode
@@ -3686,10 +3692,8 @@ def main() -> int:
     )
 
     if result.error:
-        # D9: silent no-op on KB absence; only print to stderr when diagnostic
-        if getenv("REFLECT_RECALL_DEBUG"):
-            print(f"recall: {result.error}", file=sys.stderr)
-        # Empty output, exit 0
+        # Empty output, exit 0; the one stderr line lets a hook say recall is down.
+        print(f"recall unavailable: {result.error}", file=sys.stderr)
         return 0
 
     field = (args.field or "").strip() or None  # S1
