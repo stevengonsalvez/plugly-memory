@@ -48,6 +48,8 @@ uv tool install --upgrade --python 3.13 --managed-python --torch-backend cpu \
 
 Verify with `plugly-memory --version`.
 
+> **Without the `[graph]` extra** (a plain `uv tool install` of the repo, about 18 MB) search and recall still work: `plugly-memory search` ranks your notes by their words (SQLite full-text search from the Python standard library), and it says so. It finds notes that share words with the question; it does not match on meaning or follow links between notes. Add the `[graph]` extra for that.
+
 > **Platform notes.** `--python 3.13 --managed-python` is needed: uv's default Python 3.14 has no `gensim` wheel, and without `--managed-python` uv may pick a system interpreter that lacks headers. On macOS drop `--torch-backend cpu` (Apple Silicon PyPI torch is fine). Intel macOS needs Python 3.12 plus version constraints. See the [platform install notes](docs/rename-migration.md#platform-install-notes) for the exact commands.
 
 > **On a GPU box that wants CUDA torch?** Drop `--torch-backend cpu` (or set it to `auto`). Everything else is identical.
