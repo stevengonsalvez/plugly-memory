@@ -299,6 +299,30 @@ except ValueError:
     _RECALL_TIMEOUT = 30
 UV_BIN = shutil.which("uv")
 
+# Why the last query_recall could not run at all ("" when it ran, even with no
+# hits). A timeout is not listed: a cold model load is slow, not broken.
+RECALL_DOWN = ""
+
+
+# First words of the stderr line recall.py prints when it could not search at all.
+RECALL_UNAVAILABLE_PREFIX = "recall unavailable:"
+
+
+def recall_down_notice(session_id: str) -> str:
+    """One line saying recall is not working, the first time in a session; "" after that."""
+    if not RECALL_DOWN:
+        return ""
+    marker = state_dir() / "recall-unavailable" / (session_id or "no-session")
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except OSError:  # already said this session, or nowhere to note it: do not repeat
+        return ""
+    return (
+        f"plugly-memory: recall is not working ({RECALL_DOWN}), so no saved notes reach this chat. "
+        "Tell the user once; `reflect search test` in a terminal shows why."
+    )
+
 
 def find_recall_script() -> Path | None:
     here = Path(__file__).resolve().parent
@@ -328,8 +352,11 @@ def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
     can't parse the IDs we still inject the markdown — better to
     re-inject a learning than skip recall entirely.
     """
+    global RECALL_DOWN
+    RECALL_DOWN = ""
     recall = find_recall_script()
     if not recall or not UV_BIN:
+        RECALL_DOWN = "the recall script was not found" if UV_BIN else "uv is not installed"
         return "", []
     cmd = [
         UV_BIN, "run", "--quiet", str(recall),
@@ -353,8 +380,12 @@ def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
     except (subprocess.TimeoutExpired, OSError):
         return "", []
     if r.returncode != 0:
+        RECALL_DOWN = f"recall exited with status {r.returncode}"
         return "", []
     output = (r.stdout or "").strip()
+    for line in (r.stderr or "").splitlines():
+        if line.startswith(RECALL_UNAVAILABLE_PREFIX):  # recall.py: ran, could not search
+            RECALL_DOWN = line[len(RECALL_UNAVAILABLE_PREFIX):].strip()
     ids = re.findall(r"\[lrn-[a-z0-9\-]+\]", output)
     return output, ids
 
@@ -713,7 +744,7 @@ def _main_body() -> NoReturn:
         emit("")
     markdown, _ = query_recall(query, session_id)
     if not markdown:
-        emit("")
+        emit(recall_down_notice(session_id))
 
     already = load_session_injected(session_id)
     filtered, new_ids = filter_to_new(markdown, already)
