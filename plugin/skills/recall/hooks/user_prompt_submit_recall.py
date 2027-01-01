@@ -55,6 +55,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -336,6 +337,47 @@ def find_recall_script() -> Path | None:
     return None
 
 
+def _end_tree(pid: int) -> None:
+    """Kill `pid` and every process under it. They stay in the hook's process group,
+    so that whoever cancels the hook still ends them; hence no group kill here."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
+            return
+        table = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True,
+                               timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        table = ""
+    under: dict[int, list[int]] = {}
+    for row in table.split("\n"):
+        if len(row.split()) == 2:
+            child, parent = map(int, row.split())
+            under.setdefault(parent, []).append(child)
+    tree = [pid]
+    for p in tree:  # grows while it is walked
+        tree += under.get(p, [])
+    for p in tree:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _run_to_limit(cmd: list[str], limit: float) -> subprocess.CompletedProcess:
+    """Run `cmd` for at most `limit` seconds; at the limit end all it started, then raise."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=limit)
+    except BaseException:
+        _end_tree(proc.pid)
+        try:
+            proc.communicate(timeout=5)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
     """Run the recall script with the prompt as query.
 
@@ -371,13 +413,7 @@ def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
     if session_id:
         cmd += ["--session-id", session_id]
     try:
-        r = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=_RECALL_TIMEOUT,
-            check=False,
-        )
+        r = _run_to_limit(cmd, _RECALL_TIMEOUT)
     except (subprocess.TimeoutExpired, OSError):
         return "", []
     if r.returncode != 0:
