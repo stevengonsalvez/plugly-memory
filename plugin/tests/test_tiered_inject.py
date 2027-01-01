@@ -105,6 +105,8 @@ def _env(sandbox: Path, *, flag: str | None = "1", uv_bin: Path | None = None,
         "REFLECT_DB_PATH": str(sandbox / "reflect.db"),
         "REFLECT_SKILLS_DIR": str(sandbox / "skills"),
         "CLAUDE_PROJECT_DIR": str(sandbox / "playwright"),
+        # these tests are about what is injected, not how fast
+        "REFLECT_SESSION_RECALL_BUDGET_S": "20",
     }
     if flag is not None:
         env["REFLECT_TIERED_INJECT"] = flag

@@ -81,10 +81,10 @@ def _run_hook_forcing_raise(
 
 
 def test_recall_silent_on_build_query_raise(tmp_path):
-    """Force build_query() to raise → hook must exit 0, emit empty
+    """Force the recall step of the hook to raise → it must exit 0, emit empty
     additionalContext, write last-event.json with event=error."""
     result = _run_hook_forcing_raise(
-        RECALL_HOOK, tmp_path, raise_in="build_query"
+        RECALL_HOOK, tmp_path, raise_in="cached_recall"
     )
     assert result.returncode == 0, (
         f"recall hook exited non-zero on raised exception:\n"
