@@ -359,16 +359,30 @@ def _signal(pid: int, sig: int) -> None:
         pass
 
 
-def _end_tree(proc: subprocess.Popen) -> None:
+def _windows_job(proc: subprocess.Popen) -> tuple | None:
+    """A job object holding `proc` and all it starts from now on (called right after
+    the launch, before it can have started anything); None if Windows refuses one."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        job = kernel.CreateJobObjectW(None, None)
+        if job and kernel.AssignProcessToJobObject(job, int(proc._handle)):
+            return kernel, job
+    except OSError:
+        pass
+    return None
+
+
+def _end_tree(proc: subprocess.Popen, job: tuple | None = None) -> None:
     """Kill `proc` and every process under it. They stay in the hook's process group,
     so that whoever cancels the hook still ends them; hence no group kill here."""
-    if os.name == "nt":
-        try:
-            done = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                                  capture_output=True, timeout=10).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            done = False
-        if not done:
+    if os.name == "nt":  # the job ends all at once, also what is starting right now
+        if not (job and job[0].TerminateJobObject(job[1], 1)):
             proc.kill()
         return
     # Freeze before listing: a frozen process starts nothing, so none is missed.
@@ -387,10 +401,11 @@ def _end_tree(proc: subprocess.Popen) -> None:
 def _run_to_limit(cmd: list[str], limit: float) -> subprocess.CompletedProcess:
     """Run `cmd` for at most `limit` seconds; at the limit end all it started, then raise."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    job = _windows_job(proc) if os.name == "nt" else None
     try:
         out, err = proc.communicate(timeout=limit)
     except BaseException:
-        _end_tree(proc)
+        _end_tree(proc, job)
         try:
             proc.communicate(timeout=5)
         except (OSError, ValueError, subprocess.TimeoutExpired):
