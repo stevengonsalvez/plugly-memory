@@ -113,12 +113,12 @@ def state(tmp_path, monkeypatch):
 
 
 def _ran(monkeypatch, returncode=0, stdout="", stderr="", raises=None):
-    def run(cmd, **kw):
+    def run(cmd, limit):
         if raises:
             raise raises
         return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
-    monkeypatch.setattr(hook.subprocess, "run", run)
+    monkeypatch.setattr(hook, "_run_to_limit", run)
 
 
 def _prompt(monkeypatch, session: str) -> str:

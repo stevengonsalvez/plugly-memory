@@ -8,6 +8,7 @@ versioning.
 
 ### Fixed
 
+- A recall on a sent prompt that was cut at its time limit left the processes it had started running. The limit now ends all of them; what is recalled does not change.
 - A new chat could wait 10 to 60 seconds for the recall at session start on a busy machine, and a recall cut by its 30 second limit left its processes running. The hook now answers within 2 seconds. The recall runs in a detached job (one per folder, two per computer) that ends everything it started, at the latest after 45 seconds. When the job is late the hook gives the folder's last result if it is less than 24 hours old and from the same branch, and otherwise nothing; a job that finds nothing removes that result.
 - On a base install (no `[graph]` extra) `reflect search` fell over with `No module named 'networkx'` and recall injected nothing without saying so. Search now ranks the notes by their words (SQLite full-text search, or a plain ranked word match where that is missing), so recall works on the small install; with the extra it behaves as before. A note must share at least two words with a question of three or more, so an unrelated question finds nothing.
 - When recall cannot run at all (no `reflect` command, a missing recall script, a failing search or a crashed recall), the prompt hook says so in one line, once per session, instead of nothing.
