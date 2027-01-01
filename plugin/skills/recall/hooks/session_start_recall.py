@@ -47,12 +47,16 @@ Never blocks, never errors out.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 from typing import NoReturn
@@ -654,6 +658,7 @@ def run_lower_tier_recall(query: str, tags: list[str], recall: Path) -> str:
     synthetic-query suppressors SG6 (``--no-gap-log``) and A4 (``--no-followup``).
     Returns the inject string ("" on any failure — D9 silent-fail).
     """
+    global _recall_failed
     try:
         r = subprocess.run(
             [
@@ -678,8 +683,10 @@ def run_lower_tier_recall(query: str, tags: list[str], recall: Path) -> str:
             env=dict(os.environ),  # A6: inherit RECALL_BRANCH set by the caller
         )
     except (subprocess.TimeoutExpired, OSError):
+        _recall_failed = True
         return ""
-    if r.returncode != 0:
+    if r.returncode != 0 or (r.stderr or "").startswith("recall unavailable:"):
+        _recall_failed = True
         return ""
     return (r.stdout or "").strip()
 
@@ -759,6 +766,229 @@ except ValueError:
 UV_BIN = shutil.which("uv")
 
 
+# --- Time limit and per-folder cache --------------------------------------
+#
+# A new chat waits for this hook, and a recall starts several engine processes
+# that take seconds on a busy machine. So the hook itself never recalls: it
+# starts a detached job and waits a short budget for it. A late job finishes on
+# its own and fills the folder's cache for the next start. It is the only thing
+# left running after the hook returns; there is one per folder and two per
+# computer (others give up, as many chats can start together after a restart),
+# and it kills all it started when it ends or at its cap.
+#
+# The cache is used only when the job is late or gives up. Out of date: older
+# than 24 h, or another folder, branch or notes root. A job that finds nothing
+# removes the entry, so a deleted or retired note does not keep coming back.
+
+_STARTED = time.monotonic()
+_BUDGET_S = 1.2  # plus interpreter start: under 2 s in all
+_CACHE_MAX_AGE_S = 24 * 3600
+_MAX_JOBS = 2
+_recall_failed = False  # set when a recall could not run, as opposed to finding nothing
+
+
+def _seconds(name: str, default: float) -> float:
+    try:
+        return float(getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _cap_seconds() -> float:
+    return _seconds("REFLECT_SESSION_RECALL_CAP_S", 45.0)
+
+
+def _git_head(cwd: Path) -> str:
+    """Branch (or commit) of `cwd`, read from .git so that no process can stall the hook."""
+    for folder in (cwd, *cwd.parents):
+        git = folder / ".git"
+        try:
+            if git.is_file():  # worktree: "gitdir: <path>"
+                git = folder / git.read_text(encoding="utf-8").partition(":")[2].strip()
+            if git.is_dir():
+                return (git / "HEAD").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+    return ""
+
+
+def _cache_file(cwd: Path) -> Path:
+    state = Path(getenv("REFLECT_STATE_DIR", str(Path.home() / ".reflect")))
+    key = "\0".join((str(cwd), _git_head(cwd), os.environ.get("GLOBAL_LEARNINGS_PATH", "")))
+    return state / "session-start-cache" / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
+
+
+def _read_cached(path: Path) -> str | None:
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - float(entry["written"]) > _CACHE_MAX_AGE_S:
+            return None
+        return str(entry["block"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _claim(lock: Path) -> bool:
+    """One refresh per folder. A lock older than any job may live is taken over."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime < _cap_seconds() + 15:
+                    return False
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+    return False
+
+
+def _claim_job(cache: Path) -> list[Path] | None:
+    """The locks a new refresh holds (this folder, one of the job slots), or None to give up."""
+    folder = cache.with_suffix(".lock")
+    if not _claim(folder):
+        return None
+    for n in range(_MAX_JOBS):
+        slot = cache.parent / f"job-{n}.lock"
+        if _claim(slot):
+            return [folder, slot]
+    folder.unlink(missing_ok=True)
+    return None
+
+
+def _release(locks: list[Path]) -> None:
+    for lock in locks:
+        lock.unlink(missing_ok=True)
+
+
+def _own_group() -> dict:
+    """Popen options that keep a child apart from the hook's process group and console."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def _windows_job() -> None:
+    """Put this job and all it starts in a job object that dies with this process
+    (Windows has no process group kill). The handle is left open on purpose."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("Basic", Basic), ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    info = Extended()
+    info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    kernel.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())
+
+
+def _end_job(locks: list[Path]) -> None:
+    """Leave the job: free its locks, then kill this process and all it started."""
+    _release(locks)
+    # Only a job that leads its own group: never the group of whoever ran this by hand.
+    if os.name != "nt" and os.getpgrp() == os.getpid():
+        os.killpg(os.getpid(), signal.SIGKILL)
+    os._exit(0)
+
+
+def _refresh(cwd: str, cache: Path, slot: Path) -> None:
+    """The detached job: one recall, ended with its whole tree at the cap."""
+    locks = [cache.with_suffix(".lock"), slot]
+    if os.name == "nt":
+        _windows_job()
+    timer = threading.Timer(_cap_seconds(), _end_job, [locks])
+    timer.daemon = True
+    timer.start()
+    os.environ.setdefault("REFLECT_CALLER", "session_start")
+    try:
+        block = recall_block(Path(cwd))
+        if block:
+            tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"written": time.time(), "block": block}), encoding="utf-8")
+            tmp.replace(cache)
+        elif not _recall_failed:
+            cache.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - a broken recall keeps the last good entry
+        _note_error(exc)
+    finally:
+        _end_job(locks)
+
+
+def cached_recall(cwd: Path) -> str:
+    """The folder's recall block, never later than the budget."""
+    try:
+        cache = _cache_file(cwd)
+        locks = _claim_job(cache)
+        if locks is not None:
+            try:
+                job = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "--refresh", str(cwd), str(cache), str(locks[1])],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **_own_group(),
+                )
+            except OSError:
+                _release(locks)
+            else:
+                budget = _seconds("REFLECT_SESSION_RECALL_BUDGET_S", _BUDGET_S)
+                try:
+                    job.wait(timeout=max(0.0, budget - (time.monotonic() - _STARTED)))
+                except subprocess.TimeoutExpired:
+                    pass
+        return _read_cached(cache) or ""
+    except OSError:
+        return ""
+
+
+def recall_block(cwd: Path) -> str:
+    """The recall itself (run by `--compute`, under the refresh job's cap)."""
+    query, tags = build_query(cwd)
+    if not query:
+        return ""
+
+    # R10: tiered inject — skills (curated) are the top retrieval tier. A
+    # strong skill hit wins outright; the learnings recall below only runs
+    # when the skills tier is empty/stale (or the flag is off).
+    skill_block = skill_tier_context(query)
+    if skill_block:
+        return skill_block
+
+    recall = find_recall_script()
+    if not recall or not UV_BIN:
+        return ""
+
+    # R11: a warm project short-circuits after the single tier-1 skills lookup
+    # and never pays for the lower-tier recall.
+    #
+    # A6: pin the branch shard for THIS worktree before any recall runs, so both
+    # the R11 skills probe and the lower-tier recall read the current branch
+    # sub-shard (~/.learnings/shards/<project>/branches/<branch>/) and never
+    # serve another worktree's learnings. run_lower_tier_recall inherits this
+    # via the environment; current_branch() collapses main/master to "".
+    os.environ["RECALL_BRANCH"] = current_branch(cwd)
+    block = session_start_recall_payload(query, tags, recall)
+    # M8: append the one-line token-economics footer (sums the per-row D:/R:
+    # numbers recall.py rendered; "" for a short-circuited skills-only block).
+    return join_blocks(block, economics_footer(block))
+
+
 def _main_body() -> NoReturn:
     """The real work. Wrapped by ``main()`` in a top-level catch so any
     uncaught exception silent-fails to an empty inject + last-event log."""
@@ -796,37 +1026,13 @@ def _main_body() -> NoReturn:
     ambient_block = join_blocks(
         slot_tier_context(cwd), conventions_tier_context(cwd),
     )
+    emit(join_blocks(ambient_block, cached_recall(cwd)))
 
-    query, tags = build_query(cwd)
-    if not query:
-        emit(ambient_block)
 
-    # R10: tiered inject — skills (curated) are the top retrieval tier. A
-    # strong skill hit wins outright; the learnings recall below only runs
-    # when the skills tier is empty/stale (or the flag is off).
-    skill_block = skill_tier_context(query)
-    if skill_block:
-        emit(join_blocks(ambient_block, skill_block))
-
-    recall = find_recall_script()
-    if not recall or not UV_BIN:
-        emit(ambient_block)
-
-    # D9: SessionStart must feel instant. Each recall subprocess is 10s-capped
-    # (see run_lower_tier_recall / skills_tier_probe) — prefer empty context
-    # over a stalled boot. R11: a warm project short-circuits after the single
-    # tier-1 skills lookup and never pays for the lower-tier recall.
-    #
-    # A6: pin the branch shard for THIS worktree before any recall runs, so both
-    # the R11 skills probe and the lower-tier recall read the current branch
-    # sub-shard (~/.learnings/shards/<project>/branches/<branch>/) and never
-    # serve another worktree's learnings. run_lower_tier_recall inherits this
-    # via the environment; current_branch() collapses main/master to "".
-    os.environ["RECALL_BRANCH"] = current_branch(cwd)
-    recall_block = session_start_recall_payload(query, tags, recall)
-    # M8: append the one-line token-economics footer (sums the per-row D:/R:
-    # numbers recall.py rendered; "" for a short-circuited skills-only block).
-    emit(join_blocks(ambient_block, recall_block, economics_footer(recall_block)))
+def _note_error(exc: BaseException) -> None:
+    detail = str(exc) or traceback.format_exc(limit=2)
+    write_last_event(hook_name=_HOOK_NAME, event="error", kind=type(exc).__name__, detail=detail)
+    forensics_log(_HOOK_NAME, f"{type(exc).__name__}: {detail}")
 
 
 def main() -> NoReturn:
@@ -840,14 +1046,7 @@ def main() -> NoReturn:
         # let those through unchanged.
         raise
     except BaseException as exc:  # noqa: BLE001 — deliberately broadest catch
-        detail = str(exc) or traceback.format_exc(limit=2)
-        write_last_event(
-            hook_name=_HOOK_NAME,
-            event="error",
-            kind=type(exc).__name__,
-            detail=detail,
-        )
-        forensics_log(_HOOK_NAME, f"{type(exc).__name__}: {detail}")
+        _note_error(exc)
         # MUST exit 0 with valid JSON. Don't even let json.dumps raise —
         # use a literal so this last branch can never throw.
         try:
@@ -862,4 +1061,7 @@ def main() -> NoReturn:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--refresh"]:
+        _refresh(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    else:
+        main()
