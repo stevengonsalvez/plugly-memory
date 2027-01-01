@@ -23,19 +23,20 @@ FAKE_RECALL = '''# /// script
 import os, subprocess, sys, time
 
 beat = "import sys,time\\nfor _ in range(600):\\n open(sys.argv[1],'a').write('.'); time.sleep(0.05)"
-subprocess.Popen([sys.executable, "-c", beat, os.environ["FAKE_BEAT"]],
-                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if float(os.environ["FAKE_SLEEP"]):  # a recall in time leaves nothing behind
+    subprocess.Popen([sys.executable, "-c", beat, os.environ["FAKE_BEAT"]],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(float(os.environ["FAKE_SLEEP"]))
 print("- **[lrn-quick]** the note")
 '''
 
 
-def _prompt(tmp_path: Path, sleep: str, limit: str) -> str:
+def _prompt(tmp_path: Path, sleep: str, limit: str, recall: str = FAKE_RECALL) -> str:
     plugin = tmp_path / "plugin"
     if not plugin.exists():
         for part in ("scripts", "skills/recall"):
             shutil.copytree(PLUGIN_ROOT / part, plugin / part, ignore=shutil.ignore_patterns("__pycache__"))
-        (plugin / "skills/recall/scripts/recall.py").write_text(FAKE_RECALL)
+        (plugin / "skills/recall/scripts/recall.py").write_text(recall)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("REFLECT_", "RECALL_"))}
     env.update(REFLECT_STATE_DIR=str(tmp_path / "state"), REFLECT_RECALL_TIMEOUT=limit,
                FAKE_BEAT=str(tmp_path / "beat"), FAKE_SLEEP=sleep)
@@ -60,3 +61,20 @@ def test_a_cut_recall_leaves_no_process_behind(tmp_path):
 
 def test_a_recall_in_time_is_injected_as_before(tmp_path):
     assert "[lrn-quick]" in _prompt(tmp_path, sleep="0", limit="30")
+
+
+def test_a_process_started_while_the_tree_is_being_ended_is_ended_too(tmp_path):
+    """The stand-in keeps starting processes, as recall does when its limit falls between two waves."""
+    wave = '''for _ in range(500):
+    subprocess.Popen([sys.executable, "-c", beat, os.environ["FAKE_BEAT"]],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.02)
+time.sleep(float(os.environ["FAKE_SLEEP"]))'''
+    fake = FAKE_RECALL.replace('time.sleep(float(os.environ["FAKE_SLEEP"]))', wave)
+    assert fake != FAKE_RECALL
+    _prompt(tmp_path, sleep="1", limit="3", recall=fake)
+    beat = tmp_path / "beat"
+    time.sleep(0.5)
+    seen = beat.stat().st_size
+    time.sleep(0.7)
+    assert beat.stat().st_size == seen, "a process started during the cleanup is still running"

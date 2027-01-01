@@ -337,30 +337,51 @@ def find_recall_script() -> Path | None:
     return None
 
 
-def _end_tree(pid: int) -> None:
-    """Kill `pid` and every process under it. They stay in the hook's process group,
-    so that whoever cancels the hook still ends them; hence no group kill here."""
+def _processes_under() -> dict[int, list[int]]:
+    """{parent: children} of every process; {} where `ps` cannot be run."""
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
-            return
         table = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True,
                                timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
-        table = ""
+        return {}
     under: dict[int, list[int]] = {}
     for row in table.split("\n"):
         if len(row.split()) == 2:
             child, parent = map(int, row.split())
             under.setdefault(parent, []).append(child)
-    tree = [pid]
-    for p in tree:  # grows while it is walked
-        tree += under.get(p, [])
-    for p in tree:
+    return under
+
+
+def _signal(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _end_tree(proc: subprocess.Popen) -> None:
+    """Kill `proc` and every process under it. They stay in the hook's process group,
+    so that whoever cancels the hook still ends them; hence no group kill here."""
+    if os.name == "nt":
         try:
-            os.kill(p, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+            done = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                  capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            done = False
+        if not done:
+            proc.kill()
+        return
+    # Freeze before listing: a frozen process starts nothing, so none is missed.
+    tree: set[int] = set()
+    found = {proc.pid}
+    while found:
+        for pid in found:
+            _signal(pid, signal.SIGSTOP)
+        tree |= found
+        under = _processes_under()
+        found = {child for pid in tree for child in under.get(pid, [])} - tree
+    for pid in tree:
+        _signal(pid, signal.SIGKILL)
 
 
 def _run_to_limit(cmd: list[str], limit: float) -> subprocess.CompletedProcess:
@@ -369,7 +390,7 @@ def _run_to_limit(cmd: list[str], limit: float) -> subprocess.CompletedProcess:
     try:
         out, err = proc.communicate(timeout=limit)
     except BaseException:
-        _end_tree(proc.pid)
+        _end_tree(proc)
         try:
             proc.communicate(timeout=5)
         except (OSError, ValueError, subprocess.TimeoutExpired):
