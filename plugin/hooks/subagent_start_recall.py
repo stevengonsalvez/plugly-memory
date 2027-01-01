@@ -78,8 +78,11 @@ def _query_recall(query: str) -> str:
     uv = shutil.which("uv")
     if not recall or not uv:
         return ""
+    sys.path.insert(0, str(recall.parent))
+    from process_tree import run_to_limit  # noqa: E402 - beside recall.py
+
     try:
-        result = subprocess.run(
+        result = run_to_limit(
             [
                 uv,
                 "run",
@@ -99,10 +102,7 @@ def _query_recall(query: str) -> str:
                 "--no-gap-log",
                 "--no-followup",
             ],
-            capture_output=True,
-            text=True,
-            timeout=_RECALL_TIMEOUT,
-            check=False,
+            _RECALL_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
