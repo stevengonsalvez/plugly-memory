@@ -142,6 +142,20 @@ jobs:
   # location) and plugin/plugin.json (root mirror). Both must be valid JSON and
   # declare name + version. No package install needed — stdlib json only.
   # ---------------------------------------------------------------------------
+  # The session-start recall starts and kills processes, which differs per system.
+  session-start-limit:
+    name: session start time limit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: the hook answers in time and leaves no process behind
+        run: uv run --no-project --python 3.12 --with pytest python -m pytest plugin/tests/test_session_start_limit.py --noconftest -v
+
   plugin-manifest:
     name: validate plugin manifests
     runs-on: ubuntu-latest
