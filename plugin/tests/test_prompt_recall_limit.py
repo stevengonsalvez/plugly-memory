@@ -1,4 +1,4 @@
-"""The recall on a sent prompt ends everything it started when it hits its time limit.
+"""The recall on a sent prompt, and at a subagent start, ends all it started at its time limit.
 
 The real hook runs with the real `uv`; only `recall.py` is a stand-in that is slow
 and starts a process of its own, which beats into a file while alive.
@@ -34,7 +34,7 @@ print("- **[lrn-quick]** the note")
 def _prompt(tmp_path: Path, sleep: str, limit: str, recall: str = FAKE_RECALL) -> str:
     plugin = tmp_path / "plugin"
     if not plugin.exists():
-        for part in ("scripts", "skills/recall"):
+        for part in ("hooks", "scripts", "skills/recall"):
             shutil.copytree(PLUGIN_ROOT / part, plugin / part, ignore=shutil.ignore_patterns("__pycache__"))
         (plugin / "skills/recall/scripts/recall.py").write_text(recall)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("REFLECT_", "RECALL_"))}
@@ -78,3 +78,19 @@ time.sleep(float(os.environ["FAKE_SLEEP"]))'''
     seen = beat.stat().st_size
     time.sleep(0.7)
     assert beat.stat().st_size == seen, "a process started during the cleanup is still running"
+
+
+def test_a_cut_recall_at_subagent_start_leaves_no_process_behind(tmp_path):
+    _prompt(tmp_path, sleep="0", limit="30")  # lays out the copy of the plugin
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("REFLECT_", "RECALL_"))}
+    env.update(REFLECT_STATE_DIR=str(tmp_path / "state"), REFLECT_SUBAGENT_RECALL_TIMEOUT="4",
+               FAKE_BEAT=str(tmp_path / "beat"), FAKE_SLEEP="60")
+    run = subprocess.run([sys.executable, str(tmp_path / "plugin/hooks/subagent_start_recall.py")],
+                         input=json.dumps({"agent_type": "explorer"}), env=env,
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout)["hookSpecificOutput"]["additionalContext"] == ""
+    beat = tmp_path / "beat"
+    seen = beat.stat().st_size  # premise: recall had started a process of its own
+    time.sleep(0.5)
+    assert beat.stat().st_size == seen, "a process the recall started is still running"

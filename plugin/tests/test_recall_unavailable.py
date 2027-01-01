@@ -118,7 +118,7 @@ def _ran(monkeypatch, returncode=0, stdout="", stderr="", raises=None):
             raise raises
         return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
-    monkeypatch.setattr(hook, "_run_to_limit", run)
+    monkeypatch.setattr(hook, "run_to_limit", run)
 
 
 def _prompt(monkeypatch, session: str) -> str:
