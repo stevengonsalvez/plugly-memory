@@ -171,3 +171,48 @@ def test_a_recall_that_finds_nothing_removes_the_entry_and_a_broken_one_keeps_it
     assert not entries(box)
     assert start(box)[0] == ""
     wait_until(lambda: idle(box))
+
+
+def test_another_recall_scope_does_not_use_the_entry(box):
+    start(box, RECALL_LEARNINGS_ROOT=str(box[0] / "notes-a"))
+    wait_until(lambda: entries(box) and idle(box))
+    for scope in ({"RECALL_LEARNINGS_ROOT": str(box[0] / "notes-b")}, {"RECALL_GLOBAL": "1"},
+                  {"RECALL_ALL_BRANCHES": "1"}):
+        assert start(box, FAKE_SLEEP="60", REFLECT_SESSION_RECALL_CAP_S="1", **scope)[0] == ""
+        wait_until(lambda: idle(box))
+
+
+def test_a_branch_switch_while_the_job_runs_stores_nothing(box):
+    start(box, FAKE_SLEEP="4")
+    wait_until(lambda: (box[0] / "starts").exists())
+    (box[2] / ".git" / "HEAD").write_text("ref: refs/heads/other\n")
+    wait_until(lambda: idle(box))
+    assert not entries(box)
+
+
+def test_a_missing_recall_script_keeps_the_entry(box):
+    start(box)
+    wait_until(lambda: entries(box) and idle(box))
+    (box[1].parents[1] / "scripts" / "recall.py").unlink()
+    assert "[lrn-late]" in start(box)[0]
+    wait_until(lambda: idle(box))
+    assert entries(box)
+
+
+def test_ambient_slots_show_even_while_the_recall_is_late(box):
+    slots = {"REFLECT_SLOTS": "1", "REFLECT_DB_PATH": str(box[0] / "reflect.db")}
+    start(box, **slots)
+    wait_until(lambda: idle(box))
+    sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
+    import reflect_db
+
+    conn = reflect_db.get_conn(box[0] / "reflect.db")
+    project = reflect_db.derive_slot_project_id(box[2])
+    reflect_db.ensure_default_slots(project, conn=conn)
+    written = reflect_db.slot_append(reflect_db.DEFAULT_SLOTS[0]["name"], "pinned-note-here", project_id=project, conn=conn)
+    assert written["ok"], written
+    for entry in entries(box):
+        entry.unlink()
+    context, took = start(box, FAKE_SLEEP="60", REFLECT_SESSION_RECALL_CAP_S="4", **slots)
+    assert "pinned-note-here" in context and "lrn-late" not in context and took < LIMIT_S
+    wait_until(lambda: idle(box))

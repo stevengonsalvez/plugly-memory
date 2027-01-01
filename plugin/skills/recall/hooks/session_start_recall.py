@@ -776,9 +776,11 @@ UV_BIN = shutil.which("uv")
 # computer (others give up, as many chats can start together after a restart),
 # and it kills all it started when it ends or at its cap.
 #
-# The cache is used only when the job is late or gives up. Out of date: older
-# than 24 h, or another folder, branch or notes root. A job that finds nothing
-# removes the entry, so a deleted or retired note does not keep coming back.
+# The hook shows what the cache holds after that wait. Recalled notes are out of
+# date after 24 h, and belong to one folder, branch and recall scope. A job that
+# finds nothing removes them, so a deleted or retired note does not keep coming
+# back. The opt-in slot and conventions tiers are read by the job too (they run
+# git and open the database), and stored before the recall starts.
 
 _STARTED = time.monotonic()
 _BUDGET_S = 1.2  # plus interpreter start: under 2 s in all
@@ -812,20 +814,41 @@ def _git_head(cwd: Path) -> str:
     return ""
 
 
+_SCOPE_ENV = ("RECALL_LEARNINGS_ROOT", "RECALL_GLOBAL", "RECALL_ALL_BRANCHES")
+
+
 def _cache_file(cwd: Path) -> Path:
     state = Path(getenv("REFLECT_STATE_DIR", str(Path.home() / ".reflect")))
-    key = "\0".join((str(cwd), _git_head(cwd), os.environ.get("GLOBAL_LEARNINGS_PATH", "")))
+    scope = [getenv(name, "") for name in _SCOPE_ENV]  # which notes recall.py reads
+    key = "\0".join((str(cwd), _git_head(cwd), os.environ.get("GLOBAL_LEARNINGS_PATH", ""), *scope))
     return state / "session-start-cache" / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
 
 
-def _read_cached(path: Path) -> str | None:
+def _load(path: Path) -> dict:
     try:
         entry = json.loads(path.read_text(encoding="utf-8"))
-        if time.time() - float(entry["written"]) > _CACHE_MAX_AGE_S:
-            return None
-        return str(entry["block"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    except (OSError, ValueError):
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+def _store(path: Path, entry: dict) -> None:
+    if not (entry.get("ambient") or entry.get("recall")):
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(entry), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _shown(path: Path) -> str:
+    """What the entry gives a new chat now: the ambient tiers, and notes not out of date."""
+    entry = _load(path)
+    try:
+        fresh = time.time() - float(entry.get("written", 0)) <= _CACHE_MAX_AGE_S
+    except (TypeError, ValueError):
+        fresh = False
+    return join_blocks(str(entry.get("ambient", "")), str(entry.get("recall", "")) if fresh else "")
 
 
 def _claim(lock: Path) -> bool:
@@ -860,7 +883,10 @@ def _claim_job(cache: Path) -> list[Path] | None:
 
 def _release(locks: list[Path]) -> None:
     for lock in locks:
-        lock.unlink(missing_ok=True)
+        try:
+            lock.unlink(missing_ok=True)
+        except OSError:  # it is taken over once older than the cap
+            pass
 
 
 def _own_group() -> dict:
@@ -891,8 +917,15 @@ def _windows_job() -> None:
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    def checked(result, _func, _args):
+        if not result:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result
+
     kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    for call in (kernel.CreateJobObjectW, kernel.SetInformationJobObject, kernel.AssignProcessToJobObject):
+        call.errcheck = checked
     job = kernel.CreateJobObjectW(None, None)
     info = Extended()
     info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -902,30 +935,35 @@ def _windows_job() -> None:
 
 def _end_job(locks: list[Path]) -> None:
     """Leave the job: free its locks, then kill this process and all it started."""
-    _release(locks)
-    # Only a job that leads its own group: never the group of whoever ran this by hand.
-    if os.name != "nt" and os.getpgrp() == os.getpid():
-        os.killpg(os.getpid(), signal.SIGKILL)
-    os._exit(0)
+    try:
+        _release(locks)
+    finally:
+        # Only a job that leads its own group: never the group of whoever ran this by hand.
+        if os.name != "nt" and os.getpgrp() == os.getpid():
+            os.killpg(os.getpid(), signal.SIGKILL)
+        os._exit(0)
 
 
 def _refresh(cwd: str, cache: Path, slot: Path) -> None:
     """The detached job: one recall, ended with its whole tree at the cap."""
     locks = [cache.with_suffix(".lock"), slot]
-    if os.name == "nt":
-        _windows_job()
-    timer = threading.Timer(_cap_seconds(), _end_job, [locks])
-    timer.daemon = True
-    timer.start()
-    os.environ.setdefault("REFLECT_CALLER", "session_start")
     try:
-        block = recall_block(Path(cwd))
-        if block:
-            tmp = cache.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"written": time.time(), "block": block}), encoding="utf-8")
-            tmp.replace(cache)
-        elif not _recall_failed:
-            cache.unlink(missing_ok=True)
+        if os.name == "nt":
+            _windows_job()  # fails: run no recall that could not be ended
+        timer = threading.Timer(_cap_seconds(), _end_job, [locks])
+        timer.daemon = True
+        timer.start()
+        os.environ.setdefault("REFLECT_CALLER", "session_start")
+        folder = Path(cwd)
+        ambient = join_blocks(slot_tier_context(folder), conventions_tier_context(folder))
+        entry = _load(cache)
+        if ambient != entry.get("ambient", ""):
+            entry["ambient"] = ambient
+            _store(cache, entry)
+        block = recall_block(folder)
+        # A branch switched meanwhile: these notes may be another branch's.
+        if _cache_file(folder) == cache and (block or not _recall_failed):
+            _store(cache, {"ambient": ambient, "recall": block, "written": time.time()})
     except Exception as exc:  # noqa: BLE001 - a broken recall keeps the last good entry
         _note_error(exc)
     finally:
@@ -933,7 +971,7 @@ def _refresh(cwd: str, cache: Path, slot: Path) -> None:
 
 
 def cached_recall(cwd: Path) -> str:
-    """The folder's recall block, never later than the budget."""
+    """What to inject for the folder, never later than the budget."""
     try:
         cache = _cache_file(cwd)
         locks = _claim_job(cache)
@@ -952,13 +990,13 @@ def cached_recall(cwd: Path) -> str:
                     job.wait(timeout=max(0.0, budget - (time.monotonic() - _STARTED)))
                 except subprocess.TimeoutExpired:
                     pass
-        return _read_cached(cache) or ""
+        return _shown(cache)
     except OSError:
         return ""
 
 
 def recall_block(cwd: Path) -> str:
-    """The recall itself (run by `--compute`, under the refresh job's cap)."""
+    """The retrieval tiers (skills, then notes); run by the refresh job, under its cap."""
     query, tags = build_query(cwd)
     if not query:
         return ""
@@ -970,8 +1008,10 @@ def recall_block(cwd: Path) -> str:
     if skill_block:
         return skill_block
 
+    global _recall_failed
     recall = find_recall_script()
     if not recall or not UV_BIN:
+        _recall_failed = True  # keep what an earlier, working recall found
         return ""
 
     # R11: a warm project short-circuits after the single tier-1 skills lookup
@@ -1019,14 +1059,7 @@ def _main_body() -> NoReturn:
     if cwd == Path.home():
         emit("")
 
-    # A1: slots are Tier-0 — agent-curated working memory injects BEFORE
-    # any recall result. O2: the conventions doc pointer is Tier-1 ambient
-    # (1 line: summary + path; nothing when stale). Both are prepended to
-    # every emit path below — ambient context never suppresses retrieval.
-    ambient_block = join_blocks(
-        slot_tier_context(cwd), conventions_tier_context(cwd),
-    )
-    emit(join_blocks(ambient_block, cached_recall(cwd)))
+    emit(cached_recall(cwd))
 
 
 def _note_error(exc: BaseException) -> None:
