@@ -6,6 +6,14 @@ versioning.
 
 ## [Unreleased]
 
+## [6.3.1] - 2027-01-01
+
+### Upgrade notes
+
+- Upgrade the engine together with the plugin (engine 0.7.1). The search on a base install is in the engine, the time limits are in the plugin.
+- Chats that are already open keep the old plugin until they are restarted. The model daemon does not need a restart: its code is unchanged.
+- On a busy machine the first chat in a folder can now start without recalled notes, and later chats can be given notes up to 24 hours old.
+
 ### Fixed
 
 - A recall on a sent prompt, or at a subagent start, that was cut at its time limit left the processes it had started running. The limit now ends all of them; what is recalled does not change.

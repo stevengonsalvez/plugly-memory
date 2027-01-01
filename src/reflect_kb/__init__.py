@@ -7,4 +7,4 @@ except PackageNotFoundError:
     try:
         __version__ = version("reflect-kb")
     except PackageNotFoundError:
-        __version__ = "0.7.0"
+        __version__ = "0.7.1"
