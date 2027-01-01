@@ -100,9 +100,8 @@ except ImportError:
                 return data[k]
         return default
 
-# Beside recall.py: runs it for at most the limit and ends all it started.
+# process_tree.py sits beside recall.py (loaded only when recall runs).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from process_tree import run_to_limit  # noqa: E402
 
 # Wake/loop/orchestration notices: skipped before recall embeds them again.
 try:
@@ -338,6 +337,16 @@ def find_recall_script() -> Path | None:
         if c.exists():
             return c
     return None
+
+
+def run_to_limit(cmd: list[str], limit: float) -> subprocess.CompletedProcess:
+    """Run recall for at most `limit` seconds and end all it started. A layout
+    without process_tree.py gets a plain run, and the rest of the hook still works."""
+    try:
+        from process_tree import run_to_limit as ends_tree
+    except ImportError:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=limit, check=False)
+    return ends_tree(cmd, limit)
 
 
 def query_recall(query: str, session_id: str = "") -> tuple[str, list[str]]:
